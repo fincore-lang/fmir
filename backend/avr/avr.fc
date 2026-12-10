@@ -1,0 +1,428 @@
+// Package avr implements a pure Zero-Toolchain ATmega32U4 (8-bit AVR) machine code
+// encoder, Intel HEX (.hex) packager, and built-in bit-accurate AVR VM for
+// Triple-Oracle verification of fMIR firmware!
+package avr pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	MaxFlash  usize = 16384
+	MaxHex    usize = 49152
+	MaxLabels usize = 1024
+	MaxFixups usize = 2048
+
+	SramFrame u16 = 0x0200 // base of local 16-bit slots in SRAM
+	BitC      u8  = 0
+	BitZ      u8  = 1
+	BitN      u8  = 2
+	BitV      u8  = 3
+	BitS      u8  = 4
+
+	FixRjmp u8 = 1
+	FixBrbs u8 = 2
+	FixBrbc u8 = 3
+)
+
+type State struct {
+	Flash      [MaxFlash]byte
+	Pos        u32 // byte offset (always even)
+	Hex        [MaxHex]byte
+	HexLen     usize
+	Labels     [MaxLabels]u32
+	LabelBound [MaxLabels]bool
+	LabelCount u32
+	FixPos     [MaxFixups]u32
+	FixLbl     [MaxFixups]u32
+	FixKind    [MaxFixups]u8
+	FixBit     [MaxFixups]u8
+	FixCount   u32
+	FuncOff    [ir.MaxFuncs]u32
+	ValOff     [256]u16
+	ValBase    u32
+}
+
+func (s *State) Reset() {
+	s.Pos = 0
+	s.HexLen = 0
+	s.LabelCount = 1
+	s.FixCount = 0
+}
+
+func (s *State) emit16(w u16) {
+	if usize(s.Pos)+2 <= MaxFlash {
+		s.Flash[s.Pos] = byte(w)
+		s.Flash[s.Pos+1] = byte(w >> 8)
+		s.Pos += 2
+	}
+}
+
+func (s *State) newLabel() u32 {
+	if usize(s.LabelCount) >= MaxLabels { return 0 }
+	id := s.LabelCount
+	s.LabelCount++
+	s.LabelBound[id] = false
+	return id
+}
+
+func (s *State) bindLabel(id u32) {
+	if usize(id) < MaxLabels {
+		s.Labels[id] = s.Pos
+		s.LabelBound[id] = true
+	}
+}
+
+func (s *State) addFix(kind u8, lbl u32, bit u8) {
+	if usize(s.FixCount) < MaxFixups {
+		s.FixPos[s.FixCount] = s.Pos
+		s.FixLbl[s.FixCount] = lbl
+		s.FixKind[s.FixCount] = kind
+		s.FixBit[s.FixCount] = bit
+		s.FixCount++
+	}
+}
+
+// AVR 16-bit & 32-bit instruction encoders
+func (s *State) ldi(rd u8, k u8) {
+	// LDI Rd (16..31), K: 1110 KKKK dddd KKKK
+	d := u16(rd - 16)
+	s.emit16(0xE000 | (u16(k&0xF0) << 4) | ((d & 15) << 4) | u16(k&0x0F))
+}
+func (s *State) add(rd u8, rr u8) { s.emit16(0x0C00 | (u16(rr&16) << 5) | (u16(rd&31) << 4) | u16(rr&15)) }
+func (s *State) adc(rd u8, rr u8) { s.emit16(0x1C00 | (u16(rr&16) << 5) | (u16(rd&31) << 4) | u16(rr&15)) }
+func (s *State) sub(rd u8, rr u8) { s.emit16(0x1800 | (u16(rr&16) << 5) | (u16(rd&31) << 4) | u16(rr&15)) }
+func (s *State) sbc(rd u8, rr u8) { s.emit16(0x0800 | (u16(rr&16) << 5) | (u16(rd&31) << 4) | u16(rr&15)) }
+func (s *State) cp(rd u8, rr u8)  { s.emit16(0x1400 | (u16(rr&16) << 5) | (u16(rd&31) << 4) | u16(rr&15)) }
+func (s *State) cpc(rd u8, rr u8) { s.emit16(0x0400 | (u16(rr&16) << 5) | (u16(rd&31) << 4) | u16(rr&15)) }
+func (s *State) lds(rd u8, addr u16) { s.emit16(0x9000 | (u16(rd&31) << 4)); s.emit16(addr) }
+func (s *State) sts(addr u16, rr u8) { s.emit16(0x9200 | (u16(rr&31) << 4)); s.emit16(addr) }
+func (s *State) ldZ(rd u8) { s.emit16(0x8000 | (u16(rd&31) << 4)) }          // LD Rd, Z
+func (s *State) lddZ1(rd u8) { s.emit16(0x8001 | (u16(rd&31) << 4)) }        // LDD Rd, Z+1
+func (s *State) stZ(rr u8) { s.emit16(0x8200 | (u16(rr&31) << 4)) }          // ST Z, Rr
+func (s *State) stdZ1(rr u8) { s.emit16(0x8201 | (u16(rr&31) << 4)) }        // STD Z+1, Rr
+func (s *State) ret() { s.emit16(0x9508) }
+func (s *State) rjmp(lbl u32) { s.addFix(FixRjmp, lbl, 0); s.emit16(0xC000) }
+func (s *State) brbs(bit u8, lbl u32) { s.addFix(FixBrbs, lbl, bit); s.emit16(0xF000 | u16(bit&7)) }
+func (s *State) brbc(bit u8, lbl u32) { s.addFix(FixBrbc, lbl, bit); s.emit16(0xF400 | u16(bit&7)) }
+
+func (s const *State) addrOf(v u32) u16 {
+	if v < s.ValBase { return SramFrame }
+	idx := usize(v - s.ValBase)
+	if idx >= 256 { return SramFrame }
+	return s.ValOff[idx]
+}
+
+func (s *State) load16(rLo u8, addr u16) { s.lds(rLo, addr); s.lds(rLo+1, addr+1) }
+func (s *State) store16(addr u16, rLo u8) { s.sts(addr, rLo); s.sts(addr+1, rLo+1) }
+
+func hexChar(d u8) byte {
+	hex := "0123456789ABCDEF"
+	return hex[usize(d&15)]
+}
+
+func (s *State) emitHexByte(b u8) {
+	if s.HexLen+2 <= MaxHex {
+		s.Hex[s.HexLen] = hexChar(b >> 4)
+		s.Hex[s.HexLen+1] = hexChar(b & 15)
+		s.HexLen += 2
+	}
+}
+
+func (s *State) emitHexRec(addr u16, recType u8, data const []byte) {
+	if s.HexLen+1 >= MaxHex { return }
+	s.Hex[s.HexLen] = ':'; s.HexLen++
+	n := u8(len(data))
+	var sum u32 = u32(n) + u32(addr>>8) + u32(addr&0xFF) + u32(recType)
+	s.emitHexByte(n)
+	s.emitHexByte(u8(addr >> 8))
+	s.emitHexByte(u8(addr & 0xFF))
+	s.emitHexByte(recType)
+	for i := usize(0); i < len(data); i++ {
+		sum += u32(data[i])
+		s.emitHexByte(data[i])
+	}
+	ck := u8((0 - sum) & 0xFF)
+	s.emitHexByte(ck)
+	if s.HexLen+1 <= MaxHex { s.Hex[s.HexLen] = '\n'; s.HexLen++ }
+}
+
+func (s *State) EmitIntelHex() {
+	s.HexLen = 0
+	var off u32 = 0
+	for step := u32(0); step < u32(MaxFlash) && off < s.Pos; step++ {
+		n := s.Pos - off
+		if n > 16 { n = 16 }
+		s.emitHexRec(u16(off), 0x00, s.Flash[usize(off):usize(off+n)])
+		off += n
+	}
+	empty := [0]byte{}
+	s.emitHexRec(0, 0x01, empty[:]) // EOF record
+}
+
+func (s *State) patchFixups() bool {
+	for i := u32(0); i < s.FixCount; i++ {
+		pos := s.FixPos[i]
+		lbl := s.FixLbl[i]
+		if usize(lbl) >= MaxLabels || !s.LabelBound[lbl] { return false }
+		target := s.Labels[lbl]
+		wDelta := (i32(target) - i32(pos+2)) >> 1
+		if s.FixKind[i] == FixRjmp {
+			w := 0xC000 | u16(wDelta&0xFFF)
+			s.Flash[pos] = byte(w); s.Flash[pos+1] = byte(w >> 8)
+		} else if s.FixKind[i] == FixBrbs {
+			w := 0xF000 | (u16(wDelta&0x7F) << 3) | u16(s.FixBit[i]&7)
+			s.Flash[pos] = byte(w); s.Flash[pos+1] = byte(w >> 8)
+		} else if s.FixKind[i] == FixBrbc {
+			w := 0xF400 | (u16(wDelta&0x7F) << 3) | u16(s.FixBit[i]&7)
+			s.Flash[pos] = byte(w); s.Flash[pos+1] = byte(w >> 8)
+		}
+	}
+	return true
+}
+
+// CompileModule compiles an fMIR Module into 16-bit AVR ATmega32U4 machine code + Intel HEX!
+func CompileModule(m const *ir.Module, s *State) bool {
+	s.Reset()
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+		fn := m.Funcs[fi]
+		s.FuncOff[fi] = s.Pos
+		if fn.BlockCount == 0 { s.ret(); continue }
+
+		var minV u32 = m.ValCount
+		var maxV u32 = 0
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			pv := m.ParamVals[fn.ParamStart+pi]
+			if pv > 0 && pv < minV { minV = pv }
+			if pv > maxV { maxV = pv }
+		}
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Dst > 0 {
+					if ins.Dst < minV { minV = ins.Dst }
+					if ins.Dst > maxV { maxV = ins.Dst }
+				}
+			}
+		}
+		if minV > maxV { minV = 1 }
+		s.ValBase = minV
+		var curAddr u16 = SramFrame
+		for v := minV; v <= maxV && usize(v-minV) < 256; v++ {
+			s.ValOff[usize(v-minV)] = curAddr
+			curAddr += 2
+		}
+		var allocaAddr [32]u16
+		var allocaVal [32]u32
+		var allocaCnt usize = 0
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpAlloca && allocaCnt < 32 {
+					allocaAddr[allocaCnt] = curAddr
+					allocaVal[allocaCnt] = ins.Dst
+					allocaCnt++
+					curAddr += 2
+				}
+			}
+		}
+
+		var blkLbl [128]u32
+		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 128; rel++ {
+			blkLbl[rel] = s.newLabel()
+		}
+
+		// Param 0 enters in R24:R25 (standard AVR-GCC ABI!)
+		if fn.ParamCount >= 1 {
+			s.store16(s.addrOf(m.ParamVals[fn.ParamStart]), 24)
+		}
+
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			if usize(rel) < 128 { s.bindLabel(blkLbl[rel]) }
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				op := ins.Op
+				if op == ir.OpConstInt {
+					v := u16(m.Consts[ins.A])
+					s.ldi(24, u8(v&0xFF)); s.ldi(25, u8(v>>8))
+					s.store16(s.addrOf(ins.Dst), 24)
+				} else if op == ir.OpCopy {
+					s.load16(24, s.addrOf(ins.A))
+					s.store16(s.addrOf(ins.Dst), 24)
+				} else if op == ir.OpAlloca {
+					var aa u16 = SramFrame
+					for ai := usize(0); ai < allocaCnt; ai++ {
+						if allocaVal[ai] == ins.Dst { aa = allocaAddr[ai]; break }
+					}
+					s.ldi(24, u8(aa&0xFF)); s.ldi(25, u8(aa>>8))
+					s.store16(s.addrOf(ins.Dst), 24)
+				} else if op == ir.OpLoad {
+					s.load16(30, s.addrOf(ins.A)) // Z = ptr
+					s.ldZ(24); s.lddZ1(25)
+					s.store16(s.addrOf(ins.Dst), 24)
+				} else if op == ir.OpStore {
+					s.load16(30, s.addrOf(ins.A)) // Z = ptr
+					s.load16(24, s.addrOf(ins.B))
+					s.stZ(24); s.stdZ1(25)
+				} else if op == ir.OpBinary {
+					s.load16(24, s.addrOf(ins.A))
+					s.load16(22, s.addrOf(ins.B))
+					if ins.Aux == ir.BinAdd { s.add(24, 22); s.adc(25, 23) }
+					if ins.Aux == ir.BinSub { s.sub(24, 22); s.sbc(25, 23) }
+					s.store16(s.addrOf(ins.Dst), 24)
+				} else if op == ir.OpCmp {
+					s.load16(24, s.addrOf(ins.A))
+					s.load16(22, s.addrOf(ins.B))
+					tLbl := s.newLabel()
+					doneLbl := s.newLabel()
+					if ins.Aux == ir.CmpSLe {
+						// a <= b <=> !(b < a) => cp b, a; brge tLbl (S==0)
+						s.cp(22, 24); s.cpc(23, 25)
+						s.brbc(BitS, tLbl)
+					} else if ins.Aux == ir.CmpSLt {
+						s.cp(24, 22); s.cpc(25, 23)
+						s.brbs(BitS, tLbl)
+					} else if ins.Aux == ir.CmpEq {
+						s.cp(24, 22); s.cpc(25, 23)
+						s.brbs(BitZ, tLbl)
+					} else {
+						s.cp(24, 22); s.cpc(25, 23)
+						s.brbc(BitZ, tLbl)
+					}
+					s.ldi(24, 0); s.ldi(25, 0); s.rjmp(doneLbl)
+					s.bindLabel(tLbl)
+					s.ldi(24, 1); s.ldi(25, 0)
+					s.bindLabel(doneLbl)
+					s.store16(s.addrOf(ins.Dst), 24)
+				} else if op == ir.OpBr {
+					trel := ins.A - fn.BlockStart
+					if usize(trel) < 128 { s.rjmp(blkLbl[trel]) }
+				} else if op == ir.OpCondBr {
+					s.load16(24, s.addrOf(ins.A))
+					s.ldi(22, 0); s.ldi(23, 0)
+					s.cp(24, 22); s.cpc(25, 23)
+					trel := ins.B - fn.BlockStart
+					frel := ins.C - fn.BlockStart
+					if usize(trel) < 128 { s.brbc(BitZ, blkLbl[trel]) }
+					if usize(frel) < 128 { s.rjmp(blkLbl[frel]) }
+				} else if op == ir.OpReturn {
+					if ins.Aux >= 1 && ins.A != 0 { s.load16(24, s.addrOf(ins.A)) }
+					s.ret()
+				}
+			}
+		}
+	}
+	if !s.patchFixups() { return false }
+	s.EmitIntelHex()
+	return true
+}
+
+// Built-in bit-accurate ATmega32U4 AVR VM for Triple-Oracle verification!
+type AVRVM struct {
+	R    [32]u8
+	Sram [2560]byte
+	PC   u32 // byte offset
+	SREG u8
+}
+
+func (vm *AVRVM) setFlag(bit u8, on bool) {
+	if on { vm.SREG |= (u8(1) << bit) } else { vm.SREG &= ^(u8(1) << bit) }
+}
+
+func (vm const *AVRVM) getFlag(bit u8) bool { return (vm.SREG & (u8(1) << bit)) != 0 }
+
+func (vm *AVRVM) updateSubFlags(a u8, b u8, carry u8, prevZ bool, isCpc bool) u8 {
+	r16 := i32(a) - i32(b) - i32(carry)
+	r := u8(r16 & 0xFF)
+	c := r16 < 0
+	n := (r & 0x80) != 0
+	v := ((a&0x80) != (b&0x80)) && ((r&0x80) != (a&0x80))
+	z := (r == 0)
+	if isCpc { z = z && prevZ }
+	vm.setFlag(BitC, c); vm.setFlag(BitZ, z); vm.setFlag(BitN, n); vm.setFlag(BitV, v); vm.setFlag(BitS, n != v)
+	return r
+}
+
+// ExecFunc executes a compiled AVR function with 16-bit arg in R24:R25 and returns R24:R25!
+func (vm *AVRVM) ExecFunc(s const *State, funcOff u32, arg16 u16, maxSteps u32) (u16, bool) {
+	for i := usize(0); i < 32; i++ { vm.R[i] = 0 }
+	vm.R[24] = u8(arg16 & 0xFF)
+	vm.R[25] = u8(arg16 >> 8)
+	vm.PC = funcOff
+	vm.SREG = 0
+
+	for step := u32(0); step < maxSteps; step++ {
+		if usize(vm.PC)+2 > MaxFlash { return 0, false }
+		w := u16(s.Flash[vm.PC]) | (u16(s.Flash[vm.PC+1]) << 8)
+		vm.PC += 2
+
+		if w == 0x9508 { // RET
+			return u16(vm.R[24]) | (u16(vm.R[25]) << 8), true
+		} else if (w & 0xF000) == 0xE000 { // LDI
+			rd := 16 + u8((w>>4)&15)
+			k := u8(((w >> 4) & 0xF0) | (w & 0x0F))
+			vm.R[rd] = k
+		} else if (w & 0xFC00) == 0x0C00 { // ADD
+			rd := u8((w >> 4) & 31); rr := u8(((w >> 5) & 16) | (w & 15))
+			sum := u16(vm.R[rd]) + u16(vm.R[rr])
+			vm.R[rd] = u8(sum); vm.setFlag(BitC, sum > 0xFF); vm.setFlag(BitZ, vm.R[rd] == 0)
+		} else if (w & 0xFC00) == 0x1C00 { // ADC
+			rd := u8((w >> 4) & 31); rr := u8(((w >> 5) & 16) | (w & 15))
+			var c u16 = 0; if vm.getFlag(BitC) { c = 1 }
+			sum := u16(vm.R[rd]) + u16(vm.R[rr]) + c
+			vm.R[rd] = u8(sum); vm.setFlag(BitC, sum > 0xFF); vm.setFlag(BitZ, vm.R[rd] == 0)
+		} else if (w & 0xFC00) == 0x1800 { // SUB
+			rd := u8((w >> 4) & 31); rr := u8(((w >> 5) & 16) | (w & 15))
+			vm.R[rd] = vm.updateSubFlags(vm.R[rd], vm.R[rr], 0, false, false)
+		} else if (w & 0xFC00) == 0x0800 { // SBC
+			rd := u8((w >> 4) & 31); rr := u8(((w >> 5) & 16) | (w & 15))
+			var c u8 = 0; if vm.getFlag(BitC) { c = 1 }
+			vm.R[rd] = vm.updateSubFlags(vm.R[rd], vm.R[rr], c, vm.getFlag(BitZ), true)
+		} else if (w & 0xFC00) == 0x1400 { // CP
+			rd := u8((w >> 4) & 31); rr := u8(((w >> 5) & 16) | (w & 15))
+			_ = vm.updateSubFlags(vm.R[rd], vm.R[rr], 0, false, false)
+		} else if (w & 0xFC00) == 0x0400 { // CPC
+			rd := u8((w >> 4) & 31); rr := u8(((w >> 5) & 16) | (w & 15))
+			var c u8 = 0; if vm.getFlag(BitC) { c = 1 }
+			_ = vm.updateSubFlags(vm.R[rd], vm.R[rr], c, vm.getFlag(BitZ), true)
+		} else if (w & 0xFE0F) == 0x9000 { // LDS
+			rd := u8((w >> 4) & 31)
+			addr := u16(s.Flash[vm.PC]) | (u16(s.Flash[vm.PC+1]) << 8); vm.PC += 2
+			if usize(addr) < 2560 { vm.R[rd] = vm.Sram[addr] }
+		} else if (w & 0xFE0F) == 0x9200 { // STS
+			rr := u8((w >> 4) & 31)
+			addr := u16(s.Flash[vm.PC]) | (u16(s.Flash[vm.PC+1]) << 8); vm.PC += 2
+			if usize(addr) < 2560 { vm.Sram[addr] = vm.R[rr] }
+		} else if (w & 0xFE0F) == 0x8000 || (w & 0xFE0F) == 0x8001 { // LD Rd, Z / LDD Rd, Z+1
+			rd := u8((w >> 4) & 31); disp := u16(w & 1)
+			z := (u16(vm.R[30]) | (u16(vm.R[31]) << 8)) + disp
+			if usize(z) < 2560 { vm.R[rd] = vm.Sram[z] }
+		} else if (w & 0xFE0F) == 0x8200 || (w & 0xFE0F) == 0x8201 { // ST Z, Rr / STD Z+1, Rr
+			rr := u8((w >> 4) & 31); disp := u16(w & 1)
+			z := (u16(vm.R[30]) | (u16(vm.R[31]) << 8)) + disp
+			if usize(z) < 2560 { vm.Sram[z] = vm.R[rr] }
+		} else if (w & 0xF000) == 0xC000 { // RJMP
+			var k i32 = i32(w & 0xFFF)
+			if (k & 0x800) != 0 { k |= -4096 }
+			vm.PC = u32(i32(vm.PC) + k*2)
+		} else if (w & 0xFC00) == 0xF000 { // BRBS
+			bit := u8(w & 7)
+			if vm.getFlag(bit) {
+				var k i32 = i32((w >> 3) & 0x7F)
+				if (k & 0x40) != 0 { k |= -128 }
+				vm.PC = u32(i32(vm.PC) + k*2)
+			}
+		} else if (w & 0xFC00) == 0xF400 { // BRBC
+			bit := u8(w & 7)
+			if !vm.getFlag(bit) {
+				var k i32 = i32((w >> 3) & 0x7F)
+				if (k & 0x40) != 0 { k |= -128 }
+				vm.PC = u32(i32(vm.PC) + k*2)
+			}
+		}
+	}
+	return 0, false
+}

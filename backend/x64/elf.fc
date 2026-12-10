@@ -1,0 +1,74 @@
+// Zero-Toolchain Static Linux x86-64 ELF64 Linker (`backend/x64/elf.fc`).
+package x64 pure
+
+const (
+	ELFBaseVaddr u64 = 0x400000
+	ELFCodeOff   u64 = 0x1000 // page-aligned .text offset
+)
+
+func put1(buf []byte, off usize, v u8) {
+	if off < len(buf) { buf[off] = v }
+}
+
+func put2(buf []byte, off usize, v u16) {
+	put1(buf, off, u8(v)); put1(buf, off+1, u8(v>>8))
+}
+
+func put4(buf []byte, off usize, v u32) {
+	put2(buf, off, u16(v)); put2(buf, off+2, u16(v>>16))
+}
+
+func put8(buf []byte, off usize, v u64) {
+	put4(buf, off, u32(v)); put4(buf, off+4, u32(v>>32))
+}
+
+// LinkELF64 emits a complete, executable, NX-stack static Linux x86-64 ELF64 binary
+// into `s.OutBuf[:s.OutLen]`. Zero external assembler or linker required!
+func LinkELF64(s *State) bool {
+	total := usize(ELFCodeOff) + usize(s.CodeLen)
+	if total > MaxOutBuf {
+		return false
+	}
+	for i := usize(0); i < total; i++ {
+		s.OutBuf[i] = 0
+	}
+
+	// ELF64 Header (64 bytes)
+	put1(s.OutBuf[:], 0, 0x7F); put1(s.OutBuf[:], 1, 'E'); put1(s.OutBuf[:], 2, 'L'); put1(s.OutBuf[:], 3, 'F')
+	put1(s.OutBuf[:], 4, 2) // ELFCLASS64
+	put1(s.OutBuf[:], 5, 1) // ELFDATA2LSB
+	put1(s.OutBuf[:], 6, 1) // EV_CURRENT
+	put2(s.OutBuf[:], 16, 2)  // ET_EXEC
+	put2(s.OutBuf[:], 18, 62) // EM_X86_64
+	put4(s.OutBuf[:], 20, 1)  // EV_CURRENT
+	put8(s.OutBuf[:], 24, ELFBaseVaddr+ELFCodeOff+u64(s.EntryOff)) // e_entry
+	put8(s.OutBuf[:], 32, 64) // e_phoff
+	put8(s.OutBuf[:], 40, 0)  // e_shoff
+	put4(s.OutBuf[:], 48, 0)  // e_flags
+	put2(s.OutBuf[:], 52, 64) // e_ehsize
+	put2(s.OutBuf[:], 54, 56) // e_phentsize
+	put2(s.OutBuf[:], 56, 2)  // e_phnum (PT_LOAD RX + PT_GNU_STACK RW)
+	put2(s.OutBuf[:], 58, 64) // e_shentsize
+
+	// Phdr 0: PT_LOAD (PF_R | PF_X = 5)
+	put4(s.OutBuf[:], 64+0, 1) // PT_LOAD
+	put4(s.OutBuf[:], 64+4, 5) // PF_R | PF_X
+	put8(s.OutBuf[:], 64+8, ELFCodeOff)
+	put8(s.OutBuf[:], 64+16, ELFBaseVaddr+ELFCodeOff)
+	put8(s.OutBuf[:], 64+24, ELFBaseVaddr+ELFCodeOff)
+	put8(s.OutBuf[:], 64+32, u64(s.CodeLen))
+	put8(s.OutBuf[:], 64+40, u64(s.CodeLen))
+	put8(s.OutBuf[:], 64+48, 0x1000)
+
+	// Phdr 1: PT_GNU_STACK (NX stack: PF_R | PF_W = 6)
+	put4(s.OutBuf[:], 120+0, 0x6474E551)
+	put4(s.OutBuf[:], 120+4, 6)
+	put8(s.OutBuf[:], 120+48, 16)
+
+	// Copy .text machine code
+	for i := usize(0); i < usize(s.CodeLen); i++ {
+		s.OutBuf[usize(ELFCodeOff)+i] = s.Code[i]
+	}
+	s.OutLen = total
+	return true
+}

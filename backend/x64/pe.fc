@@ -1,0 +1,124 @@
+// Zero-Toolchain Windows x86-64 PE32+ (.exe) Linker (`backend/x64/pe.fc`).
+// Emits a standalone, zero-CRT Windows x64 console executable importing
+// `ExitProcess` from `kernel32.dll` (zero MinGW, zero lld-link, zero SDK!).
+package x64 pure
+
+const (
+	PEImageBase  u64 = 0x0000000140000000
+	PEHeaderSize u32 = 0x200
+	PETextRVA    u32 = 0x1000
+	PEFileAlign  u32 = 0x200
+	PESecAlign   u32 = 0x1000
+)
+
+func peAlign(n u32, a u32) u32 {
+	if a <= 1 { return n }
+	rem := n % a
+	if rem == 0 { return n }
+	return n + (a - rem)
+}
+
+func putCStr(buf []byte, off usize, s string) {
+	for i := usize(0); i < len(s); i++ {
+		put1(buf, off+i, s[i])
+	}
+	put1(buf, off+len(s), 0)
+}
+
+// LinkPE32Plus emits a valid Windows x86-64 PE32+ executable into `s.OutBuf[:s.OutLen]`.
+func LinkPE32Plus(s *State) bool {
+	textRawSz := peAlign(s.CodeLen+16, PEFileAlign)
+	textVirtSz := peAlign(s.CodeLen+16, PESecAlign)
+	idataRVA := PETextRVA + textVirtSz
+	idataRawOff := PEHeaderSize + textRawSz
+	idataRawSz := u32(0x200)
+	totalFile := usize(idataRawOff + idataRawSz)
+	if totalFile > MaxOutBuf {
+		return false
+	}
+	for i := usize(0); i < totalFile; i++ {
+		s.OutBuf[i] = 0
+	}
+
+	// 1. DOS Header ("MZ") + e_lfanew = 0x80
+	put1(s.OutBuf[:], 0, 'M'); put1(s.OutBuf[:], 1, 'Z')
+	put4(s.OutBuf[:], 0x3C, 0x80)
+
+	// 2. PE Signature + COFF File Header at 0x80
+	pe := usize(0x80)
+	put1(s.OutBuf[:], pe+0, 'P'); put1(s.OutBuf[:], pe+1, 'E')
+	put2(s.OutBuf[:], pe+4, 0x8664) // IMAGE_FILE_MACHINE_AMD64
+	put2(s.OutBuf[:], pe+6, 2)      // NumberOfSections (.text, .idata)
+	put2(s.OutBuf[:], pe+20, 240)   // SizeOfOptionalHeader (PE32+)
+	put2(s.OutBuf[:], pe+22, 0x0022) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+	// 3. Optional Header (PE32+, magic 0x020B) at pe+24
+	opt := pe + 24
+	put2(s.OutBuf[:], opt+0, 0x020B)
+	put4(s.OutBuf[:], opt+4, textRawSz)         // SizeOfCode
+	put4(s.OutBuf[:], opt+16, PETextRVA)        // AddressOfEntryPoint
+	put4(s.OutBuf[:], opt+20, PETextRVA)        // BaseOfCode
+	put8(s.OutBuf[:], opt+24, PEImageBase)      // ImageBase
+	put4(s.OutBuf[:], opt+32, PESecAlign)       // SectionAlignment
+	put4(s.OutBuf[:], opt+36, PEFileAlign)      // FileAlignment
+	put2(s.OutBuf[:], opt+40, 6)                // MajorOperatingSystemVersion
+	put2(s.OutBuf[:], opt+48, 6)                // MajorSubsystemVersion
+	put4(s.OutBuf[:], opt+56, idataRVA+PESecAlign) // SizeOfImage
+	put4(s.OutBuf[:], opt+60, PEHeaderSize)     // SizeOfHeaders
+	put2(s.OutBuf[:], opt+68, 3)                // IMAGE_SUBSYSTEM_WINDOWS_CUI
+	put2(s.OutBuf[:], opt+70, 0x8160)           // DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+	put8(s.OutBuf[:], opt+72, 0x100000)         // SizeOfStackReserve
+	put8(s.OutBuf[:], opt+80, 0x1000)           // SizeOfStackCommit
+	put8(s.OutBuf[:], opt+88, 0x100000)         // SizeOfHeapReserve
+	put8(s.OutBuf[:], opt+96, 0x1000)           // SizeOfHeapCommit
+	put4(s.OutBuf[:], opt+108, 16)              // NumberOfRvaAndSizes
+
+	// Data Directory[1]: Import Table -> idataRVA
+	put4(s.OutBuf[:], opt+112+8, idataRVA)
+	put4(s.OutBuf[:], opt+112+12, 40)
+	// Data Directory[12]: IAT -> idataRVA + 0x40
+	put4(s.OutBuf[:], opt+112+96, idataRVA+0x40)
+	put4(s.OutBuf[:], opt+112+100, 16)
+
+	// 4. Section Headers at opt + 240
+	sh := opt + 240
+	// .text
+	putCStr(s.OutBuf[:], sh+0, ".text")
+	put4(s.OutBuf[:], sh+8, s.CodeLen)
+	put4(s.OutBuf[:], sh+12, PETextRVA)
+	put4(s.OutBuf[:], sh+16, textRawSz)
+	put4(s.OutBuf[:], sh+20, PEHeaderSize)
+	put4(s.OutBuf[:], sh+36, 0x60000020) // CODE | EXECUTE | READ
+
+	// .idata
+	sh2 := sh + 40
+	putCStr(s.OutBuf[:], sh2+0, ".idata")
+	put4(s.OutBuf[:], sh2+8, 0x100)
+	put4(s.OutBuf[:], sh2+12, idataRVA)
+	put4(s.OutBuf[:], sh2+16, idataRawSz)
+	put4(s.OutBuf[:], sh2+20, idataRawOff)
+	put4(s.OutBuf[:], sh2+36, 0xC0000040) // INITIALIZED_DATA | READ | WRITE
+
+	// 5. Copy .text section
+	for i := usize(0); i < usize(s.CodeLen); i++ {
+		s.OutBuf[usize(PEHeaderSize)+i] = s.Code[i]
+	}
+
+	// 6. Populate .idata importing kernel32.dll!ExitProcess
+	id := usize(idataRawOff)
+	// Import Directory Entry (20 bytes): ILT=+0x28, Name=+0x60, IAT=+0x40
+	put4(s.OutBuf[:], id+0, idataRVA+0x28)
+	put4(s.OutBuf[:], id+12, idataRVA+0x60)
+	put4(s.OutBuf[:], id+16, idataRVA+0x40)
+	// ILT & IAT entries point to Hint/Name at +0x80
+	put8(s.OutBuf[:], id+0x28, u64(idataRVA+0x80))
+	put8(s.OutBuf[:], id+0x40, u64(idataRVA+0x80))
+	// DLL name at +0x60
+	putCStr(s.OutBuf[:], id+0x60, "kernel32.dll")
+	// Hint/Name at +0x80 (u16 hint=0 + "ExitProcess\0")
+	put2(s.OutBuf[:], id+0x80, 0)
+	putCStr(s.OutBuf[:], id+0x82, "ExitProcess")
+
+	s.OutLen = totalFile
+	return true
+}

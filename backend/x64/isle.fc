@@ -1,0 +1,155 @@
+// ISLE-Style Declarative Machine-Level Peephole Rewriter + Alive2 Bit-Exact
+// Abstract x86-64 Semantics Verifier (`backend/x64/isle.fc`).
+// Mirrors FinCore's x64_isle.fc + LLVM2's translation validation!
+package x64 pure
+
+// ApplyISLE runs priority-ordered declarative x86-64 peephole rewrite rules:
+//   ISLE-1: Redundant self-move:         mov %r, %r                     => nop
+//   ISLE-2: Zero-identity ALU:           add/sub/or/xor $0, %r          => nop
+//   ISLE-3: Zero-compare to test:        cmp $0, %r                     => test %r, %r
+//   ISLE-4: Store-reload forwarding:     mov %r, disp(%rbp); mov disp(%rbp), %r => mov %r, disp(%rbp)
+//   ISLE-5: Setcc+Movzx+Test+Jne fusion: setcc %al; movzx; test; jne L  => jcc L
+//   ISLE-6: Immediate mul by 1:          imul $1, %r                    => nop
+func ApplyISLE(s *State) u32 {
+	var rewrites u32 = 0
+	for i := u32(0); i < s.MInstCount; i++ {
+		in := s.MInsts[i]
+		// ISLE-1: mov %r, %r => nop
+		if in.Op == MOpMov && in.DstK == MKReg && in.SrcK == MKReg && in.DstR == in.SrcR {
+			s.MInsts[i].Op = MOpNop
+			rewrites++
+			continue
+		}
+		// ISLE-2: add/sub/or/xor $0, %r => nop
+		if (in.Op == MOpAdd || in.Op == MOpSub || in.Op == MOpOr || in.Op == MOpXor) && in.SrcK == MKImm && in.Imm == 0 {
+			s.MInsts[i].Op = MOpNop
+			rewrites++
+			continue
+		}
+		// ISLE-6: imul $1, %r => nop
+		if in.Op == MOpImul && in.SrcK == MKImm && in.Imm == 1 {
+			s.MInsts[i].Op = MOpNop
+			rewrites++
+			continue
+		}
+		// ISLE-3: cmp $0, %r => test %r, %r
+		if in.Op == MOpCmp && in.DstK == MKReg && in.SrcK == MKImm && in.Imm == 0 {
+			s.MInsts[i] = MInst{Op: MOpTest, DstK: MKReg, SrcK: MKReg, DstR: in.DstR, SrcR: in.DstR}
+			rewrites++
+			continue
+		}
+		// ISLE-4: mov %r, disp(%rbp); mov disp(%rbp), %r => drop redundant reload
+		if i+1 < s.MInstCount && in.Op == MOpMov && in.DstK == MKFrame && in.SrcK == MKReg {
+			nxt := s.MInsts[i+1]
+			if nxt.Op == MOpMov && nxt.DstK == MKReg && nxt.SrcK == MKFrame && nxt.Disp == in.Disp && nxt.DstR == in.SrcR {
+				s.MInsts[i+1].Op = MOpNop
+				rewrites++
+				continue
+			}
+		}
+		// ISLE-5: setcc %al; movzx8 %rax, %al; test %rax, %rax; jcc(NE) L => jcc(cc) L
+		if i+3 < s.MInstCount && in.Op == MOpSetcc {
+			i1 := s.MInsts[i+1]
+			i2 := s.MInsts[i+2]
+			i3 := s.MInsts[i+3]
+			if i1.Op == MOpMovzx8 && i1.DstR == in.DstR && i2.Op == MOpTest && i2.DstR == in.DstR && i3.Op == MOpJcc && i3.Aux == CCNE {
+				s.MInsts[i].Op = MOpNop
+				s.MInsts[i+1].Op = MOpNop
+				s.MInsts[i+2].Op = MOpNop
+				s.MInsts[i+3].Aux = in.Aux
+				rewrites++
+				continue
+			}
+		}
+	}
+	s.ISLERewrites += rewrites
+	return rewrites
+}
+
+// Abstract x86-64 Machine State for Alive2-Style Translation Validation.
+type AbsCPU struct {
+	Regs [16]u64
+	ZF   bool
+	SF   bool
+	CF   bool
+	OF   bool
+}
+
+func absEvalCC(c const *AbsCPU, cc u8) bool {
+	if cc == CCE { return c.ZF }
+	if cc == CCNE { return !c.ZF }
+	if cc == CCL { return c.SF != c.OF }
+	if cc == CCGE { return c.SF == c.OF }
+	if cc == CCLE { return c.ZF || (c.SF != c.OF) }
+	if cc == CCG { return !c.ZF && (c.SF == c.OF) }
+	if cc == CCB { return c.CF }
+	if cc == CCAE { return !c.CF }
+	if cc == CCBE { return c.CF || c.ZF }
+	if cc == CCA { return !c.CF && !c.ZF }
+	return false
+}
+
+func absStep(c *AbsCPU, in MInst) {
+	if in.Op == MOpNop { return }
+	if in.Op == MOpMov && in.DstK == MKReg {
+		if in.SrcK == MKReg { c.Regs[in.DstR] = c.Regs[in.SrcR] }
+		if in.SrcK == MKImm { c.Regs[in.DstR] = u64(in.Imm) }
+	} else if in.Op == MOpAdd && in.DstK == MKReg {
+		a := c.Regs[in.DstR]
+		b := u64(in.Imm)
+		if in.SrcK == MKReg { b = c.Regs[in.SrcR] }
+		r := a + b
+		c.Regs[in.DstR] = r
+		c.ZF = (r == 0); c.SF = (i64(r) < 0); c.CF = (r < a)
+	} else if in.Op == MOpSub && in.DstK == MKReg {
+		a := c.Regs[in.DstR]
+		b := u64(in.Imm)
+		if in.SrcK == MKReg { b = c.Regs[in.SrcR] }
+		r := a - b
+		c.Regs[in.DstR] = r
+		c.ZF = (r == 0); c.SF = (i64(r) < 0); c.CF = (a < b)
+	} else if in.Op == MOpCmp && in.DstK == MKReg {
+		a := c.Regs[in.DstR]
+		b := u64(in.Imm)
+		if in.SrcK == MKReg { b = c.Regs[in.SrcR] }
+		r := a - b
+		c.ZF = (r == 0); c.SF = (i64(r) < 0); c.CF = (a < b); c.OF = ((i64(a) < 0) != (i64(b) < 0)) && ((i64(r) < 0) != (i64(a) < 0))
+	} else if in.Op == MOpTest && in.DstK == MKReg && in.SrcK == MKReg {
+		r := c.Regs[in.DstR] & c.Regs[in.SrcR]
+		c.ZF = (r == 0); c.SF = (i64(r) < 0); c.CF = false; c.OF = false
+	} else if in.Op == MOpSetcc && in.DstK == MKReg {
+		if absEvalCC(c, in.Aux) { c.Regs[in.DstR] = (c.Regs[in.DstR] & ^u64(0xFF)) | 1 } else { c.Regs[in.DstR] = c.Regs[in.DstR] & ^u64(0xFF) }
+	} else if in.Op == MOpMovzx8 && in.DstK == MKReg && in.SrcK == MKReg {
+		c.Regs[in.DstR] = c.Regs[in.SrcR] & 0xFF
+	} else if in.Op == MOpImul && in.DstK == MKReg {
+		b := u64(in.Imm)
+		if in.SrcK == MKReg { b = c.Regs[in.SrcR] }
+		c.Regs[in.DstR] = u64(i64(c.Regs[in.DstR]) * i64(b))
+	}
+}
+
+// VerifyISLERuleEquivalence checks bit-exact semantic equivalence between two
+// MInst sequences across boundary/edge register states (Alive2-style verifier).
+func VerifyISLERuleEquivalence(before const []MInst, after const []MInst, checkFlags bool) bool {
+	testVals := [8]u64{0, 1, 2, 0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF, 42, 0xFFFFFFFFFF000001}
+	for ti := usize(0); ti < 8; ti++ {
+		var c1 AbsCPU
+		var c2 AbsCPU
+		for r := usize(0); r < 16; r++ {
+			v := testVals[(ti+r)&7]
+			c1.Regs[r] = v
+			c2.Regs[r] = v
+		}
+		for i := usize(0); i < len(before); i++ { absStep(&c1, before[i]) }
+		for i := usize(0); i < len(after); i++ { absStep(&c2, after[i]) }
+		for r := usize(0); r < 16; r++ {
+			if c1.Regs[r] != c2.Regs[r] { return false }
+		}
+		if checkFlags {
+			if c1.ZF != c2.ZF || c1.SF != c2.SF || c1.CF != c2.CF || c1.OF != c2.OF {
+				return false
+			}
+		}
+	}
+	return true
+}

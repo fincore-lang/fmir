@@ -1,0 +1,173 @@
+// Standalone Zero-Toolchain fMIR CLI (`main.fc`).
+// Commands:
+//   fmir version
+//   fmir dump
+//   fmir audit
+//   fmir emit-x64 <out>
+//   fmir emit-pe64 <out.exe>
+//   fmir emit-wasm <out.wasm>
+//   fmir emit-rp2040 <out.uf2>
+//   fmir emit-avr <out.hex>
+package main with Stdio, FS, Env, Globals
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/verify"
+	"github.com/fincore-lang/fmir/opt"
+	"github.com/fincore-lang/fmir/backend/x64"
+	"github.com/fincore-lang/fmir/backend/wasm"
+	"github.com/fincore-lang/fmir/backend/rp2040"
+	"github.com/fincore-lang/fmir/backend/avr"
+)
+
+var gMod ir.Module
+var gVM eval.VM
+var gAnd verify.AndersenState
+var gVR verify.VRangeState
+var gOpt opt.OptState
+var gX64 x64.State
+var gLC x64.LowerCtx
+var gWasm wasm.State
+var gRP rp2040.State
+var gAVR avr.State
+var gBuf [32768]byte
+
+func buildDemoModule() {
+	gMod.Reset("fmir_demo", ir.LayoutX64())
+	p1 := [1]u32{ir.TyI64}
+	sumFn := gMod.AddFunc("sum_to", p1[:], ir.TyI64)
+	entry := gMod.AddBlock(sumFn, ir.HintNone)
+	hdr := gMod.AddBlock(sumFn, ir.HintLoopHeader)
+	body := gMod.AddBlock(sumFn, ir.HintNone)
+	exit := gMod.AddBlock(sumFn, ir.HintLoopExit)
+
+	pn := gMod.FuncParamVal(sumFn, 0)
+	c0 := gMod.EmitConstInt(entry, ir.TyI64, 0)
+	c1 := gMod.EmitConstInt(entry, ir.TyI64, 1)
+	ptrTy := gMod.Types.InternPtr(ir.TyI64, ir.AddrStack, true)
+	aid1 := gMod.AddAllocSite(sumFn, ir.TyI64, 1)
+	aid2 := gMod.AddAllocSite(sumFn, ir.TyI64, 1)
+	pI := gMod.NewVal(ptrTy)
+	gMod.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: aid1})
+	pAcc := gMod.NewVal(ptrTy)
+	gMod.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pAcc, TypeID: ir.TyI64, A: aid2})
+	gMod.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: c1})
+	gMod.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pAcc, B: c0})
+	gMod.Emit(entry, ir.Inst{Op: ir.OpBr, A: hdr})
+
+	curI := gMod.NewVal(ir.TyI64)
+	gMod.Emit(hdr, ir.Inst{Op: ir.OpLoad, Dst: curI, TypeID: ir.TyI64, A: pI})
+	cond := gMod.EmitCmp(hdr, ir.CmpSLe, curI, pn)
+	gMod.Emit(hdr, ir.Inst{Op: ir.OpCondBr, A: cond, B: body, C: exit})
+
+	curAcc := gMod.NewVal(ir.TyI64)
+	gMod.Emit(body, ir.Inst{Op: ir.OpLoad, Dst: curAcc, TypeID: ir.TyI64, A: pAcc})
+	newAcc := gMod.EmitBin(body, ir.BinAdd, ir.TyI64, curAcc, curI)
+	gMod.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pAcc, B: newAcc})
+	nextI := gMod.EmitBin(body, ir.BinAdd, ir.TyI64, curI, c1)
+	gMod.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: nextI})
+	gMod.Emit(body, ir.Inst{Op: ir.OpBr, A: hdr})
+
+	finalAcc := gMod.NewVal(ir.TyI64)
+	gMod.Emit(exit, ir.Inst{Op: ir.OpLoad, Dst: finalAcc, TypeID: ir.TyI64, A: pAcc})
+	gMod.EmitRet(exit, finalAcc)
+
+	empty := [0]u32{}
+	mainFn := gMod.AddFunc("main", empty[:], ir.TyI64)
+	gMod.EntryFunc = i32(mainFn)
+	mb := gMod.AddBlock(mainFn, ir.HintNone)
+	c10 := gMod.EmitConstInt(mb, ir.TyI64, 10)
+	cArgs := [1]u32{c10}
+	res := gMod.EmitCall(mb, sumFn, cArgs[:], ir.TyI64)
+	gMod.EmitRet(mb, res)
+}
+
+func main(io Stdio, fs FS, env Env) error {
+	argc := env.ArgsCount()
+	cmd := ""
+	if argc >= 2 {
+		cmd = env.Arg(1)
+	}
+	cb := const []byte(cmd)
+
+	if ir.BytesEqStr(cb, "version") {
+		_ = io.WriteStdout(const []byte("fmir v0.1.0 (Universal Proof-Carrying Zero-GC MIR & Native Backend)\n"))
+		return nil
+	}
+
+	buildDemoModule()
+	vr := ir.ValidateModule(&gMod)
+	if !vr.OK {
+		_ = io.WriteStderr(const []byte("fmir: validation failed\n"))
+		return ErrIO
+	}
+	verify.RunAll(&gMod, &gAnd, &gVR)
+	opt.OptimizeModule(&gMod, &gOpt)
+
+	if ir.BytesEqStr(cb, "audit") {
+		n := verify.EmitAuditJSON(&gMod, &gAnd, gBuf[:])
+		_ = io.WriteStdout(gBuf[:n])
+		return nil
+	}
+
+	if ir.BytesEqStr(cb, "dump") {
+		n := ir.PrintModule(&gMod, gBuf[:])
+		_ = io.WriteStdout(gBuf[:n])
+		return nil
+	}
+
+	if ir.BytesEqStr(cb, "emit-x64") && argc >= 3 {
+		outPath := env.Arg(2)
+		if x64.CompileModule(&gMod, &gX64, &gLC, false) && x64.LinkELF64(&gX64) {
+			return fs.WriteFile(outPath, gX64.OutBuf[:gX64.OutLen])
+		}
+		return ErrIO
+	}
+
+	if ir.BytesEqStr(cb, "emit-pe64") && argc >= 3 {
+		outPath := env.Arg(2)
+		if x64.CompileModule(&gMod, &gX64, &gLC, true) && x64.LinkPE32Plus(&gX64) {
+			return fs.WriteFile(outPath, gX64.OutBuf[:gX64.OutLen])
+		}
+		return ErrIO
+	}
+
+	if ir.BytesEqStr(cb, "emit-wasm") && argc >= 3 {
+		outPath := env.Arg(2)
+		if wasm.CompileModule(&gMod, &gWasm) {
+			return fs.WriteFile(outPath, gWasm.OutBuf[:gWasm.OutLen])
+		}
+		return ErrIO
+	}
+
+	if ir.BytesEqStr(cb, "emit-rp2040") && argc >= 3 {
+		outPath := env.Arg(2)
+		if rp2040.CompileModule(&gMod, &gRP) {
+			return fs.WriteFile(outPath, gRP.UF2[:gRP.UF2Len])
+		}
+		return ErrIO
+	}
+
+	if ir.BytesEqStr(cb, "emit-avr") && argc >= 3 {
+		outPath := env.Arg(2)
+		if avr.CompileModule(&gMod, &gAVR) {
+			return fs.WriteFile(outPath, gAVR.Hex[:gAVR.HexLen])
+		}
+		return ErrIO
+	}
+
+	// Default: run EvalVM oracle and print summary
+	noArgs := [0]i64{}
+	res := gVM.Run(&gMod, u32(gMod.EntryFunc), noArgs[:], 10000)
+	var pos usize = 0
+	ir.BufAppendStr(gBuf[:], &pos, "fmir: validated=ok eval_result=")
+	ir.BufAppendI64(gBuf[:], &pos, res.IntVal)
+	ir.BufAppendStr(gBuf[:], &pos, " gpu_safe=")
+	ir.BufAppendU64(gBuf[:], &pos, u64(gMod.GPUEligibleFuncs))
+	ir.BufAppendStr(gBuf[:], &pos, " lineage=")
+	ir.BufAppendU64(gBuf[:], &pos, u64(gMod.LineageCount))
+	ir.BufAppendByte(gBuf[:], &pos, '\n')
+	_ = io.WriteStdout(gBuf[:pos])
+	return nil
+}

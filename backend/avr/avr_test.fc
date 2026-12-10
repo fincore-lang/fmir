@@ -1,0 +1,73 @@
+package avr_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/backend/avr"
+)
+
+var m ir.Module
+var vm eval.VM
+var st avr.State
+var avm avr.AVRVM
+
+func TestCompileFMIRToAVRIntelHexAndExecuteInVM(t *testing.T) {
+	m.Reset("avr_demo", ir.LayoutAVR())
+	p1 := [1]u32{ir.TyI16}
+	fid := m.AddFunc("sum_to", p1[:], ir.TyI16)
+	entry := m.AddBlock(fid, ir.HintNone)
+	hdr := m.AddBlock(fid, ir.HintLoopHeader)
+	body := m.AddBlock(fid, ir.HintNone)
+	exit := m.AddBlock(fid, ir.HintLoopExit)
+
+	pn := m.FuncParamVal(fid, 0)
+	c0 := m.EmitConstInt(entry, ir.TyI16, 0)
+	c1 := m.EmitConstInt(entry, ir.TyI16, 1)
+	ptrTy := m.Types.InternPtr(ir.TyI16, ir.AddrStack, true)
+	pI := m.NewVal(ptrTy)
+	m.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI16, A: 1})
+	pAcc := m.NewVal(ptrTy)
+	m.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pAcc, TypeID: ir.TyI16, A: 2})
+	m.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI16, A: pI, B: c1})
+	m.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI16, A: pAcc, B: c0})
+	m.Emit(entry, ir.Inst{Op: ir.OpBr, A: hdr})
+
+	curI := m.NewVal(ir.TyI16)
+	m.Emit(hdr, ir.Inst{Op: ir.OpLoad, Dst: curI, TypeID: ir.TyI16, A: pI})
+	cond := m.EmitCmp(hdr, ir.CmpSLe, curI, pn)
+	m.Emit(hdr, ir.Inst{Op: ir.OpCondBr, A: cond, B: body, C: exit})
+
+	curAcc := m.NewVal(ir.TyI16)
+	m.Emit(body, ir.Inst{Op: ir.OpLoad, Dst: curAcc, TypeID: ir.TyI16, A: pAcc})
+	newAcc := m.EmitBin(body, ir.BinAdd, ir.TyI16, curAcc, curI)
+	m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI16, A: pAcc, B: newAcc})
+	nextI := m.EmitBin(body, ir.BinAdd, ir.TyI16, curI, c1)
+	m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI16, A: pI, B: nextI})
+	m.Emit(body, ir.Inst{Op: ir.OpBr, A: hdr})
+
+	finalAcc := m.NewVal(ir.TyI16)
+	m.Emit(exit, ir.Inst{Op: ir.OpLoad, Dst: finalAcc, TypeID: ir.TyI16, A: pAcc})
+	m.EmitRet(exit, finalAcc)
+
+	// Oracle 1: EvalVM
+	args := [1]i64{10}
+	rVM := vm.Run(&m, fid, args[:], 5000)
+	if !rVM.OK || rVM.IntVal != 55 {
+		t.Error("EvalVM expected 55")
+	}
+
+	// Compile to ATmega32U4 AVR + Intel HEX
+	if !avr.CompileModule(&m, &st) {
+		t.Error("AVR compilation failed")
+	}
+	if st.HexLen < 20 || st.Hex[0] != ':' {
+		t.Error("invalid Intel HEX output")
+	}
+
+	// Oracle 2: Execute emitted AVR machine code in built-in AVR VM!
+	res16, ok := avm.ExecFunc(&st, st.FuncOff[fid], 10, 5000)
+	if !ok || res16 != 55 {
+		t.Error("AVRVM execution did not match EvalVM (expected 55)")
+	}
+}

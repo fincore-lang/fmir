@@ -1,0 +1,296 @@
+// fMIR -> x86-64 MInst Lowering Backend (`backend/x64/lower.fc`).
+// Supports Linux System V AMD64 (ELF64) and Windows x64 (PE32+) calling conventions.
+package x64 pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+type LowerCtx struct {
+	ValOff   [4096]i32
+	ValBase  u32
+	BlkLbl   [512]u32
+	FrameSz  i32
+	Win64    bool
+}
+
+func (lc *LowerCtx) slotOf(v u32) i32 {
+	if v < lc.ValBase {
+		return -8
+	}
+	idx := usize(v - lc.ValBase)
+	if idx >= 4096 {
+		return -8
+	}
+	return lc.ValOff[idx]
+}
+
+func cmpToX64CC(cmpOp u8) u8 {
+	if cmpOp == ir.CmpEq { return CCE }
+	if cmpOp == ir.CmpNe { return CCNE }
+	if cmpOp == ir.CmpSLt { return CCL }
+	if cmpOp == ir.CmpSLe { return CCLE }
+	if cmpOp == ir.CmpSGt { return CCG }
+	if cmpOp == ir.CmpSGe { return CCGE }
+	if cmpOp == ir.CmpULt { return CCB }
+	if cmpOp == ir.CmpULe { return CCBE }
+	if cmpOp == ir.CmpUGt { return CCA }
+	if cmpOp == ir.CmpUGe { return CCAE }
+	return CCE
+}
+
+// CompileModule lowers an entire fMIR Module to MInst, applies ISLE peepholes,
+// and encodes native x86-64 machine code ready for LinkELF64 or LinkPE32Plus.
+func CompileModule(m const *ir.Module, s *State, lc *LowerCtx, win64 bool) bool {
+	s.Reset()
+	lc.Win64 = win64
+	s.FuncCount = m.FuncCount
+
+	// Emit `_start` entry wrapper calling EntryFunc and exiting cleanly with its return value!
+	entryFn := u32(0)
+	if m.EntryFunc >= 0 && u32(m.EntryFunc) < m.FuncCount {
+		entryFn = u32(m.EntryFunc)
+	}
+	s.EntryOff = 0
+
+	// _start prologue: align stack, call EntryFunc, exit(rax)
+	if win64 {
+		// Win64: sub $40, %rsp; call entryFn; mov %rax, %rcx; call *__imp_ExitProcess(%rip)
+		s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: 40})
+		s.EmitM(MInst{Op: MOpCall, Imm: i64(entryFn)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RCX, SrcR: RAX})
+		// Emit placeholder for RIP-relative call to ExitProcess IAT (patched by pe.fc)
+	} else {
+		// Linux SysV: call entryFn; mov %rax, %rdi; mov $60, %rax; syscall
+		s.EmitM(MInst{Op: MOpCall, Imm: i64(entryFn)})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RDI, SrcR: RAX})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 60})
+		s.EmitM(MInst{Op: MOpSyscall})
+	}
+
+	// Lower each function
+	sysvArgs := [6]u8{RDI, RSI, RDX, RCX, R8, R9}
+	winArgs := [4]u8{RCX, RDX, R8, R9}
+
+	var fnStartMInst [MaxFuncs]u32
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		fnLbl := s.NewLabel()
+		fnStartMInst[fi] = fnLbl
+		s.EmitM(MInst{Op: MOpLabel, Imm: i64(fnLbl)})
+
+		if fn.BlockCount == 0 {
+			s.EmitM(MInst{Op: MOpRet})
+			continue
+		}
+
+		// Compute compact ValBase and frame layout for every ValueID & Alloca in function
+		var minV u32 = m.ValCount
+		var maxV u32 = 0
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			pv := m.ParamVals[fn.ParamStart+pi]
+			if pv > 0 && pv < minV { minV = pv }
+			if pv > maxV { maxV = pv }
+		}
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Dst > 0 {
+					if ins.Dst < minV { minV = ins.Dst }
+					if ins.Dst > maxV { maxV = ins.Dst }
+				}
+			}
+		}
+		if minV > maxV { minV = 1 }
+		lc.ValBase = minV
+		var curOff i32 = 0
+		for v := minV; v <= maxV && usize(v-minV) < 4096; v++ {
+			curOff -= 8
+			lc.ValOff[usize(v-minV)] = curOff
+		}
+		// Reserve extra stack storage for OpAlloca
+		var allocaOff [256]i32
+		var allocaVal [256]u32
+		var allocaCnt usize = 0
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpAlloca && allocaCnt < 256 {
+					sz := i32(m.Types.SizeOf(ins.TypeID))
+					if sz < 8 { sz = 8 }
+					sz = (sz + 7) & ^i32(7)
+					curOff -= sz
+					allocaOff[allocaCnt] = curOff
+					allocaVal[allocaCnt] = ins.Dst
+					allocaCnt++
+				}
+			}
+		}
+		frameSz := (-curOff + 15) & ^i32(15)
+		if win64 { frameSz += 32 } // shadow space
+		lc.FrameSz = frameSz
+
+		// Allocate labels for every block
+		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 512; rel++ {
+			lc.BlkLbl[rel] = s.NewLabel()
+		}
+
+		// Prologue
+		s.EmitM(MInst{Op: MOpPush, SrcK: MKReg, SrcR: RBP})
+		s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RBP, SrcR: RSP})
+		if frameSz > 0 {
+			s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKImm, DstR: RSP, Imm: i64(frameSz)})
+		}
+		// Spill incoming register params into their frame slots
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			pv := m.ParamVals[fn.ParamStart+pi]
+			var reg u8 = RDI
+			if win64 && pi < 4 { reg = winArgs[pi] } else if !win64 && pi < 6 { reg = sysvArgs[pi] } else { continue }
+			s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: reg, Disp: lc.slotOf(pv)})
+		}
+
+		// Lower each block
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			bid := fn.BlockStart + rel
+			blk := m.Blocks[bid]
+			if usize(rel) < 512 {
+				s.EmitM(MInst{Op: MOpLabel, Imm: i64(lc.BlkLbl[rel])})
+			}
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				op := ins.Op
+				if op == ir.OpNop || op == ir.OpAssume || op == ir.OpLoc || op == ir.OpTrustBoundary ||
+					op == ir.OpRegionEnter || op == ir.OpRegionExit || op == ir.OpEndBorrow {
+					continue
+				} else if op == ir.OpConstInt {
+					cv := m.Consts[ins.A]
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: cv})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+				} else if op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+				} else if op == ir.OpAlloca {
+					var aoff i32 = -8
+					for ai := usize(0); ai < allocaCnt; ai++ {
+						if allocaVal[ai] == ins.Dst { aoff = allocaOff[ai]; break }
+					}
+					s.EmitM(MInst{Op: MOpLea, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: aoff})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+				} else if op == ir.OpLoad {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RCX, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKMem, DstR: RAX, SrcR: RCX, Disp: i32(ins.B)})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+				} else if op == ir.OpStore {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RCX, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.B)})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKMem, SrcK: MKReg, DstR: RCX, SrcR: RAX, Disp: i32(ins.C)})
+				} else if op == ir.OpUnary {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
+					if ins.Aux == ir.UnNeg { s.EmitM(MInst{Op: MOpNeg, DstK: MKReg, DstR: RAX}) }
+					if ins.Aux == ir.UnBitNot { s.EmitM(MInst{Op: MOpNot, DstK: MKReg, DstR: RAX}) }
+					if ins.Aux == ir.UnNot {
+						s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+						s.EmitM(MInst{Op: MOpSetcc, Aux: CCE, DstK: MKReg, DstR: RAX})
+						s.EmitM(MInst{Op: MOpMovzx8, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
+					}
+					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+				} else if op == ir.OpBinary {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RCX, Disp: lc.slotOf(ins.B)})
+					if ins.Aux == ir.BinAdd { s.EmitM(MInst{Op: MOpAdd, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
+					if ins.Aux == ir.BinSub { s.EmitM(MInst{Op: MOpSub, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
+					if ins.Aux == ir.BinMul { s.EmitM(MInst{Op: MOpImul, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
+					if ins.Aux == ir.BinAnd { s.EmitM(MInst{Op: MOpAnd, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
+					if ins.Aux == ir.BinOr { s.EmitM(MInst{Op: MOpOr, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
+					if ins.Aux == ir.BinXor { s.EmitM(MInst{Op: MOpXor, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
+					if ins.Aux == ir.BinShl { s.EmitM(MInst{Op: MOpShl, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
+					if ins.Aux == ir.BinLShr { s.EmitM(MInst{Op: MOpShr, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
+					if ins.Aux == ir.BinAShr { s.EmitM(MInst{Op: MOpSar, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX}) }
+					if ins.Aux == ir.BinSDiv || ins.Aux == ir.BinSRem {
+						s.EmitM(MInst{Op: MOpCqo})
+						s.EmitM(MInst{Op: MOpIdiv, SrcK: MKReg, SrcR: RCX})
+						if ins.Aux == ir.BinSRem {
+							s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RDX})
+						}
+					}
+					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+				} else if op == ir.OpCmp {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RCX, Disp: lc.slotOf(ins.B)})
+					s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RCX})
+					s.EmitM(MInst{Op: MOpSetcc, Aux: cmpToX64CC(ins.Aux), DstK: MKReg, DstR: RAX})
+					s.EmitM(MInst{Op: MOpMovzx8, DstK: MKReg, SrcK: MKReg, DstR: RAX, SrcR: RAX})
+					s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+				} else if op == ir.OpAssert {
+					if (ins.ProofFlags & ir.PFDischarged) == 0 {
+						okLbl := s.NewLabel()
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
+						s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+						s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(okLbl)})
+						s.EmitM(MInst{Op: MOpUd2})
+						s.EmitM(MInst{Op: MOpLabel, Imm: i64(okLbl)})
+					}
+				} else if op == ir.OpCall {
+					for k := u32(0); k < ins.C; k++ {
+						av := m.Args[ins.B+k]
+						var reg u8 = RDI
+						if win64 && k < 4 { reg = winArgs[k] } else if !win64 && k < 6 { reg = sysvArgs[k] } else { continue }
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: reg, Disp: lc.slotOf(av)})
+					}
+					s.EmitM(MInst{Op: MOpCall, Imm: i64(ins.A)})
+					if ins.Dst != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKFrame, SrcK: MKReg, SrcR: RAX, Disp: lc.slotOf(ins.Dst)})
+					}
+				} else if op == ir.OpBr {
+					trel := ins.A - fn.BlockStart
+					if usize(trel) < 512 {
+						s.EmitM(MInst{Op: MOpJmp, Imm: i64(lc.BlkLbl[trel])})
+					}
+				} else if op == ir.OpCondBr {
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
+					s.EmitM(MInst{Op: MOpCmp, DstK: MKReg, SrcK: MKImm, DstR: RAX, Imm: 0})
+					tRel := ins.B - fn.BlockStart
+					fRel := ins.C - fn.BlockStart
+					if usize(tRel) < 512 { s.EmitM(MInst{Op: MOpJcc, Aux: CCNE, Imm: i64(lc.BlkLbl[tRel])}) }
+					if usize(fRel) < 512 { s.EmitM(MInst{Op: MOpJmp, Imm: i64(lc.BlkLbl[fRel])}) }
+				} else if op == ir.OpReturn {
+					if ins.Aux >= 1 && ins.A != 0 {
+						s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKFrame, DstR: RAX, Disp: lc.slotOf(ins.A)})
+					}
+					s.EmitM(MInst{Op: MOpMov, DstK: MKReg, SrcK: MKReg, DstR: RSP, SrcR: RBP})
+					s.EmitM(MInst{Op: MOpPop, DstK: MKReg, DstR: RBP})
+					s.EmitM(MInst{Op: MOpRet})
+				} else if op == ir.OpUnreachable {
+					s.EmitM(MInst{Op: MOpUd2})
+				}
+			}
+		}
+	}
+
+	// Apply ISLE peephole optimizations before encoding!
+	_ = ApplyISLE(s)
+
+	// Encode MInsts to machine code, recording exact function offsets from fnStartMInst labels
+	s.EncodeMInsts()
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < MaxFuncs; fi++ {
+		lbl := fnStartMInst[fi]
+		if usize(lbl) < MaxLabels && s.LabelBound[lbl] {
+			s.Funcs[fi].StartOff = s.Labels[lbl]
+		}
+	}
+	// Re-patch FixRel32Func now that s.Funcs[*].StartOff is populated!
+	for fi := u32(0); fi < s.FixupCount; fi++ {
+		fx := s.Fixups[fi]
+		if fx.Kind == FixRel32Func && usize(fx.Target) < MaxFuncs {
+			rel := i32(s.Funcs[fx.Target].StartOff) - i32(fx.CodeOff+4)
+			p := usize(fx.CodeOff)
+			s.Code[p+0] = byte(rel)
+			s.Code[p+1] = byte(rel >> 8)
+			s.Code[p+2] = byte(rel >> 16)
+			s.Code[p+3] = byte(rel >> 24)
+		}
+	}
+	return true
+}

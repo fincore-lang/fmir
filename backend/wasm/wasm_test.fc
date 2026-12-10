@@ -1,0 +1,66 @@
+package wasm_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/backend/wasm"
+)
+
+var m ir.Module
+var vm eval.VM
+var wst wasm.State
+
+func TestCompileFMIRToWasm32Binary(t *testing.T) {
+	m.Reset("wasm_demo", ir.LayoutWasm32())
+	p1 := [1]u32{ir.TyI64}
+	fid := m.AddFunc("sum_to", p1[:], ir.TyI64)
+	entry := m.AddBlock(fid, ir.HintNone)
+	hdr := m.AddBlock(fid, ir.HintLoopHeader)
+	body := m.AddBlock(fid, ir.HintNone)
+	exit := m.AddBlock(fid, ir.HintLoopExit)
+
+	pn := m.FuncParamVal(fid, 0)
+	c0 := m.EmitConstInt(entry, ir.TyI64, 0)
+	c1 := m.EmitConstInt(entry, ir.TyI64, 1)
+	ptrTy := m.Types.InternPtr(ir.TyI64, ir.AddrStack, true)
+	pI := m.NewVal(ptrTy)
+	m.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: 1})
+	pAcc := m.NewVal(ptrTy)
+	m.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pAcc, TypeID: ir.TyI64, A: 2})
+	m.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: c1})
+	m.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pAcc, B: c0})
+	m.Emit(entry, ir.Inst{Op: ir.OpBr, A: hdr})
+
+	curI := m.NewVal(ir.TyI64)
+	m.Emit(hdr, ir.Inst{Op: ir.OpLoad, Dst: curI, TypeID: ir.TyI64, A: pI})
+	cond := m.EmitCmp(hdr, ir.CmpSLe, curI, pn)
+	m.Emit(hdr, ir.Inst{Op: ir.OpCondBr, A: cond, B: body, C: exit})
+
+	curAcc := m.NewVal(ir.TyI64)
+	m.Emit(body, ir.Inst{Op: ir.OpLoad, Dst: curAcc, TypeID: ir.TyI64, A: pAcc})
+	newAcc := m.EmitBin(body, ir.BinAdd, ir.TyI64, curAcc, curI)
+	m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pAcc, B: newAcc})
+	nextI := m.EmitBin(body, ir.BinAdd, ir.TyI64, curI, c1)
+	m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: nextI})
+	m.Emit(body, ir.Inst{Op: ir.OpBr, A: hdr})
+
+	finalAcc := m.NewVal(ir.TyI64)
+	m.Emit(exit, ir.Inst{Op: ir.OpLoad, Dst: finalAcc, TypeID: ir.TyI64, A: pAcc})
+	m.EmitRet(exit, finalAcc)
+
+	// Oracle check
+	args := [1]i64{10}
+	r := vm.Run(&m, fid, args[:], 5000)
+	if !r.OK || r.IntVal != 55 {
+		t.Error("EvalVM expected 55")
+	}
+
+	// Emit Wasm32 binary
+	if !wasm.CompileModule(&m, &wst) {
+		t.Error("Wasm32 compilation failed")
+	}
+	if wst.OutLen < 40 || wst.OutBuf[0] != 0x00 || wst.OutBuf[1] != 'a' || wst.OutBuf[2] != 's' || wst.OutBuf[3] != 'm' {
+		t.Error("invalid Wasm32 magic header")
+	}
+}

@@ -1,0 +1,400 @@
+// Package wasm implements a pure Zero-Toolchain WebAssembly 1.0 + WASI Preview 1
+// binary backend for fMIR (`--target=wasm32`).
+// Emits standalone `.wasm` modules directly in memory with single-block fast path
+// and universal `loop + br_table` CFG dispatch for arbitrary Go/FinCore CFGs!
+package wasm pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	MaxWasmOut  usize = 262144
+	MaxWasmBody usize = 65536
+	MaxWasmSec  usize = 131072
+
+	WValI32 u8 = 0x7F
+	WValI64 u8 = 0x7E
+	WVoid   u8 = 0x40
+
+	WSecType   u8 = 1
+	WSecImport u8 = 2
+	WSecFunc   u8 = 3
+	WSecMemory u8 = 5
+	WSecGlobal u8 = 6
+	WSecExport u8 = 7
+	WSecCode   u8 = 10
+
+	WOpUnreachable u8 = 0x00
+	WOpNop         u8 = 0x01
+	WOpBlock       u8 = 0x02
+	WOpLoop        u8 = 0x03
+	WOpEnd         u8 = 0x0B
+	WOpBr          u8 = 0x0C
+	WOpBrIf        u8 = 0x0D
+	WOpBrTable     u8 = 0x0E
+	WOpReturn      u8 = 0x0F
+	WOpCall        u8 = 0x10
+	WOpDrop        u8 = 0x1A
+	WOpLocalGet    u8 = 0x20
+	WOpLocalSet    u8 = 0x21
+	WOpI64Load     u8 = 0x29
+	WOpI64Store    u8 = 0x37
+	WOpI32Const    u8 = 0x41
+	WOpI64Const    u8 = 0x42
+	WOpI64Eqz      u8 = 0x50
+	WOpI64Eq       u8 = 0x51
+	WOpI64Ne       u8 = 0x52
+	WOpI64LtS      u8 = 0x53
+	WOpI64LtU      u8 = 0x54
+	WOpI64GtS      u8 = 0x55
+	WOpI64GtU      u8 = 0x56
+	WOpI64LeS      u8 = 0x57
+	WOpI64LeU      u8 = 0x58
+	WOpI64GeS      u8 = 0x59
+	WOpI64GeU      u8 = 0x5A
+	WOpI64Add      u8 = 0x7C
+	WOpI64Sub      u8 = 0x7D
+	WOpI64Mul      u8 = 0x7E
+	WOpI64DivS     u8 = 0x7F
+	WOpI64DivU     u8 = 0x80
+	WOpI64RemS     u8 = 0x81
+	WOpI64RemU     u8 = 0x82
+	WOpI64And      u8 = 0x83
+	WOpI64Or       u8 = 0x84
+	WOpI64Xor      u8 = 0x85
+	WOpI64Shl      u8 = 0x86
+	WOpI64ShrS     u8 = 0x87
+	WOpI64ShrU     u8 = 0x88
+	WOpI32WrapI64  u8 = 0xA7
+	WOpI64ExtI32U  u8 = 0xAD
+)
+
+type State struct {
+	OutBuf   [MaxWasmOut]byte
+	OutLen   usize
+	SecBuf   [MaxWasmSec]byte
+	SecLen   usize
+	BodyBuf  [MaxWasmBody]byte
+	BodyLen  usize
+	CodeSec  [MaxWasmSec]byte
+	CodeLen  usize
+	ValLocal [4096]u32
+	ValBase  u32
+}
+
+func (w *State) Reset() {
+	w.OutLen = 0
+	w.SecLen = 0
+	w.BodyLen = 0
+	w.CodeLen = 0
+}
+
+func appendU8(buf []byte, ln *usize, v u8) {
+	if *ln < len(buf) { buf[*ln] = v; *ln++ }
+}
+
+func appendUleb(buf []byte, ln *usize, val u32) {
+	v := val
+	for step := u32(0); step < 6; step++ {
+		b := u8(v & 0x7F)
+		v >>= 7
+		if v != 0 { appendU8(buf, ln, b|0x80) } else { appendU8(buf, ln, b); return }
+	}
+}
+
+func appendSleb64(buf []byte, ln *usize, val i64) {
+	v := val
+	for step := u32(0); step < 10; step++ {
+		b := u8(v & 0x7F)
+		v >>= 7
+		more := !((v == 0 && (b&0x40) == 0) || (v == -1 && (b&0x40) != 0))
+		if more { appendU8(buf, ln, b|0x80) } else { appendU8(buf, ln, b); return }
+	}
+}
+
+func appendStr(buf []byte, ln *usize, s const []byte) {
+	appendUleb(buf, ln, u32(len(s)))
+	for i := usize(0); i < len(s); i++ { appendU8(buf, ln, s[i]) }
+}
+
+func (w *State) flushSection(secID u8) {
+	appendU8(w.OutBuf[:], &w.OutLen, secID)
+	appendUleb(w.OutBuf[:], &w.OutLen, u32(w.SecLen))
+	for i := usize(0); i < w.SecLen; i++ {
+		appendU8(w.OutBuf[:], &w.OutLen, w.SecBuf[i])
+	}
+	w.SecLen = 0
+}
+
+func (w const *State) locOf(v u32) u32 {
+	if v < w.ValBase { return 0 }
+	idx := usize(v - w.ValBase)
+	if idx >= 4096 { return 0 }
+	return w.ValLocal[idx]
+}
+
+func (w *State) emitInstsInBlock(m const *ir.Module, fn ir.Func, blk ir.Block, pcLoc u32, spLoc u32, multiBlock bool) {
+	for ii := u32(0); ii < blk.InstCount; ii++ {
+		ins := m.Insts[blk.InstStart+ii]
+		op := ins.Op
+		if op == ir.OpNop || op == ir.OpAssume || op == ir.OpLoc || op == ir.OpTrustBoundary ||
+			op == ir.OpRegionEnter || op == ir.OpRegionExit || op == ir.OpEndBorrow {
+			continue
+		} else if op == ir.OpConstInt {
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Const)
+			appendSleb64(w.BodyBuf[:], &w.BodyLen, m.Consts[ins.A])
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet)
+			appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.Dst))
+		} else if op == ir.OpCopy || op == ir.OpBorrow || op == ir.OpBorrowMut {
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.A))
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.Dst))
+		} else if op == ir.OpAlloca {
+			// Allocate 8 bytes on linear-memory shadow stack (local spLoc)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, spLoc)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, 8)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Sub)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, spLoc)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, spLoc)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.Dst))
+		} else if op == ir.OpLoad {
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.A))
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI32WrapI64)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Load); appendUleb(w.BodyBuf[:], &w.BodyLen, 3); appendUleb(w.BodyBuf[:], &w.BodyLen, ins.B)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.Dst))
+		} else if op == ir.OpStore {
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.A))
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI32WrapI64)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.B))
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Store); appendUleb(w.BodyBuf[:], &w.BodyLen, 3); appendUleb(w.BodyBuf[:], &w.BodyLen, ins.C)
+		} else if op == ir.OpBinary {
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.A))
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.B))
+			var wop u8 = WOpI64Add
+			if ins.Aux == ir.BinSub { wop = WOpI64Sub }
+			if ins.Aux == ir.BinMul { wop = WOpI64Mul }
+			if ins.Aux == ir.BinSDiv { wop = WOpI64DivS }
+			if ins.Aux == ir.BinUDiv { wop = WOpI64DivU }
+			if ins.Aux == ir.BinSRem { wop = WOpI64RemS }
+			if ins.Aux == ir.BinURem { wop = WOpI64RemU }
+			if ins.Aux == ir.BinAnd { wop = WOpI64And }
+			if ins.Aux == ir.BinOr { wop = WOpI64Or }
+			if ins.Aux == ir.BinXor { wop = WOpI64Xor }
+			if ins.Aux == ir.BinShl { wop = WOpI64Shl }
+			if ins.Aux == ir.BinLShr { wop = WOpI64ShrU }
+			if ins.Aux == ir.BinAShr { wop = WOpI64ShrS }
+			appendU8(w.BodyBuf[:], &w.BodyLen, wop)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.Dst))
+		} else if op == ir.OpCmp {
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.A))
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.B))
+			var cop u8 = WOpI64Eq
+			if ins.Aux == ir.CmpNe { cop = WOpI64Ne }
+			if ins.Aux == ir.CmpSLt { cop = WOpI64LtS }
+			if ins.Aux == ir.CmpSLe { cop = WOpI64LeS }
+			if ins.Aux == ir.CmpSGt { cop = WOpI64GtS }
+			if ins.Aux == ir.CmpSGe { cop = WOpI64GeS }
+			if ins.Aux == ir.CmpULt { cop = WOpI64LtU }
+			if ins.Aux == ir.CmpULe { cop = WOpI64LeU }
+			if ins.Aux == ir.CmpUGt { cop = WOpI64GtU }
+			if ins.Aux == ir.CmpUGe { cop = WOpI64GeU }
+			appendU8(w.BodyBuf[:], &w.BodyLen, cop)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64ExtI32U)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.Dst))
+		} else if op == ir.OpCall {
+			for k := u32(0); k < ins.C; k++ {
+				appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet)
+				appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(m.Args[ins.B+k]))
+			}
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpCall)
+			appendUleb(w.BodyBuf[:], &w.BodyLen, ins.A)
+			if ins.Dst != 0 {
+				appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet)
+				appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.Dst))
+			}
+		} else if op == ir.OpBr && multiBlock {
+			targetRel := ins.A - fn.BlockStart
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI32Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, i64(targetRel))
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, pcLoc)
+		} else if op == ir.OpCondBr && multiBlock {
+			tRel := ins.B - fn.BlockStart
+			fRel := ins.C - fn.BlockStart
+			// pc = (cond != 0) ? tRel : fRel
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI32Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, i64(tRel))
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI32Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, i64(fRel))
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.A))
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI32WrapI64)
+			appendU8(w.BodyBuf[:], &w.BodyLen, 0x1B) // select
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, pcLoc)
+		} else if op == ir.OpReturn {
+			if ins.Aux >= 1 && ins.A != 0 {
+				appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet)
+				appendUleb(w.BodyBuf[:], &w.BodyLen, w.locOf(ins.A))
+			}
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpReturn)
+		} else if op == ir.OpUnreachable {
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpUnreachable)
+		}
+	}
+}
+
+// CompileModule compiles an fMIR Module into a valid WebAssembly 1.0 binary
+// module exporting all functions + linear memory into `w.OutBuf[:w.OutLen]`.
+func CompileModule(m const *ir.Module, w *State) bool {
+	w.Reset()
+
+	// Magic `\0asm` + version 1
+	appendU8(w.OutBuf[:], &w.OutLen, 0x00); appendU8(w.OutBuf[:], &w.OutLen, 'a')
+	appendU8(w.OutBuf[:], &w.OutLen, 's'); appendU8(w.OutBuf[:], &w.OutLen, 'm')
+	appendU8(w.OutBuf[:], &w.OutLen, 1); appendU8(w.OutBuf[:], &w.OutLen, 0)
+	appendU8(w.OutBuf[:], &w.OutLen, 0); appendU8(w.OutBuf[:], &w.OutLen, 0)
+
+	// Section 1: Type section (1 signature per function; all scalar params/rets as i64)
+	appendUleb(w.SecBuf[:], &w.SecLen, m.FuncCount)
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		appendU8(w.SecBuf[:], &w.SecLen, 0x60) // func type
+		appendUleb(w.SecBuf[:], &w.SecLen, fn.ParamCount)
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			appendU8(w.SecBuf[:], &w.SecLen, WValI64)
+		}
+		if fn.RetTypeID != ir.TyVoid && fn.RetTypeID != ir.TyInvalid {
+			appendUleb(w.SecBuf[:], &w.SecLen, 1)
+			appendU8(w.SecBuf[:], &w.SecLen, WValI64)
+		} else {
+			appendUleb(w.SecBuf[:], &w.SecLen, 0)
+		}
+	}
+	w.flushSection(WSecType)
+
+	// Section 3: Function section
+	appendUleb(w.SecBuf[:], &w.SecLen, m.FuncCount)
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		appendUleb(w.SecBuf[:], &w.SecLen, fi)
+	}
+	w.flushSection(WSecFunc)
+
+	// Section 5: Memory section (1 page = 64 KiB)
+	appendUleb(w.SecBuf[:], &w.SecLen, 1)
+	appendU8(w.SecBuf[:], &w.SecLen, 0x00) // min only
+	appendUleb(w.SecBuf[:], &w.SecLen, 1)
+	w.flushSection(WSecMemory)
+
+	// Section 7: Export section (memory + all functions)
+	appendUleb(w.SecBuf[:], &w.SecLen, 1+m.FuncCount)
+	appendStr(w.SecBuf[:], &w.SecLen, const []byte("memory"))
+	appendU8(w.SecBuf[:], &w.SecLen, 0x02) // memory
+	appendUleb(w.SecBuf[:], &w.SecLen, 0)
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		appendStr(w.SecBuf[:], &w.SecLen, m.Strings.Slice(m.Funcs[fi].NameStr))
+		appendU8(w.SecBuf[:], &w.SecLen, 0x00) // func
+		appendUleb(w.SecBuf[:], &w.SecLen, fi)
+	}
+	w.flushSection(WSecExport)
+
+	// Section 10: Code section
+	w.CodeLen = 0
+	appendUleb(w.CodeSec[:], &w.CodeLen, m.FuncCount)
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		w.BodyLen = 0
+
+		// Map ValueIDs to Wasm locals: [0..ParamCount) = params, then extra i64 locals + 1 i32 PC local
+		var minV u32 = m.ValCount
+		var maxV u32 = 0
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			pv := m.ParamVals[fn.ParamStart+pi]
+			if pv > 0 && pv < minV { minV = pv }
+			if pv > maxV { maxV = pv }
+		}
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Dst > 0 {
+					if ins.Dst < minV { minV = ins.Dst }
+					if ins.Dst > maxV { maxV = ins.Dst }
+				}
+			}
+		}
+		if minV > maxV { minV = 1 }
+		w.ValBase = minV
+		nextLoc := fn.ParamCount
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			pv := m.ParamVals[fn.ParamStart+pi]
+			if pv >= minV && usize(pv-minV) < 4096 {
+				w.ValLocal[usize(pv-minV)] = pi
+			}
+		}
+		for v := minV; v <= maxV && usize(v-minV) < 4096; v++ {
+			isParam := false
+			for pi := u32(0); pi < fn.ParamCount; pi++ {
+				if m.ParamVals[fn.ParamStart+pi] == v { isParam = true; break }
+			}
+			if !isParam {
+				w.ValLocal[usize(v-minV)] = nextLoc
+				nextLoc++
+			}
+		}
+		spLoc := nextLoc
+		nextLoc++
+		extraI64 := nextLoc - fn.ParamCount
+		pcLoc := nextLoc
+
+		// Local declarations: 2 groups (extraI64 of i64, 1 of i32 for pc)
+		appendUleb(w.BodyBuf[:], &w.BodyLen, 2)
+		appendUleb(w.BodyBuf[:], &w.BodyLen, extraI64)
+		appendU8(w.BodyBuf[:], &w.BodyLen, WValI64)
+		appendUleb(w.BodyBuf[:], &w.BodyLen, 1)
+		appendU8(w.BodyBuf[:], &w.BodyLen, WValI32)
+
+		// Initialize shadow stack pointer spLoc = 0xF000 (top of 64 KiB page)
+		appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, 0xF000)
+		appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, spLoc)
+
+		if fn.BlockCount <= 1 {
+			if fn.BlockCount == 1 {
+				w.emitInstsInBlock(m, fn, m.Blocks[fn.BlockStart], pcLoc, spLoc, false)
+			}
+		} else {
+			// Universal CFG PC-dispatch loop (`loop { block ... br_table }`)
+			nb := fn.BlockCount
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI32Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, 0)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalSet); appendUleb(w.BodyBuf[:], &w.BodyLen, pcLoc)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLoop); appendU8(w.BodyBuf[:], &w.BodyLen, WVoid)
+			for k := u32(0); k < nb; k++ {
+				appendU8(w.BodyBuf[:], &w.BodyLen, WOpBlock); appendU8(w.BodyBuf[:], &w.BodyLen, WVoid)
+			}
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpLocalGet); appendUleb(w.BodyBuf[:], &w.BodyLen, pcLoc)
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpBrTable)
+			appendUleb(w.BodyBuf[:], &w.BodyLen, nb)
+			for k := u32(0); k < nb; k++ {
+				appendUleb(w.BodyBuf[:], &w.BodyLen, k)
+			}
+			appendUleb(w.BodyBuf[:], &w.BodyLen, nb-1) // default
+			for k := u32(0); k < nb; k++ {
+				appendU8(w.BodyBuf[:], &w.BodyLen, WOpEnd) // close block k
+				w.emitInstsInBlock(m, fn, m.Blocks[fn.BlockStart+k], pcLoc, spLoc, true)
+				appendU8(w.BodyBuf[:], &w.BodyLen, WOpBr)
+				appendUleb(w.BodyBuf[:], &w.BodyLen, nb-1-k) // continue loop
+			}
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpEnd) // end loop
+		}
+		if fn.RetTypeID != ir.TyVoid && fn.RetTypeID != ir.TyInvalid {
+			appendU8(w.BodyBuf[:], &w.BodyLen, WOpI64Const); appendSleb64(w.BodyBuf[:], &w.BodyLen, 0)
+		}
+		appendU8(w.BodyBuf[:], &w.BodyLen, WOpEnd) // end function
+
+		appendUleb(w.CodeSec[:], &w.CodeLen, u32(w.BodyLen))
+		for bi := usize(0); bi < w.BodyLen; bi++ {
+			appendU8(w.CodeSec[:], &w.CodeLen, w.BodyBuf[bi])
+		}
+	}
+
+	appendU8(w.OutBuf[:], &w.OutLen, WSecCode)
+	appendUleb(w.OutBuf[:], &w.OutLen, u32(w.CodeLen))
+	for i := usize(0); i < w.CodeLen; i++ {
+		appendU8(w.OutBuf[:], &w.OutLen, w.CodeSec[i])
+	}
+	return true
+}
