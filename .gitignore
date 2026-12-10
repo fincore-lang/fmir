@@ -1,0 +1,8 @@
+bin/
+*.o
+*.out
+*.wasm
+*.uf2
+*.hex
+*.exe
+*.fmir.bin
