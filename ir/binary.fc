@@ -13,9 +13,10 @@ const (
 )
 
 func putU8(buf []byte, pos *usize, v u8) {
-	if *pos < len(buf) {
-		buf[*pos] = v
-		*pos++
+	p := *pos
+	if p < len(buf) {
+		buf[p] = v
+		*pos = p + 1
 	}
 }
 
@@ -37,11 +38,12 @@ func putU64(buf []byte, pos *usize, v u64) {
 }
 
 func getU8(buf const []byte, pos *usize) (u8, bool) {
-	if *pos >= len(buf) {
+	p := *pos
+	if p >= len(buf) {
 		return 0, false
 	}
-	v := buf[*pos]
-	*pos++
+	v := buf[p]
+	*pos = p + 1
 	return v, true
 }
 

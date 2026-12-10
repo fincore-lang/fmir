@@ -221,19 +221,21 @@ func (p const *StrPool) DiagSlice(idx u32) const []byte {
 // Byte buffer formatting helpers (zero allocations, Layer-2 Total).
 
 func BufAppendByte(buf []byte, pos *usize, c byte) {
-	if *pos < len(buf) {
-		buf[*pos] = c
-		*pos++
+	p := *pos
+	if p < len(buf) {
+		buf[p] = c
+		*pos = p + 1
 	}
 }
 
 func BufAppendBytes(buf []byte, pos *usize, src const []byte) {
 	for i := usize(0); i < len(src); i++ {
-		if *pos >= len(buf) {
+		p := *pos
+		if p >= len(buf) {
 			return
 		}
-		buf[*pos] = src[i]
-		*pos++
+		buf[p] = src[i]
+		*pos = p + 1
 	}
 }
 
