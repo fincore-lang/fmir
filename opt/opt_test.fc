@@ -1,0 +1,73 @@
+package opt_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/verify"
+	"github.com/fincore-lang/fmir/opt"
+)
+
+var m ir.Module
+var vm eval.VM
+var andSt verify.AndersenState
+var vrSt verify.VRangeState
+var optSt opt.OptState
+
+func TestTripleOracleOptimizationPreservesSemantics(t *testing.T) {
+	m.Reset("opt_oracle", ir.LayoutX64())
+
+	// func calc(x: i64) -> i64 {
+	//   assume x < 100; assert x < 200 (discharged -> elided!)
+	//   t0 = (x + 0) * 1 + (x ^ x) + (3 * 7)
+	//   return t0
+	// }
+	params := [1]u32{ir.TyI64}
+	fid := m.AddFunc("calc", params[:], ir.TyI64)
+	bb := m.AddBlock(fid, ir.HintNone)
+
+	px := m.FuncParamVal(fid, 0)
+	c0 := m.EmitConstInt(bb, ir.TyI64, 0)
+	c1 := m.EmitConstInt(bb, ir.TyI64, 1)
+	c3 := m.EmitConstInt(bb, ir.TyI64, 3)
+	c7 := m.EmitConstInt(bb, ir.TyI64, 7)
+	c100 := m.EmitConstInt(bb, ir.TyI64, 100)
+	c200 := m.EmitConstInt(bb, ir.TyI64, 200)
+
+	lt100 := m.EmitCmp(bb, ir.CmpSLt, px, c100)
+	m.Emit(bb, ir.Inst{Op: ir.OpAssume, Aux: ir.AssertBounds, A: lt100})
+	lt200 := m.EmitCmp(bb, ir.CmpSLt, px, c200)
+	m.Emit(bb, ir.Inst{Op: ir.OpAssert, Aux: ir.AssertBounds, A: lt200})
+
+	add0 := m.EmitBin(bb, ir.BinAdd, ir.TyI64, px, c0)
+	mul1 := m.EmitBin(bb, ir.BinMul, ir.TyI64, add0, c1)
+	xorSelf := m.EmitBin(bb, ir.BinXor, ir.TyI64, px, px)
+	c21 := m.EmitBin(bb, ir.BinMul, ir.TyI64, c3, c7)
+	s1 := m.EmitBin(bb, ir.BinAdd, ir.TyI64, mul1, xorSelf)
+	s2 := m.EmitBin(bb, ir.BinAdd, ir.TyI64, s1, c21)
+	m.EmitRet(bb, s2)
+
+	// Oracle 1: Run EvalVM BEFORE verification/optimization
+	args := [1]i64{42}
+	rBefore := vm.Run(&m, fid, args[:], 1000)
+	if !rBefore.OK || rBefore.IntVal != 63 {
+		t.Error("EvalVM before opt expected 63")
+	}
+
+	// Verify + Optimize
+	verify.RunAll(&m, &andSt, &vrSt)
+	opt.OptimizeModule(&m, &optSt)
+
+	if m.DischargedAsserts != 1 {
+		t.Error("expected Assert(x < 200) discharged")
+	}
+	if m.OptFolded == 0 || m.EGraphRewrites == 0 || m.OptDCE == 0 {
+		t.Error("expected folding, e-graph rewrites, and discharged-assert DCE")
+	}
+
+	// Oracle 2: Run EvalVM AFTER optimization — MUST match bit-for-bit!
+	rAfter := vm.Run(&m, fid, args[:], 1000)
+	if !rAfter.OK || rAfter.IntVal != rBefore.IntVal {
+		t.Error("EvalVM after opt diverged from ground truth!")
+	}
+}

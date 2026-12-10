@@ -1,0 +1,286 @@
+// Package verify implements fMIR's unified formal verification & static analysis
+// engine: Whole-Program Andersen Points-To + 5-Tier Zero-GC Memory Planner,
+// CHC/Flix-Lattice Int+Float (gamma-crown) Value-Range Verifier, Sunder/RustHorn
+// Prophecy Borrow & Linear/Termination Checker, TLA+ Temporal Invariant Checker,
+// tMIR GPU Eligibility Gate, and tRust JSON Audit Evidence Bundles.
+package verify pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	PtsWords usize = 8 // 8 * 64 = 512 alloc sites
+)
+
+type PtsSet struct {
+	W [PtsWords]u64
+}
+
+func (s *PtsSet) Set(bit u32) bool {
+	if usize(bit) >= ir.MaxAllocs {
+		return false
+	}
+	wi := usize(bit >> 6)
+	m := u64(1) << u64(bit&63)
+	if (s.W[wi] & m) != 0 {
+		return false
+	}
+	s.W[wi] |= m
+	return true
+}
+
+func (s const *PtsSet) Has(bit u32) bool {
+	if usize(bit) >= ir.MaxAllocs {
+		return false
+	}
+	return (s.W[usize(bit>>6)] & (u64(1) << u64(bit&63))) != 0
+}
+
+func (s *PtsSet) UnionFrom(other const *PtsSet) bool {
+	changed := false
+	for i := usize(0); i < PtsWords; i++ {
+		nw := s.W[i] | other.W[i]
+		if nw != s.W[i] {
+			s.W[i] = nw
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (s const *PtsSet) Disjoint(other const *PtsSet) bool {
+	for i := usize(0); i < PtsWords; i++ {
+		if (s.W[i] & other.W[i]) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (s const *PtsSet) PopCount() u32 {
+	var c u32 = 0
+	for i := usize(0); i < PtsWords; i++ {
+		x := s.W[i]
+		for step := u32(0); step < 64 && x != 0; step++ {
+			x &= x - 1
+			c++
+		}
+	}
+	return c
+}
+
+// AndersenState holds the whole-program points-to fixed-point arena (BSS-friendly).
+type AndersenState struct {
+	ValPts      [ir.MaxVals]PtsSet
+	FieldPts    [ir.MaxAllocs]PtsSet
+	GlobPts     PtsSet
+	RetPts      [ir.MaxFuncs]PtsSet
+	GlobAddrVal [ir.MaxVals]bool
+	Tier0Count  u32
+	Tier1Count  u32
+	Tier2LinCnt u32
+	Tier2RCCnt  u32
+	Tier3CycCnt u32
+}
+
+func (st *AndersenState) Reset(m const *ir.Module) {
+	st.GlobPts = PtsSet{}
+	st.Tier0Count = 0
+	st.Tier1Count = 0
+	st.Tier2LinCnt = 0
+	st.Tier2RCCnt = 0
+	st.Tier3CycCnt = 0
+	for i := u32(0); i < m.ValCount && usize(i) < ir.MaxVals; i++ {
+		st.ValPts[i] = PtsSet{}
+		st.GlobAddrVal[i] = false
+	}
+	for i := u32(0); i < m.AllocCount && usize(i) < ir.MaxAllocs; i++ {
+		st.FieldPts[i] = PtsSet{}
+	}
+	for i := u32(0); i < m.FuncCount && usize(i) < ir.MaxFuncs; i++ {
+		st.RetPts[i] = PtsSet{}
+	}
+}
+
+// SolveAndersen runs whole-program inclusion-based Andersen points-to fixed point,
+// classifies every AllocSite into the cheapest sound Zero-GC memory tier,
+// and stamps PFNoAlias / PFUniqueOwner onto fMIR instructions with ProofLineage.
+func SolveAndersen(m *ir.Module, st *AndersenState) {
+	st.Reset(m)
+
+	// 1. Seed allocation sites & global addresses
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if ins.Op == ir.OpAlloca || ins.Op == ir.OpAllocLinear {
+				if ins.Dst != 0 && ins.A > 0 && ins.A < m.AllocCount {
+					_ = st.ValPts[ins.Dst].Set(ins.A)
+					m.Allocs[ins.A].InstIdx = idx
+					m.Allocs[ins.A].FuncID = blk.FuncID
+				}
+			} else if ins.Op == ir.OpRegionAlloc {
+				if ins.Dst != 0 && ins.C > 0 && ins.C < m.AllocCount {
+					_ = st.ValPts[ins.Dst].Set(ins.C)
+					m.Allocs[ins.C].InstIdx = idx
+					m.Allocs[ins.C].FuncID = blk.FuncID
+				}
+			} else if ins.Op == ir.OpAddrGlobal && ins.Dst != 0 {
+				st.GlobAddrVal[ins.Dst] = true
+			}
+		}
+	}
+
+	// 2. Bounded fixed-point inclusion constraint propagation (Layer-2 Total)
+	var iters u32 = 0
+	for pass := u32(0); pass < 64; pass++ {
+		changed := false
+		iters++
+		for bi := u32(1); bi < m.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			fid := blk.FuncID
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				op := ins.Op
+				if op == ir.OpCopy || op == ir.OpFieldAddr || op == ir.OpIndexAddr ||
+					op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatMake || op == ir.OpFatData {
+					if ins.Dst != 0 && ins.A != 0 {
+						if st.ValPts[ins.Dst].UnionFrom(&st.ValPts[ins.A]) { changed = true }
+						if st.GlobAddrVal[ins.A] && !st.GlobAddrVal[ins.Dst] {
+							st.GlobAddrVal[ins.Dst] = true
+							changed = true
+						}
+					}
+				} else if op == ir.OpStore && ins.A != 0 && ins.B != 0 {
+					// *ptr(A) = val(B) => for each o in pts(A): field_pts(o) |= pts(B)
+					if st.GlobAddrVal[ins.A] {
+						if st.GlobPts.UnionFrom(&st.ValPts[ins.B]) { changed = true }
+					}
+					for a := u32(1); a < m.AllocCount; a++ {
+						if st.ValPts[ins.A].Has(a) {
+							if st.FieldPts[a].UnionFrom(&st.ValPts[ins.B]) { changed = true }
+						}
+					}
+				} else if op == ir.OpLoad && ins.Dst != 0 && ins.A != 0 {
+					// dst = *ptr(A) => for each o in pts(A): pts(dst) |= field_pts(o)
+					if st.GlobAddrVal[ins.A] {
+						if st.ValPts[ins.Dst].UnionFrom(&st.GlobPts) { changed = true }
+					}
+					for a := u32(1); a < m.AllocCount; a++ {
+						if st.ValPts[ins.A].Has(a) {
+							if st.ValPts[ins.Dst].UnionFrom(&st.FieldPts[a]) { changed = true }
+						}
+					}
+				} else if op == ir.OpReturn && ins.Aux >= 1 && ins.A != 0 {
+					if st.RetPts[fid].UnionFrom(&st.ValPts[ins.A]) { changed = true }
+				} else if op == ir.OpCall && ins.A < m.FuncCount {
+					callee := m.Funcs[ins.A]
+					for k := u32(0); k < ins.C && k < callee.ParamCount; k++ {
+						av := m.Args[ins.B+k]
+						pv := m.ParamVals[callee.ParamStart+k]
+						if av != 0 && pv != 0 && st.ValPts[pv].UnionFrom(&st.ValPts[av]) {
+							changed = true
+						}
+					}
+					if ins.Dst != 0 && st.ValPts[ins.Dst].UnionFrom(&st.RetPts[ins.A]) {
+						changed = true
+					}
+				} else if op == ir.OpContStart && ins.B != 0 {
+					// Escapes across fiber/continuation boundary!
+					for a := u32(1); a < m.AllocCount; a++ {
+						if st.ValPts[ins.B].Has(a) {
+							m.Allocs[a].Flags |= ir.AFEscapesFiber
+						}
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	m.AndersenIters = iters
+
+	// 3. Classify every AllocSite into 5-Tier Zero-GC Memory Engine & stamp ProofFlags
+	for a := u32(1); a < m.AllocCount; a++ {
+		site := &m.Allocs[a]
+		if st.GlobPts.Has(a) {
+			site.Flags |= ir.AFEscapesGlob | ir.AFNonLIFO
+		}
+		if site.FuncID < m.FuncCount && st.RetPts[site.FuncID].Has(a) {
+			site.Flags |= ir.AFEscapesRet
+		}
+		// Detect self-referential cycle (o in field_pts(o))
+		if st.FieldPts[a].Has(a) {
+			site.Flags |= ir.AFCyclic
+		}
+
+		// Count distinct aliasing stores/retains targeting `a`
+		var aliasCnt u8 = 0
+		for bi := u32(1); bi < m.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if (ins.Op == ir.OpRetain || ins.Op == ir.OpStore) && ins.B != 0 && st.ValPts[ins.B].Has(a) {
+					if aliasCnt < 250 { aliasCnt++ }
+				}
+			}
+		}
+		site.AliasCount = aliasCnt
+
+		// Tier decision: cheapest sound tier!
+		if (site.Flags & (ir.AFEscapesGlob | ir.AFEscapesRet | ir.AFEscapesFiber)) == 0 {
+			site.Tier = ir.Tier0Stack
+			site.Flags |= ir.AFUniqueLinear | ir.AFStackPromo
+			st.Tier0Count++
+			if site.InstIdx < m.InstCount {
+				m.AddProofFlags(site.FuncID, site.InstIdx, ir.PassAndersen, ir.PFUniqueOwner|ir.PFNoAlias|ir.PFDataRaceFree)
+			}
+		} else if (site.Flags&(ir.AFEscapesGlob|ir.AFEscapesFiber)) == 0 && (site.Flags&ir.AFEscapesRet) != 0 && aliasCnt <= 1 {
+			site.Tier = ir.Tier1Region
+			st.Tier1Count++
+			if site.InstIdx < m.InstCount {
+				m.AddProofFlags(site.FuncID, site.InstIdx, ir.PassAndersen, ir.PFDataRaceFree)
+			}
+		} else if (site.Flags & ir.AFCyclic) != 0 {
+			site.Tier = ir.Tier3Cycle
+			st.Tier3CycCnt++
+		} else if aliasCnt <= 1 && (site.Flags&ir.AFEscapesFiber) == 0 {
+			site.Tier = ir.Tier2Linear
+			site.Flags |= ir.AFUniqueLinear
+			st.Tier2LinCnt++
+			if site.InstIdx < m.InstCount {
+				m.AddProofFlags(site.FuncID, site.InstIdx, ir.PassAndersen, ir.PFUniqueOwner|ir.PFNoAlias)
+			}
+		} else {
+			site.Tier = ir.Tier2RC
+			st.Tier2RCCnt++
+		}
+	}
+
+	// 4. Stamp PFNotNull & PFNoAlias on loads/stores to single non-escaping objects
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if (ins.Op == ir.OpLoad || ins.Op == ir.OpStore) && ins.A != 0 {
+				pc := st.ValPts[ins.A].PopCount()
+				if pc >= 1 {
+					m.AddProofFlags(blk.FuncID, idx, ir.PassAndersen, ir.PFNotNull)
+				}
+				if pc == 1 {
+					// Check if the single target is uniquely owned / stack-local
+					for a := u32(1); a < m.AllocCount; a++ {
+						if st.ValPts[ins.A].Has(a) && (m.Allocs[a].Flags&ir.AFUniqueLinear) != 0 {
+							m.AddProofFlags(blk.FuncID, idx, ir.PassAndersen, ir.PFNoAlias|ir.PFDataRaceFree)
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+}

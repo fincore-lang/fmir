@@ -1,0 +1,79 @@
+// Machine-Readable JSON Evidence Bundle & Proof Lineage Emitter (`verify/audit.fc`).
+// Mirrors tRust (`tcargo trust check --format json`) & tMIR's ProofLineageManifest:
+// emits a deterministic, zero-GC JSON verification certificate for any language
+// compiled through fMIR (FinCore, ZeroGo, etc.).
+package verify pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+func EmitAuditJSON(m const *ir.Module, andSt const *AndersenState, buf []byte) usize {
+	var pos usize = 0
+	ir.BufAppendStr(buf, &pos, "{\n  \"schema\": \"fmir-evidence-v1\",\n  \"module\": \"")
+	ir.BufAppendBytes(buf, &pos, m.Strings.Slice(m.NameStr))
+	ir.BufAppendStr(buf, &pos, "\",\n  \"summary\": {\n")
+	ir.BufAppendStr(buf, &pos, "    \"functions\": ")
+	ir.BufAppendU64(buf, &pos, u64(m.FuncCount))
+	ir.BufAppendStr(buf, &pos, ",\n    \"total_asserts\": ")
+	ir.BufAppendU64(buf, &pos, u64(m.TotalAsserts))
+	ir.BufAppendStr(buf, &pos, ",\n    \"discharged_asserts\": ")
+	ir.BufAppendU64(buf, &pos, u64(m.DischargedAsserts))
+	ir.BufAppendStr(buf, &pos, ",\n    \"vrange_bce\": ")
+	ir.BufAppendU64(buf, &pos, u64(m.VRangeBCE))
+	ir.BufAppendStr(buf, &pos, ",\n    \"float_bounds_proven\": ")
+	ir.BufAppendU64(buf, &pos, u64(m.FloatBoundsProven))
+	ir.BufAppendStr(buf, &pos, ",\n    \"gpu_eligible_funcs\": ")
+	ir.BufAppendU64(buf, &pos, u64(m.GPUEligibleFuncs))
+	ir.BufAppendStr(buf, &pos, ",\n    \"trust_boundaries\": ")
+	ir.BufAppendU64(buf, &pos, u64(m.TrustBoundaries))
+	ir.BufAppendStr(buf, &pos, ",\n    \"errors\": ")
+	ir.BufAppendU64(buf, &pos, u64(m.Strings.ErrorCount()))
+	ir.BufAppendStr(buf, &pos, "\n  },\n  \"memory_tiers\": {\n")
+	ir.BufAppendStr(buf, &pos, "    \"tier0_stack\": ")
+	ir.BufAppendU64(buf, &pos, u64(andSt.Tier0Count))
+	ir.BufAppendStr(buf, &pos, ",\n    \"tier1_region\": ")
+	ir.BufAppendU64(buf, &pos, u64(andSt.Tier1Count))
+	ir.BufAppendStr(buf, &pos, ",\n    \"tier2_linear\": ")
+	ir.BufAppendU64(buf, &pos, u64(andSt.Tier2LinCnt))
+	ir.BufAppendStr(buf, &pos, ",\n    \"tier2_rc\": ")
+	ir.BufAppendU64(buf, &pos, u64(andSt.Tier2RCCnt))
+	ir.BufAppendStr(buf, &pos, ",\n    \"tier3_cycle\": ")
+	ir.BufAppendU64(buf, &pos, u64(andSt.Tier3CycCnt))
+	ir.BufAppendStr(buf, &pos, "\n  },\n  \"proof_lineage\": {\n    \"entries\": ")
+	ir.BufAppendU64(buf, &pos, u64(m.LineageCount))
+	ir.BufAppendStr(buf, &pos, ",\n    \"head_witness\": \"")
+	var hw u64 = 0
+	if m.LineageCount > 0 {
+		hw = m.Lineage[m.LineageCount-1].Witness
+	}
+	ir.BufAppendHex64(buf, &pos, hw)
+	ir.BufAppendStr(buf, &pos, "\"\n  },\n  \"functions\": [\n")
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		if fi > 0 { ir.BufAppendStr(buf, &pos, ",\n") }
+		ir.BufAppendStr(buf, &pos, "    {\"name\": \"")
+		ir.BufAppendBytes(buf, &pos, m.Strings.Slice(fn.NameStr))
+		ir.BufAppendStr(buf, &pos, "\", \"gpu_safe\": ")
+		if fn.IsGPUSafe { ir.BufAppendStr(buf, &pos, "true") } else { ir.BufAppendStr(buf, &pos, "false") }
+		ir.BufAppendStr(buf, &pos, ", \"terminates\": ")
+		if fn.IsTerminating { ir.BufAppendStr(buf, &pos, "true") } else { ir.BufAppendStr(buf, &pos, "false") }
+		ir.BufAppendStr(buf, &pos, ", \"cap_mask\": ")
+		ir.BufAppendU64(buf, &pos, u64(fn.CapMask))
+		ir.BufAppendStr(buf, &pos, ", \"trust\": ")
+		ir.BufAppendU64(buf, &pos, u64(fn.TrustLevel))
+		ir.BufAppendByte(buf, &pos, '}')
+	}
+	ir.BufAppendStr(buf, &pos, "\n  ]\n}\n")
+	return pos
+}
+
+// RunAll executes the complete fMIR formal verification suite in canonical order.
+func RunAll(m *ir.Module, andSt *AndersenState, vrSt *VRangeState) {
+	_ = ir.LowerBuiltInDialects(m)
+	SolveAndersen(m, andSt)
+	RunVRange(m, vrSt)
+	RunLinearAndTermination(m)
+	RunTemporalChecks(m)
+	RunGPUGate(m)
+}

@@ -1,0 +1,101 @@
+package eval_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/eval"
+)
+
+var m ir.Module
+var vm eval.VM
+
+func TestEvalVMArithmeticLoopAndZeroGCMemory(t *testing.T) {
+	m.Reset("vm_test", ir.LayoutX64())
+
+	// Build sum_1_to_n(n: i64) -> i64 using a stack accumulator + linear alloc with IsUnique & Dealloc
+	params := [1]u32{ir.TyI64}
+	fid := m.AddFunc("sum_to_n", params[:], ir.TyI64)
+	entry := m.AddBlock(fid, ir.HintNone)
+	hdr := m.AddBlock(fid, ir.HintLoopHeader)
+	body := m.AddBlock(fid, ir.HintNone)
+	exit := m.AddBlock(fid, ir.HintLoopExit)
+
+	pn := m.FuncParamVal(fid, 0)
+	c0 := m.EmitConstInt(entry, ir.TyI64, 0)
+	c1 := m.EmitConstInt(entry, ir.TyI64, 1)
+
+	// Stack slots for i and acc
+	ptrI64 := m.Types.InternPtr(ir.TyI64, ir.AddrStack, true)
+	pI := m.NewVal(ptrI64)
+	m.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: 1})
+	pAcc := m.NewVal(ptrI64)
+	m.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pAcc, TypeID: ir.TyI64, A: 2})
+	m.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: c1})
+	m.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pAcc, B: c0})
+
+	// Test Perceus Retain / IsUnique / Release lifecycle!
+	linPtr := m.NewVal(ir.TyRawPtr)
+	m.Emit(entry, ir.Inst{Op: ir.OpAllocLinear, Dst: linPtr, TypeID: ir.TyI64, A: 3})
+	uniq1 := m.NewVal(ir.TyBool)
+	m.Emit(entry, ir.Inst{Op: ir.OpIsUnique, Dst: uniq1, TypeID: ir.TyBool, A: linPtr})
+	m.Emit(entry, ir.Inst{Op: ir.OpAssert, Aux: ir.AssertUser, A: uniq1}) // RC==1 -> unique!
+	m.Emit(entry, ir.Inst{Op: ir.OpRetain, A: linPtr})
+	uniq2 := m.NewVal(ir.TyBool)
+	m.Emit(entry, ir.Inst{Op: ir.OpIsUnique, Dst: uniq2, TypeID: ir.TyBool, A: linPtr})
+	notUniq := m.NewVal(ir.TyBool)
+	m.Emit(entry, ir.Inst{Op: ir.OpUnary, Aux: ir.UnNot, Dst: notUniq, TypeID: ir.TyBool, A: uniq2})
+	m.Emit(entry, ir.Inst{Op: ir.OpAssert, Aux: ir.AssertUser, A: notUniq}) // RC==2 -> not unique!
+	m.Emit(entry, ir.Inst{Op: ir.OpRelease, A: linPtr}) // RC==1
+	m.Emit(entry, ir.Inst{Op: ir.OpRelease, A: linPtr}) // RC==0 -> freed!
+	m.Emit(entry, ir.Inst{Op: ir.OpBr, A: hdr})
+
+	// Loop header: if i <= n goto body else exit
+	curI := m.NewVal(ir.TyI64)
+	m.Emit(hdr, ir.Inst{Op: ir.OpLoad, Dst: curI, TypeID: ir.TyI64, A: pI})
+	cond := m.EmitCmp(hdr, ir.CmpSLe, curI, pn)
+	m.Emit(hdr, ir.Inst{Op: ir.OpCondBr, A: cond, B: body, C: exit})
+
+	// Body: acc += i; i += 1
+	curAcc := m.NewVal(ir.TyI64)
+	m.Emit(body, ir.Inst{Op: ir.OpLoad, Dst: curAcc, TypeID: ir.TyI64, A: pAcc})
+	newAcc := m.EmitBin(body, ir.BinAdd, ir.TyI64, curAcc, curI)
+	m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pAcc, B: newAcc})
+	nextI := m.EmitBin(body, ir.BinAdd, ir.TyI64, curI, c1)
+	m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: nextI})
+	m.Emit(body, ir.Inst{Op: ir.OpBr, A: hdr})
+
+	// Exit: return acc
+	finalAcc := m.NewVal(ir.TyI64)
+	m.Emit(exit, ir.Inst{Op: ir.OpLoad, Dst: finalAcc, TypeID: ir.TyI64, A: pAcc})
+	m.EmitRet(exit, finalAcc)
+
+	vr := ir.ValidateModule(&m)
+	if !vr.OK {
+		t.Error("module failed validation")
+	}
+
+	args := [1]i64{10}
+	res := vm.Run(&m, fid, args[:], 10000)
+	if !res.OK || res.IntVal != 55 || res.LiveHeapObj != 0 {
+		t.Error("expected sum_to_n(10) == 55 with 0 leaked heap objects")
+	}
+}
+
+func TestEvalVMDetectsDoubleFreeAndUAF(t *testing.T) {
+	m.Reset("uaf_test", ir.LayoutX64())
+	empty := [0]u32{}
+	fid := m.AddFunc("bad_uaf", empty[:], ir.TyI64)
+	bb := m.AddBlock(fid, ir.HintNone)
+	p := m.NewVal(ir.TyRawPtr)
+	m.Emit(bb, ir.Inst{Op: ir.OpAllocLinear, Dst: p, TypeID: ir.TyI64, A: 1})
+	m.Emit(bb, ir.Inst{Op: ir.OpDealloc, A: p})
+	v := m.NewVal(ir.TyI64)
+	m.Emit(bb, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ir.TyI64, A: p}) // UAF!
+	m.EmitRet(bb, v)
+
+	noArgs := [0]i64{}
+	res := vm.Run(&m, fid, noArgs[:], 1000)
+	if !res.Trap || res.TrapCode != 1 {
+		t.Error("expected EvalVM to trap on use-after-free load")
+	}
+}

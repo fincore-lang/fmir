@@ -1,0 +1,244 @@
+// Linear Resource Lifecycle, Sunder/RustHorn Prophecy Borrow Checker,
+// CFG Loop Progress, Call-Graph Termination & Syscall ABI Contracts (`verify/linear.fc`).
+package verify pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	MaxTrackedLin usize = 128
+	MaxBorrows    usize = 64
+
+	// Linux x86-64 syscall ABI contract classes (general kernel contracts)
+	SysContractNone     u8 = 0
+	SysContractProduce  u8 = 1 // open/socket/accept/epoll_create/mmap -> produces linear handle
+	SysContractConsume  u8 = 2 // close/munmap/shmdt -> consumes linear handle
+	SysContractBufferIO u8 = 3 // read/write -> requires fd>=0, len>=0; ensures 0<=n<=len
+	SysContractSockAddr u8 = 4 // bind/connect -> requires fd>=0, addrlen>=16
+)
+
+// ProphecyBorrow implements Sunder/RustHorn-style (current, final) tracking for
+// OpBorrowMut / OpEndBorrow without modeling a global mutable heap array!
+type ProphecyBorrow struct {
+	BorrowVal u32
+	TargetPtr u32
+	BorrowID  u32
+	IsMut     bool
+	Active    bool
+	Mutated   bool // true if Store occurred through BorrowVal before EndBorrow
+}
+
+type LinearTrack struct {
+	PtrVal   u32
+	AllocID  u32
+	Released bool
+	File     u16
+	Line     u32
+}
+
+func SyscallContractKind(trap i64) u8 {
+	if trap == 2 || trap == 9 || trap == 41 || trap == 43 || trap == 257 || trap == 288 || trap == 291 {
+		return SysContractProduce
+	}
+	if trap == 3 || trap == 11 || trap == 67 {
+		return SysContractConsume
+	}
+	if trap == 0 || trap == 1 {
+		return SysContractBufferIO
+	}
+	if trap == 42 || trap == 49 {
+		return SysContractSockAddr
+	}
+	return SysContractNone
+}
+
+// RunLinearAndTermination verifies:
+//   1. Linear allocs (OpAllocLinear) are released exactly once (no leak, no double-free)
+//   2. Sunder/RustHorn mutable borrow exclusivity (no overlapping BorrowMut on same ptr!)
+//   3. Call-graph unconditional self-recursion & simple CFG loop progress
+//   4. Kernel Syscall ABI contracts & OS Capability Mask inference (CapFS/CapNet/CapMem)
+func RunLinearAndTermination(m *ir.Module) {
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := &m.Funcs[fi]
+		if fn.BlockCount == 0 {
+			continue
+		}
+
+		var lins [MaxTrackedLin]LinearTrack
+		var linCnt usize = 0
+		var borrows [MaxBorrows]ProphecyBorrow
+		var borCnt usize = 0
+		hasUnboundedSelfLoop := false
+
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			bid := fn.BlockStart + rel
+			blk := m.Blocks[bid]
+			if blk.FuncID != fi {
+				continue
+			}
+
+			// Detect trivial infinite loop (block unconditionally branches directly to itself with no exit)
+			if blk.InstCount > 0 {
+				last := m.Insts[blk.InstStart+blk.InstCount-1]
+				if last.Op == ir.OpBr && last.A == bid {
+					hasUnboundedSelfLoop = true
+					fn.IsTerminating = false
+					m.LinearBugs++
+					m.Strings.AddError(last.File, last.Line, 0, "[FMIR-E006] non-terminating unconditional self-loop")
+				}
+			}
+
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+
+				if ins.Op == ir.OpAllocLinear {
+					fn.CapMask |= ir.CapMem
+					if linCnt < MaxTrackedLin {
+						lins[linCnt] = LinearTrack{PtrVal: ins.Dst, AllocID: ins.A, Released: false, File: ins.File, Line: ins.Line}
+						linCnt++
+					}
+				} else if ins.Op == ir.OpDealloc || ins.Op == ir.OpRelease {
+					for li := usize(0); li < linCnt; li++ {
+						if lins[li].PtrVal == ins.A {
+							if lins[li].Released && ins.Op == ir.OpDealloc {
+								m.LinearBugs++
+								m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-E005] double-dealloc of linear resource")
+							}
+							lins[li].Released = true
+							m.AddProofFlags(fi, idx, ir.PassLinear, ir.PFUniqueOwner)
+						}
+					}
+				} else if ins.Op == ir.OpBorrow || ins.Op == ir.OpBorrowMut {
+					isMut := (ins.Op == ir.OpBorrowMut)
+					// Check RustHorn/Sunder aliasing exclusivity: no active BorrowMut on same target!
+					for bi2 := usize(0); bi2 < borCnt; bi2++ {
+						if borrows[bi2].Active && borrows[bi2].TargetPtr == ins.A {
+							if isMut || borrows[bi2].IsMut {
+								m.LinearBugs++
+								m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-E003] overlapping mutable borrow violates RustHorn exclusivity")
+							}
+						}
+					}
+					if borCnt < MaxBorrows {
+						borrows[borCnt] = ProphecyBorrow{
+							BorrowVal: ins.Dst,
+							TargetPtr: ins.A,
+							BorrowID:  ins.B,
+							IsMut:     isMut,
+							Active:    true,
+						}
+						borCnt++
+						m.AddProofFlags(fi, idx, ir.PassLinear, ir.PFNoAlias)
+					}
+				} else if ins.Op == ir.OpStore {
+					for bi2 := usize(0); bi2 < borCnt; bi2++ {
+						if borrows[bi2].Active && borrows[bi2].BorrowVal == ins.A {
+							if !borrows[bi2].IsMut {
+								m.LinearBugs++
+								m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-E003] write through immutable shared borrow")
+							}
+							borrows[bi2].Mutated = true
+						}
+					}
+				} else if ins.Op == ir.OpEndBorrow {
+					for bi2 := usize(0); bi2 < borCnt; bi2++ {
+						if borrows[bi2].Active && (borrows[bi2].BorrowVal == ins.A || (ins.B != 0 && borrows[bi2].BorrowID == ins.B)) {
+							borrows[bi2].Active = false
+							m.AddProofFlags(fi, idx, ir.PassLinear, ir.PFDischarged)
+						}
+					}
+				} else if ins.Op == ir.OpReturn && ins.Aux >= 1 {
+					// Returning a linear pointer transfers ownership to caller (discharges local obligation!)
+					for li := usize(0); li < linCnt; li++ {
+						if lins[li].PtrVal == ins.A {
+							lins[li].Released = true
+						}
+					}
+				} else if ins.Op == ir.OpSyscall {
+					fn.IsPure = false
+					// Infer OS capability directly from syscall trap number!
+					if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
+						defIns := m.Insts[m.ValDefInst[ins.A]-1]
+						if defIns.Op == ir.OpConstInt && defIns.A < m.ConstCount {
+							trap := m.Consts[defIns.A]
+							if trap == 0 || trap == 1 || trap == 2 || trap == 3 || trap == 257 {
+								fn.CapMask |= ir.CapFS
+							} else if trap == 41 || trap == 42 || trap == 43 || trap == 49 || trap == 50 || trap == 288 {
+								fn.CapMask |= ir.CapNet
+							} else if trap == 9 || trap == 11 {
+								fn.CapMask |= ir.CapMem
+							} else if trap == 228 {
+								fn.CapMask |= ir.CapClock
+							} else {
+								fn.CapMask |= ir.CapProc
+							}
+							// Check ABI contract arguments when constant
+							ck := SyscallContractKind(trap)
+							if (ck == SysContractBufferIO || ck == SysContractConsume) && ins.C >= 1 {
+								fdVal := m.Args[ins.B]
+								if fdVal < m.ValCount && m.ValDefInst[fdVal] > 0 {
+									fdDef := m.Insts[m.ValDefInst[fdVal]-1]
+									if fdDef.Op == ir.OpConstInt && fdDef.A < m.ConstCount && m.Consts[fdDef.A] < 0 {
+										m.LinearBugs++
+										m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-E010] syscall contract violated: negative file descriptor")
+									}
+								}
+							}
+						}
+					}
+				} else if ins.Op == ir.OpTrustBoundary {
+					fn.CapMask |= ir.CapUnsafe
+					fn.TrustLevel = ir.TrustUnsafe
+				}
+			}
+		}
+
+		// Any unreleased linear resource at function exit is a static leak!
+		for li := usize(0); li < linCnt; li++ {
+			if !lins[li].Released {
+				m.LinearBugs++
+				m.Strings.AddError(lins[li].File, lins[li].Line, 0, "[FMIR-E001] linear resource leaked before function exit")
+			}
+		}
+
+		// Check unconditional direct self-recursion (single-block function calling itself unconditionally)
+		if fn.BlockCount == 1 && !hasUnboundedSelfLoop {
+			blk := m.Blocks[fn.EntryBlock]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpCall && ins.A == fi {
+					fn.IsTerminating = false
+					m.LinearBugs++
+					m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-E007] unconditional infinite self-recursion")
+					break
+				}
+			}
+		}
+	}
+
+	// Propagate CapMask transitively along the call graph (fixed point)
+	for round := u32(0); round < 16; round++ {
+		changed := false
+		for bi := u32(1); bi < m.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			caller := blk.FuncID
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpCall && ins.A < m.FuncCount {
+					old := m.Funcs[caller].CapMask
+					nw := old | m.Funcs[ins.A].CapMask
+					if nw != old {
+						m.Funcs[caller].CapMask = nw
+						m.Funcs[caller].IsPure = false
+						changed = true
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}

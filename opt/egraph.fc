@@ -1,0 +1,131 @@
+// Bounded E-Graph Algebraic & Bitwise Rewriter (`opt/egraph.fc`).
+// Phase-ordering-free algebraic simplification over fMIR expressions,
+// recording ProofLineage entries for every semantics-preserving rewrite.
+package opt pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+func isPow2I64(v i64) (u32, bool) {
+	if v <= 1 {
+		return 0, false
+	}
+	u := u64(v)
+	if (u & (u - 1)) != 0 {
+		return 0, false
+	}
+	var sh u32 = 0
+	for step := u32(0); step < 63 && u > 1; step++ {
+		u >>= 1
+		sh++
+	}
+	return sh, true
+}
+
+// RunEGraphRewrites applies algebraic identities and strength reduction across `m`.
+// Uses `isConst`/`constVal` populated by OptimizeModule.
+func RunEGraphRewrites(m *ir.Module, isConst const []bool, constVal const []i64) u32 {
+	var rewrites u32 = 0
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if ins.Op != ir.OpBinary || ins.Dst == 0 {
+				continue
+			}
+			a := ins.A
+			b := ins.B
+			if usize(a) >= len(isConst) || usize(b) >= len(isConst) {
+				continue
+			}
+			ca := isConst[a]
+			cb := isConst[b]
+			va := constVal[a]
+			vb := constVal[b]
+
+			// Self-identities: x - x = 0, x ^ x = 0, x & x = x, x | x = x
+			if a == b {
+				if ins.Aux == ir.BinSub || ins.Aux == ir.BinXor {
+					cid := m.AddConst(0)
+					m.Insts[idx] = ir.Inst{Op: ir.OpConstInt, Dst: ins.Dst, TypeID: ins.TypeID, A: cid, ProofFlags: ins.ProofFlags | ir.PFPure | ir.PFNoPanic}
+					m.RecordLineage(blk.FuncID, idx, ir.PassEGraph, 0, false, ir.PFPure)
+					rewrites++
+					continue
+				}
+				if ins.Aux == ir.BinAnd || ins.Aux == ir.BinOr {
+					m.Insts[idx] = ir.Inst{Op: ir.OpCopy, Dst: ins.Dst, TypeID: ins.TypeID, A: a, ProofFlags: ins.ProofFlags | ir.PFPure}
+					m.RecordLineage(blk.FuncID, idx, ir.PassEGraph, 0, false, ir.PFPure)
+					rewrites++
+					continue
+				}
+			}
+
+			// Right-operand algebraic identities
+			if cb {
+				if (ins.Aux == ir.BinAdd || ins.Aux == ir.BinSub || ins.Aux == ir.BinOr || ins.Aux == ir.BinXor || ins.Aux == ir.BinShl || ins.Aux == ir.BinLShr || ins.Aux == ir.BinAShr) && vb == 0 {
+					m.Insts[idx] = ir.Inst{Op: ir.OpCopy, Dst: ins.Dst, TypeID: ins.TypeID, A: a, ProofFlags: ins.ProofFlags | ir.PFPure}
+					m.RecordLineage(blk.FuncID, idx, ir.PassEGraph, 0, false, ir.PFPure)
+					rewrites++
+					continue
+				}
+				if (ins.Aux == ir.BinMul || ins.Aux == ir.BinSDiv || ins.Aux == ir.BinUDiv) && vb == 1 {
+					m.Insts[idx] = ir.Inst{Op: ir.OpCopy, Dst: ins.Dst, TypeID: ins.TypeID, A: a, ProofFlags: ins.ProofFlags | ir.PFPure}
+					m.RecordLineage(blk.FuncID, idx, ir.PassEGraph, 0, false, ir.PFPure)
+					rewrites++
+					continue
+				}
+				if (ins.Aux == ir.BinMul || ins.Aux == ir.BinAnd) && vb == 0 {
+					cid := m.AddConst(0)
+					m.Insts[idx] = ir.Inst{Op: ir.OpConstInt, Dst: ins.Dst, TypeID: ins.TypeID, A: cid, ProofFlags: ins.ProofFlags | ir.PFPure | ir.PFNoPanic}
+					m.RecordLineage(blk.FuncID, idx, ir.PassEGraph, 0, false, ir.PFPure)
+					rewrites++
+					continue
+				}
+				// Strength reduction: x * (2^k) -> x << k (when shift const can be reused)
+				if ins.Aux == ir.BinMul {
+					if sh, ok := isPow2I64(vb); ok {
+						// Find existing shift const value or create new const in-place?
+						// Re-use B only if we can rewrite B's const? No, B might be used elsewhere!
+						// Only strength-reduce if sh fits and we check a dedicated const value exists.
+						for ci := u32(0); ci < m.InstCount; ci++ {
+							if m.Insts[ci].Op == ir.OpConstInt && m.Insts[ci].A < m.ConstCount && m.Consts[m.Insts[ci].A] == i64(sh) && m.Insts[ci].Dst != 0 {
+								m.Insts[idx].Aux = ir.BinShl
+								m.Insts[idx].B = m.Insts[ci].Dst
+								m.AddProofFlags(blk.FuncID, idx, ir.PassEGraph, ir.PFShiftInRange)
+								rewrites++
+								break
+							}
+						}
+					}
+				}
+			}
+
+			// Left-operand commutative identities
+			if ca {
+				if (ins.Aux == ir.BinAdd || ins.Aux == ir.BinOr || ins.Aux == ir.BinXor) && va == 0 {
+					m.Insts[idx] = ir.Inst{Op: ir.OpCopy, Dst: ins.Dst, TypeID: ins.TypeID, A: b, ProofFlags: ins.ProofFlags | ir.PFPure}
+					m.RecordLineage(blk.FuncID, idx, ir.PassEGraph, 0, false, ir.PFPure)
+					rewrites++
+					continue
+				}
+				if ins.Aux == ir.BinMul && va == 1 {
+					m.Insts[idx] = ir.Inst{Op: ir.OpCopy, Dst: ins.Dst, TypeID: ins.TypeID, A: b, ProofFlags: ins.ProofFlags | ir.PFPure}
+					m.RecordLineage(blk.FuncID, idx, ir.PassEGraph, 0, false, ir.PFPure)
+					rewrites++
+					continue
+				}
+				if (ins.Aux == ir.BinMul || ins.Aux == ir.BinAnd) && va == 0 {
+					cid := m.AddConst(0)
+					m.Insts[idx] = ir.Inst{Op: ir.OpConstInt, Dst: ins.Dst, TypeID: ins.TypeID, A: cid, ProofFlags: ins.ProofFlags | ir.PFPure | ir.PFNoPanic}
+					m.RecordLineage(blk.FuncID, idx, ir.PassEGraph, 0, false, ir.PFPure)
+					rewrites++
+					continue
+				}
+			}
+		}
+	}
+	m.EGraphRewrites += rewrites
+	return rewrites
+}

@@ -1,0 +1,491 @@
+// Package eval implements the pure Layer-2 Total Reference Interpreter (`EvalVM`)
+// for fMIR. Serves as the ground-truth execution oracle for Triple-Oracle
+// differential testing (`EvalVM` == `O0 Native` == `O2 Native`), and enforces
+// deterministic zero-GC memory safety (stack, scoped regions, linear UAF/double-free
+// detection, and Perceus RC / IsUnique).
+package eval pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	VMMaxMem      usize = 65536 // 64 KiB flat virtual memory
+	VMMaxFrames   usize = 64
+	VMMaxVals     usize = 4096
+	VMMaxRegions  usize = 32
+	VMMaxHeapObjs usize = 256
+
+	// Memory layout inside VMState.Mem:
+	//   [0x0000..0x00FF) : null guard page (deref = trap!)
+	//   [0x0100..0x3FFF) : globals & rodata
+	//   [0x4000..0x7FFF) : stack (upward bump per call frame)
+	//   [0x8000..0xBFFF) : Tier-1 scoped region bump arena
+	//   [0xC000..0xFFFF) : Tier-2 linear/RC heap objects
+	VMGlobBase   u32 = 0x0100
+	VMStackBase  u32 = 0x4000
+	VMRegionBase u32 = 0x8000
+	VMHeapBase   u32 = 0xC000
+)
+
+type HeapObj struct {
+	Addr     u32
+	Size     u32
+	RefCount u32
+	Alive    bool
+	IsLinear bool
+}
+
+type Frame struct {
+	FuncID     u32
+	CurBlock   u32
+	InstOff    u32
+	StackMark  u32
+	RetDst     u32
+	ValBase    u32
+}
+
+type Result struct {
+	OK          bool
+	Trap        bool
+	TrapCode    u8 // 1=OOB/null, 2=div0, 3=assert, 4=UAF/double-free, 5=fuel, 6=unreachable
+	IntVal      i64
+	FloatVal    f64
+	IsFloat     bool
+	Steps       u32
+	LiveHeapObj u32 // >0 indicates memory leak!
+}
+
+type VM struct {
+	Mem         [VMMaxMem]byte
+	Vals        [ir.MaxVals]i64
+	FVal        [ir.MaxVals]f64
+	Frames      [VMMaxFrames]Frame
+	FrameDepth  usize
+	StackTop    u32
+	RegionTop   u32
+	RegionMarks [VMMaxRegions]u32
+	RegionDepth usize
+	HeapTop     u32
+	HeapObjs    [VMMaxHeapObjs]HeapObj
+	HeapCount   usize
+	GlobAddrs   [ir.MaxGlobals]u32
+}
+
+func (vm *VM) Reset(m const *ir.Module) {
+	vm.FrameDepth = 0
+	vm.StackTop = VMStackBase
+	vm.RegionTop = VMRegionBase
+	vm.RegionDepth = 0
+	vm.HeapTop = VMHeapBase
+	vm.HeapCount = 0
+	for i := usize(0); i < VMMaxMem; i++ {
+		vm.Mem[i] = 0
+	}
+	var gcur u32 = VMGlobBase
+	for gi := u32(0); gi < m.GlobalCount; gi++ {
+		sz := m.Types.SizeOf(m.Globals[gi].TypeID)
+		if sz < 8 { sz = 8 }
+		gcur = (gcur + 7) & ^u32(7)
+		vm.GlobAddrs[gi] = gcur
+		gcur += sz
+	}
+}
+
+func (vm *VM) readU64(addr u32, sz u32) (u64, bool) {
+	if addr < VMGlobBase || usize(addr)+usize(sz) > VMMaxMem {
+		return 0, false
+	}
+	// Check linear/RC heap UAF
+	if addr >= VMHeapBase {
+		okAlive := false
+		for i := usize(0); i < vm.HeapCount; i++ {
+			o := vm.HeapObjs[i]
+			if addr >= o.Addr && addr+sz <= o.Addr+o.Size {
+				if !o.Alive {
+					return 0, false // UAF trap!
+				}
+				okAlive = true
+				break
+			}
+		}
+		if !okAlive {
+			return 0, false
+		}
+	}
+	var v u64 = 0
+	for i := u32(0); i < sz && i < 8; i++ {
+		v |= u64(vm.Mem[usize(addr+i)]) << u64(i*8)
+	}
+	return v, true
+}
+
+func (vm *VM) writeU64(addr u32, sz u32, v u64) bool {
+	if addr < VMGlobBase || usize(addr)+usize(sz) > VMMaxMem {
+		return false
+	}
+	if addr >= VMHeapBase {
+		okAlive := false
+		for i := usize(0); i < vm.HeapCount; i++ {
+			o := vm.HeapObjs[i]
+			if addr >= o.Addr && addr+sz <= o.Addr+o.Size {
+				if !o.Alive {
+					return false // UAF write trap!
+				}
+				okAlive = true
+				break
+			}
+		}
+		if !okAlive {
+			return false
+		}
+	}
+	for i := u32(0); i < sz && i < 8; i++ {
+		vm.Mem[usize(addr+i)] = byte(v >> u64(i*8))
+	}
+	return true
+}
+
+func (vm *VM) findHeapObj(addr u32) (usize, bool) {
+	for i := usize(0); i < vm.HeapCount; i++ {
+		o := vm.HeapObjs[i]
+		if addr >= o.Addr && addr < o.Addr+o.Size {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (vm *VM) liveHeapCount() u32 {
+	var c u32 = 0
+	for i := usize(0); i < vm.HeapCount; i++ {
+		if vm.HeapObjs[i].Alive {
+			c++
+		}
+	}
+	return c
+}
+
+// Run executes function `funcID` with integer `args` up to `maxSteps` fuel.
+func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32) Result {
+	vm.Reset(m)
+	if funcID >= m.FuncCount {
+		return Result{Trap: true, TrapCode: 6}
+	}
+	fn := m.Funcs[funcID]
+	if fn.EntryBlock == 0 {
+		return Result{Trap: true, TrapCode: 6}
+	}
+	for i := u32(0); i < fn.ParamCount && usize(i) < len(args); i++ {
+		pv := m.ParamVals[fn.ParamStart+i]
+		vm.Vals[pv] = args[i]
+	}
+	vm.Frames[0] = Frame{
+		FuncID:    funcID,
+		CurBlock:  fn.EntryBlock,
+		InstOff:   0,
+		StackMark: vm.StackTop,
+	}
+	vm.FrameDepth = 1
+
+	for step := u32(0); step < maxSteps; step++ {
+		if vm.FrameDepth == 0 {
+			return Result{OK: true, Steps: step, LiveHeapObj: vm.liveHeapCount()}
+		}
+		fr := &vm.Frames[vm.FrameDepth-1]
+		blk := m.Blocks[fr.CurBlock]
+		if fr.InstOff >= blk.InstCount {
+			return Result{Trap: true, TrapCode: 6, Steps: step}
+		}
+		ins := m.Insts[blk.InstStart+fr.InstOff]
+		fr.InstOff++
+
+		op := ins.Op
+		if op == ir.OpNop || op == ir.OpLoc || op == ir.OpTrustBoundary {
+			continue
+		} else if op == ir.OpConstInt {
+			vm.Vals[ins.Dst] = m.Consts[ins.A]
+		} else if op == ir.OpConstFloat {
+			vm.FVal[ins.Dst] = m.FloatConsts[ins.A]
+		} else if op == ir.OpCopy {
+			vm.Vals[ins.Dst] = vm.Vals[ins.A]
+			vm.FVal[ins.Dst] = vm.FVal[ins.A]
+		} else if op == ir.OpUnary {
+			if ins.Aux == ir.UnNeg {
+				vm.Vals[ins.Dst] = -vm.Vals[ins.A]
+			} else if ins.Aux == ir.UnFNeg {
+				vm.FVal[ins.Dst] = -vm.FVal[ins.A]
+			} else if ins.Aux == ir.UnNot {
+				if vm.Vals[ins.A] == 0 { vm.Vals[ins.Dst] = 1 } else { vm.Vals[ins.Dst] = 0 }
+			} else if ins.Aux == ir.UnBitNot {
+				vm.Vals[ins.Dst] = ^vm.Vals[ins.A]
+			} else if ins.Aux == ir.UnPopCnt {
+				x := u64(vm.Vals[ins.A])
+				var c i64 = 0
+				for b := u32(0); b < 64 && x != 0; b++ {
+					x &= x - 1
+					c++
+				}
+				vm.Vals[ins.Dst] = c
+			}
+		} else if op == ir.OpBinary {
+			a := vm.Vals[ins.A]
+			b := vm.Vals[ins.B]
+			fa := vm.FVal[ins.A]
+			fb := vm.FVal[ins.B]
+			if ins.Aux == ir.BinAdd { vm.Vals[ins.Dst] = a + b }
+			if ins.Aux == ir.BinSub { vm.Vals[ins.Dst] = a - b }
+			if ins.Aux == ir.BinMul { vm.Vals[ins.Dst] = a * b }
+			if ins.Aux == ir.BinSDiv {
+				if b == 0 { return Result{Trap: true, TrapCode: 2, Steps: step} }
+				vm.Vals[ins.Dst] = a / b
+			}
+			if ins.Aux == ir.BinUDiv {
+				if b == 0 { return Result{Trap: true, TrapCode: 2, Steps: step} }
+				vm.Vals[ins.Dst] = i64(u64(a) / u64(b))
+			}
+			if ins.Aux == ir.BinSRem {
+				if b == 0 { return Result{Trap: true, TrapCode: 2, Steps: step} }
+				vm.Vals[ins.Dst] = a % b
+			}
+			if ins.Aux == ir.BinURem {
+				if b == 0 { return Result{Trap: true, TrapCode: 2, Steps: step} }
+				vm.Vals[ins.Dst] = i64(u64(a) % u64(b))
+			}
+			if ins.Aux == ir.BinAnd { vm.Vals[ins.Dst] = a & b }
+			if ins.Aux == ir.BinOr { vm.Vals[ins.Dst] = a | b }
+			if ins.Aux == ir.BinXor { vm.Vals[ins.Dst] = a ^ b }
+			if ins.Aux == ir.BinShl { vm.Vals[ins.Dst] = a << u64(b&63) }
+			if ins.Aux == ir.BinLShr { vm.Vals[ins.Dst] = i64(u64(a) >> u64(b&63)) }
+			if ins.Aux == ir.BinAShr { vm.Vals[ins.Dst] = a >> u64(b&63) }
+			if ins.Aux == ir.BinFAdd { vm.FVal[ins.Dst] = fa + fb }
+			if ins.Aux == ir.BinFSub { vm.FVal[ins.Dst] = fa - fb }
+			if ins.Aux == ir.BinFMul { vm.FVal[ins.Dst] = fa * fb }
+			if ins.Aux == ir.BinFDiv {
+				if fb == 0.0 { return Result{Trap: true, TrapCode: 2, Steps: step} }
+				vm.FVal[ins.Dst] = fa / fb
+			}
+			if ins.Aux == ir.BinFMin {
+				if fa < fb { vm.FVal[ins.Dst] = fa } else { vm.FVal[ins.Dst] = fb }
+			}
+			if ins.Aux == ir.BinFMax {
+				if fa > fb { vm.FVal[ins.Dst] = fa } else { vm.FVal[ins.Dst] = fb }
+			}
+		} else if op == ir.OpCmp {
+			a := vm.Vals[ins.A]
+			b := vm.Vals[ins.B]
+			fa := vm.FVal[ins.A]
+			fb := vm.FVal[ins.B]
+			r := false
+			if ins.Aux == ir.CmpEq { r = (a == b) }
+			if ins.Aux == ir.CmpNe { r = (a != b) }
+			if ins.Aux == ir.CmpSLt { r = (a < b) }
+			if ins.Aux == ir.CmpSLe { r = (a <= b) }
+			if ins.Aux == ir.CmpSGt { r = (a > b) }
+			if ins.Aux == ir.CmpSGe { r = (a >= b) }
+			if ins.Aux == ir.CmpULt { r = (u64(a) < u64(b)) }
+			if ins.Aux == ir.CmpULe { r = (u64(a) <= u64(b)) }
+			if ins.Aux == ir.CmpUGt { r = (u64(a) > u64(b)) }
+			if ins.Aux == ir.CmpUGe { r = (u64(a) >= u64(b)) }
+			if ins.Aux == ir.CmpFEq { r = (fa == fb) }
+			if ins.Aux == ir.CmpFNe { r = (fa != fb) }
+			if ins.Aux == ir.CmpFLt { r = (fa < fb) }
+			if ins.Aux == ir.CmpFLe { r = (fa <= fb) }
+			if ins.Aux == ir.CmpFGt { r = (fa > fb) }
+			if ins.Aux == ir.CmpFGe { r = (fa >= fb) }
+			if r { vm.Vals[ins.Dst] = 1 } else { vm.Vals[ins.Dst] = 0 }
+		} else if op == ir.OpSelect {
+			if vm.Vals[ins.A] != 0 {
+				vm.Vals[ins.Dst] = vm.Vals[ins.B]
+				vm.FVal[ins.Dst] = vm.FVal[ins.B]
+			} else {
+				vm.Vals[ins.Dst] = vm.Vals[ins.C]
+				vm.FVal[ins.Dst] = vm.FVal[ins.C]
+			}
+		} else if op == ir.OpCast {
+			if ins.Aux == ir.CastSIToFP {
+				vm.FVal[ins.Dst] = f64(vm.Vals[ins.A])
+			} else if ins.Aux == ir.CastFPToSI {
+				vm.Vals[ins.Dst] = i64(vm.FVal[ins.A])
+			} else if ins.Aux == ir.CastTrunc {
+				sz := m.Types.SizeOf(ins.TypeID)
+				if sz == 1 { vm.Vals[ins.Dst] = vm.Vals[ins.A] & 0xFF } else if sz == 2 { vm.Vals[ins.Dst] = vm.Vals[ins.A] & 0xFFFF } else if sz == 4 { vm.Vals[ins.Dst] = vm.Vals[ins.A] & 0xFFFFFFFF } else { vm.Vals[ins.Dst] = vm.Vals[ins.A] }
+			} else {
+				vm.Vals[ins.Dst] = vm.Vals[ins.A]
+				vm.FVal[ins.Dst] = vm.FVal[ins.A]
+			}
+		} else if op == ir.OpAlloca {
+			sz := m.Types.SizeOf(ins.TypeID)
+			if sz < 8 { sz = 8 }
+			if ins.B != 0 {
+				cnt := vm.Vals[ins.B]
+				if cnt > 0 { sz = sz * u32(cnt) }
+			}
+			addr := (vm.StackTop + 7) & ^u32(7)
+			if addr+sz >= VMRegionBase { return Result{Trap: true, TrapCode: 1, Steps: step} }
+			vm.StackTop = addr + sz
+			vm.Vals[ins.Dst] = i64(addr)
+		} else if op == ir.OpRegionEnter {
+			if vm.RegionDepth < VMMaxRegions {
+				vm.RegionMarks[vm.RegionDepth] = vm.RegionTop
+				vm.RegionDepth++
+			}
+			if ins.Dst != 0 { vm.Vals[ins.Dst] = i64(vm.RegionTop) }
+		} else if op == ir.OpRegionAlloc {
+			sz := m.Types.SizeOf(ins.TypeID)
+			if ins.B != 0 && vm.Vals[ins.B] > 0 { sz = u32(vm.Vals[ins.B]) }
+			if sz < 8 { sz = 8 }
+			addr := (vm.RegionTop + 7) & ^u32(7)
+			if addr+sz >= VMHeapBase { return Result{Trap: true, TrapCode: 1, Steps: step} }
+			vm.RegionTop = addr + sz
+			vm.Vals[ins.Dst] = i64(addr)
+		} else if op == ir.OpRegionExit {
+			if vm.RegionDepth > 0 {
+				vm.RegionDepth--
+				vm.RegionTop = vm.RegionMarks[vm.RegionDepth]
+			}
+		} else if op == ir.OpAllocLinear {
+			sz := m.Types.SizeOf(ins.TypeID)
+			if ins.B != 0 && vm.Vals[ins.B] > 0 { sz = u32(vm.Vals[ins.B]) }
+			if sz < 8 { sz = 8 }
+			addr := (vm.HeapTop + 7) & ^u32(7)
+			if usize(addr+sz) > VMMaxMem || vm.HeapCount >= VMMaxHeapObjs {
+				return Result{Trap: true, TrapCode: 1, Steps: step}
+			}
+			vm.HeapTop = addr + sz
+			vm.HeapObjs[vm.HeapCount] = HeapObj{Addr: addr, Size: sz, RefCount: 1, Alive: true, IsLinear: true}
+			vm.HeapCount++
+			vm.Vals[ins.Dst] = i64(addr)
+		} else if op == ir.OpDealloc {
+			addr := u32(vm.Vals[ins.A])
+			oi, ok := vm.findHeapObj(addr)
+			if !ok || !vm.HeapObjs[oi].Alive {
+				return Result{Trap: true, TrapCode: 4, Steps: step} // double-free trap!
+			}
+			vm.HeapObjs[oi].Alive = false
+			vm.HeapObjs[oi].RefCount = 0
+		} else if op == ir.OpRetain {
+			addr := u32(vm.Vals[ins.A])
+			oi, ok := vm.findHeapObj(addr)
+			if !ok || !vm.HeapObjs[oi].Alive {
+				return Result{Trap: true, TrapCode: 4, Steps: step}
+			}
+			vm.HeapObjs[oi].RefCount++
+		} else if op == ir.OpRelease {
+			addr := u32(vm.Vals[ins.A])
+			oi, ok := vm.findHeapObj(addr)
+			if !ok || !vm.HeapObjs[oi].Alive || vm.HeapObjs[oi].RefCount == 0 {
+				return Result{Trap: true, TrapCode: 4, Steps: step}
+			}
+			vm.HeapObjs[oi].RefCount--
+			if vm.HeapObjs[oi].RefCount == 0 {
+				vm.HeapObjs[oi].Alive = false
+			}
+		} else if op == ir.OpIsUnique {
+			addr := u32(vm.Vals[ins.A])
+			oi, ok := vm.findHeapObj(addr)
+			if ok && vm.HeapObjs[oi].Alive && vm.HeapObjs[oi].RefCount == 1 {
+				vm.Vals[ins.Dst] = 1
+			} else {
+				vm.Vals[ins.Dst] = 0
+			}
+		} else if op == ir.OpBorrow || op == ir.OpBorrowMut {
+			vm.Vals[ins.Dst] = vm.Vals[ins.A]
+		} else if op == ir.OpEndBorrow {
+			// no-op at runtime
+		} else if op == ir.OpAddrGlobal {
+			if ins.A < m.GlobalCount {
+				vm.Vals[ins.Dst] = i64(vm.GlobAddrs[ins.A])
+			}
+		} else if op == ir.OpFieldAddr {
+			vm.Vals[ins.Dst] = vm.Vals[ins.A] + i64(ins.B)
+		} else if op == ir.OpIndexAddr {
+			stride := ins.C
+			if stride == 0 { stride = 8 }
+			vm.Vals[ins.Dst] = vm.Vals[ins.A] + vm.Vals[ins.B]*i64(stride)
+		} else if op == ir.OpLoad {
+			sz := m.Types.SizeOf(ins.TypeID)
+			if sz == 0 { sz = 8 }
+			v, ok := vm.readU64(u32(vm.Vals[ins.A])+ins.B, sz)
+			if !ok { return Result{Trap: true, TrapCode: 1, Steps: step} }
+			vm.Vals[ins.Dst] = i64(v)
+		} else if op == ir.OpStore {
+			sz := m.Types.SizeOf(ins.TypeID)
+			if sz == 0 { sz = 8 }
+			if !vm.writeU64(u32(vm.Vals[ins.A])+ins.C, sz, u64(vm.Vals[ins.B])) {
+				return Result{Trap: true, TrapCode: 1, Steps: step}
+			}
+		} else if op == ir.OpZeroInit {
+			addr := u32(vm.Vals[ins.A])
+			for k := u32(0); k < ins.B; k++ {
+				if !vm.writeU64(addr+k, 1, 0) {
+					return Result{Trap: true, TrapCode: 1, Steps: step}
+				}
+			}
+		} else if op == ir.OpAssume {
+			// Assume is a verifier hint
+		} else if op == ir.OpAssert {
+			if vm.Vals[ins.A] == 0 {
+				return Result{Trap: true, TrapCode: 3, Steps: step}
+			}
+		} else if op == ir.OpBr {
+			fr.CurBlock = ins.A
+			fr.InstOff = 0
+		} else if op == ir.OpCondBr {
+			if vm.Vals[ins.A] != 0 {
+				fr.CurBlock = ins.B
+			} else {
+				fr.CurBlock = ins.C
+			}
+			fr.InstOff = 0
+		} else if op == ir.OpCall {
+			if vm.FrameDepth >= VMMaxFrames {
+				return Result{Trap: true, TrapCode: 5, Steps: step}
+			}
+			callee := m.Funcs[ins.A]
+			for k := u32(0); k < ins.C && k < callee.ParamCount; k++ {
+				pv := m.ParamVals[callee.ParamStart+k]
+				av := m.Args[ins.B+k]
+				vm.Vals[pv] = vm.Vals[av]
+				vm.FVal[pv] = vm.FVal[av]
+			}
+			vm.Frames[vm.FrameDepth] = Frame{
+				FuncID:    ins.A,
+				CurBlock:  callee.EntryBlock,
+				InstOff:   0,
+				StackMark: vm.StackTop,
+				RetDst:    ins.Dst,
+			}
+			vm.FrameDepth++
+		} else if op == ir.OpReturn {
+			var rInt i64 = 0
+			var rFlt f64 = 0.0
+			isFlt := false
+			if ins.Aux >= 1 && ins.A != 0 {
+				rInt = vm.Vals[ins.A]
+				rFlt = vm.FVal[ins.A]
+				isFlt = m.Types.IsFloat(m.ValType[ins.A])
+			}
+			retDst := fr.RetDst
+			vm.StackTop = fr.StackMark
+			vm.FrameDepth--
+			if vm.FrameDepth == 0 {
+				return Result{
+					OK:          true,
+					IntVal:      rInt,
+					FloatVal:    rFlt,
+					IsFloat:     isFlt,
+					Steps:       step,
+					LiveHeapObj: vm.liveHeapCount(),
+				}
+			}
+			if retDst != 0 {
+				vm.Vals[retDst] = rInt
+				vm.FVal[retDst] = rFlt
+			}
+		} else if op == ir.OpUnreachable {
+			return Result{Trap: true, TrapCode: 6, Steps: step}
+		}
+	}
+	return Result{Trap: true, TrapCode: 5, Steps: maxSteps}
+}

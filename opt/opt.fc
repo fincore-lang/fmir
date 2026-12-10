@@ -1,0 +1,210 @@
+// Package opt implements Target-Neutral Proof-Preserving Optimizations for fMIR:
+//   1. Constant folding (Int Binary, Unary, Cmp, Select)
+//   2. Copy propagation
+//   3. Bounded E-Graph algebraic simplification & strength reduction
+//   4. Proof-driven Assert elision (OpAssert with PFDischarged -> OpNop!)
+//   5. Pure Dead-Code Elimination (DCE)
+package opt pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+// OptState holds BSS-friendly scratch arenas so stack usage stays < 4 KiB.
+type OptState struct {
+	IsConst  [ir.MaxVals]bool
+	ConstVal [ir.MaxVals]i64
+	CopyOf   [ir.MaxVals]u32
+	UseCnt   [ir.MaxVals]u32
+}
+
+func (st *OptState) reset(n u32) {
+	for i := u32(0); i < n && usize(i) < ir.MaxVals; i++ {
+		st.IsConst[i] = false
+		st.ConstVal[i] = 0
+		st.CopyOf[i] = 0
+		st.UseCnt[i] = 0
+	}
+}
+
+func resolveCopy(st const *OptState, v u32) u32 {
+	cur := v
+	for step := u32(0); step < 16 && cur > 0 && usize(cur) < ir.MaxVals; step++ {
+		nxt := st.CopyOf[cur]
+		if nxt == 0 || nxt == cur {
+			break
+		}
+		cur = nxt
+	}
+	return cur
+}
+
+func isPureRemovable(op u8) bool {
+	return op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpCopy ||
+		op == ir.OpUnary || op == ir.OpCmp || op == ir.OpSelect ||
+		op == ir.OpFieldAddr || op == ir.OpCast
+}
+
+// OptimizeModule runs bounded fixpoint optimization passes over `m`.
+func OptimizeModule(m *ir.Module, st *OptState) {
+	for round := u32(0); round < 4; round++ {
+		st.reset(m.ValCount)
+		changed := false
+
+		// 1. Collect constants & copies + elide statically discharged asserts
+		for bi := u32(1); bi < m.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op == ir.OpConstInt && ins.Dst != 0 && ins.A < m.ConstCount {
+					st.IsConst[ins.Dst] = true
+					st.ConstVal[ins.Dst] = m.Consts[ins.A]
+				} else if ins.Op == ir.OpCopy && ins.Dst != 0 && ins.A != 0 {
+					st.CopyOf[ins.Dst] = ins.A
+				} else if ins.Op == ir.OpAssert && (ins.ProofFlags&ir.PFDischarged) != 0 {
+					// Statically verified obligation -> zero runtime check!
+					m.Insts[idx].Op = ir.OpNop
+					m.OptDCE++
+					changed = true
+				}
+			}
+		}
+
+		// 2. Copy propagation across operands
+		for bi := u32(1); bi < m.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := &m.Insts[idx]
+				op := ins.Op
+				if op == ir.OpBinary || op == ir.OpCmp || op == ir.OpStore {
+					na := resolveCopy(st, ins.A)
+					nb := resolveCopy(st, ins.B)
+					if na != ins.A { ins.A = na; changed = true }
+					if nb != ins.B { ins.B = nb; changed = true }
+				} else if op == ir.OpUnary || op == ir.OpCopy || op == ir.OpLoad || op == ir.OpCast || op == ir.OpCondBr || op == ir.OpAssert || op == ir.OpAssume {
+					na := resolveCopy(st, ins.A)
+					if na != ins.A { ins.A = na; changed = true }
+				} else if op == ir.OpReturn && ins.Aux >= 1 && ins.A != 0 {
+					na := resolveCopy(st, ins.A)
+					if na != ins.A { ins.A = na; changed = true }
+				} else if op == ir.OpSelect {
+					na := resolveCopy(st, ins.A)
+					nb := resolveCopy(st, ins.B)
+					nc := resolveCopy(st, ins.C)
+					if na != ins.A { ins.A = na; changed = true }
+					if nb != ins.B { ins.B = nb; changed = true }
+					if nc != ins.C { ins.C = nc; changed = true }
+				} else if op == ir.OpCall {
+					for k := u32(0); k < ins.C; k++ {
+						av := m.Args[ins.B+k]
+						nv := resolveCopy(st, av)
+						if nv != av { m.Args[ins.B+k] = nv; changed = true }
+					}
+				}
+			}
+		}
+
+		// 3. Constant folding
+		for bi := u32(1); bi < m.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op == ir.OpBinary && ins.Dst != 0 && st.IsConst[ins.A] && st.IsConst[ins.B] {
+					a := st.ConstVal[ins.A]
+					b := st.ConstVal[ins.B]
+					var res i64 = 0
+					ok := true
+					if ins.Aux == ir.BinAdd { res = a + b } else if ins.Aux == ir.BinSub { res = a - b } else if ins.Aux == ir.BinMul { res = a * b } else if ins.Aux == ir.BinSDiv && b != 0 { res = a / b } else if ins.Aux == ir.BinUDiv && b != 0 { res = i64(u64(a) / u64(b)) } else if ins.Aux == ir.BinSRem && b != 0 { res = a % b } else if ins.Aux == ir.BinAnd { res = a & b } else if ins.Aux == ir.BinOr { res = a | b } else if ins.Aux == ir.BinXor { res = a ^ b } else if ins.Aux == ir.BinShl { res = a << u64(b&63) } else if ins.Aux == ir.BinLShr { res = i64(u64(a) >> u64(b&63)) } else if ins.Aux == ir.BinAShr { res = a >> u64(b&63) } else { ok = false }
+					if ok {
+						cid := m.AddConst(res)
+						m.Insts[idx] = ir.Inst{Op: ir.OpConstInt, Dst: ins.Dst, TypeID: ins.TypeID, A: cid, ProofFlags: ins.ProofFlags | ir.PFPure | ir.PFNoPanic}
+						st.IsConst[ins.Dst] = true
+						st.ConstVal[ins.Dst] = res
+						m.OptFolded++
+						changed = true
+					}
+				} else if ins.Op == ir.OpCmp && ins.Dst != 0 && st.IsConst[ins.A] && st.IsConst[ins.B] {
+					a := st.ConstVal[ins.A]
+					b := st.ConstVal[ins.B]
+					var r bool = false
+					ok := true
+					if ins.Aux == ir.CmpEq { r = (a == b) } else if ins.Aux == ir.CmpNe { r = (a != b) } else if ins.Aux == ir.CmpSLt { r = (a < b) } else if ins.Aux == ir.CmpSLe { r = (a <= b) } else if ins.Aux == ir.CmpSGt { r = (a > b) } else if ins.Aux == ir.CmpSGe { r = (a >= b) } else { ok = false }
+					if ok {
+						var rv i64 = 0
+						if r { rv = 1 }
+						cid := m.AddConst(rv)
+						m.Insts[idx] = ir.Inst{Op: ir.OpConstInt, Dst: ins.Dst, TypeID: ir.TyBool, A: cid, ProofFlags: ir.PFPure | ir.PFNoPanic}
+						st.IsConst[ins.Dst] = true
+						st.ConstVal[ins.Dst] = rv
+						m.OptFolded++
+						changed = true
+					}
+				} else if ins.Op == ir.OpSelect && ins.Dst != 0 && st.IsConst[ins.A] {
+					chosen := ins.C
+					if st.ConstVal[ins.A] != 0 { chosen = ins.B }
+					m.Insts[idx] = ir.Inst{Op: ir.OpCopy, Dst: ins.Dst, TypeID: ins.TypeID, A: chosen, ProofFlags: ins.ProofFlags | ir.PFPure}
+					m.OptFolded++
+					changed = true
+				}
+			}
+		}
+
+		// 4. Bounded E-Graph algebraic rewrites
+		if RunEGraphRewrites(m, st.IsConst[:m.ValCount], st.ConstVal[:m.ValCount]) > 0 {
+			changed = true
+		}
+
+		// 5. Pure Dead-Code Elimination (DCE)
+		for bi := u32(1); bi < m.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				op := ins.Op
+				if op == ir.OpNop || op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpAddrGlobal || op == ir.OpAlloca || op == ir.OpBr || op == ir.OpLoc {
+					continue
+				}
+				if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
+					if op == ir.OpCallIndirect || op == ir.OpSyscall {
+						if ins.A < m.ValCount { st.UseCnt[ins.A]++ }
+					}
+					for k := u32(0); k < ins.C; k++ {
+						av := m.Args[ins.B+k]
+						if av < m.ValCount { st.UseCnt[av]++ }
+					}
+					continue
+				}
+				if ins.A > 0 && ins.A < m.ValCount && op != ir.OpRegionEnter && op != ir.OpRegionExit {
+					st.UseCnt[ins.A]++
+				}
+				if (op == ir.OpBinary || op == ir.OpCmp || op == ir.OpStore || op == ir.OpIndexAddr || op == ir.OpSelect || op == ir.OpFatMake) && ins.B > 0 && ins.B < m.ValCount {
+					st.UseCnt[ins.B]++
+				}
+				if (op == ir.OpSelect || op == ir.OpFatMake) && ins.C > 0 && ins.C < m.ValCount {
+					st.UseCnt[ins.C]++
+				}
+			}
+		}
+
+		for bi := u32(1); bi < m.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Dst != 0 && st.UseCnt[ins.Dst] == 0 {
+					if isPureRemovable(ins.Op) || (ins.Op == ir.OpBinary && (ins.ProofFlags&ir.PFNoPanic) != 0) {
+						m.Insts[idx].Op = ir.OpNop
+						m.OptDCE++
+						changed = true
+					}
+				}
+			}
+		}
+
+		if !changed {
+			break
+		}
+	}
+}

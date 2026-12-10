@@ -1,0 +1,55 @@
+// TLA+-Inspired State-Machine Safety & Liveness Verifier (`verify/temporal.fc`).
+// Inspired by tla2 & tMIR's TLA+ semantics: inspects temporal.* dialect actions,
+// guards, safety invariants (AssertInvariant), and liveness (TempOpEventually).
+package verify pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+// RunTemporalChecks verifies state-machine safety invariants and progress/liveness
+// properties across functions using temporal.* dialect ops or AssertInvariant.
+func RunTemporalChecks(m *ir.Module) {
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 {
+			continue
+		}
+		hasAction := false
+		hasEventually := false
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op == ir.OpAssert && ins.Aux == ir.AssertInvariant {
+					m.TemporalInvariants++
+					if (ins.ProofFlags & ir.PFDischarged) == 0 {
+						// Check if statically proven false
+						if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
+							def := m.Insts[m.ValDefInst[ins.A]-1]
+							if def.Op == ir.OpConstInt && def.A < m.ConstCount && m.Consts[def.A] == 0 {
+								m.TemporalViolations++
+								m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-T001] TLA+ safety invariant violated (constant false)")
+							}
+						}
+					} else {
+						m.RecordLineage(fi, idx, ir.PassTemporal, ir.AssertInvariant, true, ir.PFDischarged)
+					}
+				} else if ins.Op == ir.OpDialectOp && ins.Aux == ir.DialectTemporal {
+					if ins.A == ir.TempOpAction {
+						hasAction = true
+					} else if ins.A == ir.TempOpEventually {
+						hasEventually = true
+						m.TemporalInvariants++
+					}
+				}
+			}
+		}
+		if hasEventually && !fn.IsTerminating {
+			m.TemporalViolations++
+			m.Strings.AddError(fn.FileID, fn.DeclLine, 0, "[FMIR-T002] TLA+ liveness property cannot be guaranteed on non-terminating action")
+		}
+		_ = hasAction
+	}
+}
