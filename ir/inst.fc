@@ -71,6 +71,11 @@ const (
 	OpTrustBoundary u8 = 52 // explicit unsafe/FFI trust boundary (A=reasonStrID)
 	OpLoc          u8 = 53 // debug source location: A=fileID, B=line, C=col
 	OpDialectOp    u8 = 54 // MLIR-style extensible op: Aux=DialectID, A=SubOp, B=argStart, C=argCount
+	OpMemCopy      u8 = 55 // copy bytes: dst=Ptr(A), src=Ptr(B), len=Val(C) (Aux=0) or const C (Aux=1)
+	OpFuncAddr     u8 = 56 // Dst = function pointer &Func(A)
+	OpClosureEnv   u8 = 57 // Dst = captured closure environment pointer (passed via closure call ABI)
+	OpSetJmp       u8 = 58 // Dst = save execution frame into 64B *Ptr(A) (returns 0 on save, val on OpLongJmp)
+	OpLongJmp      u8 = 59 // restore frame from 64B *Ptr(A) and resume at OpSetJmp with Dst=Val(B)
 
 	// Unary sub-ops (Inst.Aux for OpUnary)
 	UnNeg    u8 = 1 // -x (int)
@@ -252,5 +257,7 @@ func OpName(op u8) string {
 	if op == OpTrustBoundary { return "trust_boundary" }
 	if op == OpLoc { return "loc" }
 	if op == OpDialectOp { return "dialect.op" }
+	if op == OpMemCopy { return "memcpy" }
+	if op == OpFuncAddr { return "func_addr" }
 	return "unknown"
 }

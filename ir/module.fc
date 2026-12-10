@@ -4,16 +4,16 @@
 package ir pure
 
 const (
-	MaxFuncs       usize = 512
-	MaxBlocks      usize = 4096
-	MaxInsts       usize = 32768
-	MaxVals        usize = 32768
-	MaxArgs        usize = 16384
-	MaxConsts      usize = 8192
-	MaxFloatConsts usize = 2048
-	MaxGlobals     usize = 1024
+	MaxFuncs       usize = 4096
+	MaxBlocks      usize = 32768
+	MaxInsts       usize = 262144
+	MaxVals        usize = 262144
+	MaxArgs        usize = 262144
+	MaxConsts      usize = 32768
+	MaxFloatConsts usize = 4096
+	MaxGlobals     usize = 2048
 	MaxAllocs      usize = 512
-	MaxParams      usize = 2048
+	MaxParams      usize = 16384
 
 	// AllocSite flags (computed by Andersen + Linear planner)
 	AFEscapesRet   u16 = 1 << 0
@@ -95,6 +95,7 @@ type Module struct {
 	Funcs      [MaxFuncs]Func
 	FuncCount  u32
 	EntryFunc  i32 // -1 if library module, else FuncID of main/entry
+	InitFunc   i32 // -1 if none, else FuncID of module static initializer called before EntryFunc
 
 	Blocks     [MaxBlocks]Block
 	BlockCount u32 // 1-based (0 = none)
@@ -151,6 +152,7 @@ func (m *Module) Reset(name string, layout TargetLayout) {
 	m.GlobalCount = 0
 	m.FuncCount = 0
 	m.EntryFunc = -1
+	m.InitFunc = -1
 	m.BlockCount = 1 // 0 reserved
 	m.Blocks[0] = Block{}
 	m.InstCount = 0

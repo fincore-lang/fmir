@@ -27,6 +27,12 @@ func ValidateModule(m *Module) ValidateResult {
 	if m.EntryFunc >= 0 && u32(m.EntryFunc) >= m.FuncCount {
 		valErr(m, &res, 0, 0, "fmir-validate: EntryFunc out of range")
 	}
+	if m.InitFunc >= 0 && u32(m.InitFunc) >= m.FuncCount {
+		valErr(m, &res, 0, 0, "fmir-validate: InitFunc out of range")
+	}
+	if usize(m.FuncCount) >= MaxFuncs || usize(m.BlockCount) >= MaxBlocks || usize(m.InstCount) >= MaxInsts || usize(m.ValCount) >= MaxVals || usize(m.ArgCount) >= MaxArgs {
+		valErr(m, &res, 0, 0, "fmir-validate: module arena capacity exceeded")
+	}
 
 	// 1. Validate Globals
 	for gi := u32(0); gi < m.GlobalCount; gi++ {

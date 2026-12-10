@@ -3,9 +3,9 @@
 package ir pure
 
 const (
-	MaxTypes      usize = 2048
-	MaxFields     usize = 4096
-	MaxSigTypes   usize = 2048
+	MaxTypes      usize = 4096
+	MaxFields     usize = 8192
+	MaxSigTypes   usize = 4096
 
 	// Primitive TypeIDs (pre-populated in Reset() so they are always fixed IDs)
 	TyInvalid u32 = 0
