@@ -52,7 +52,18 @@
 - [x] `backend/avr/` — ATmega32U4 8-bit AVR encoder + Intel HEX + built-in bit-accurate AVR VM
 - [x] `backend/wgsl/` — Proof-Gated WebGPU WGSL compute shader backend (strictly requires `fverify` `IsGPUSafe`)
 
-### 5. Ecosystem Integration
+### 5. Ecosystem Integration & Deepening Roadmap (Track 1 + Track 2)
 - [x] `fincore-lang/zerogo` integrated with `fmir v0.2.0` + `fsolve v0.1.0` + `fverify v0.1.0` + `fcodegen v0.2.0` (`zerogo audit --json`, `--target=windows-amd64`, `--target=linux-arm64`, `--target=linux-riscv64`, `--target=wgsl`, 8-backend end-to-end test)
-- [ ] Phase 5a: Expand `zerogo` `fmir_bridge` + `fcodegen` to cover full Go runtime (slices, strings, maps, DWARF4) and retire duplicated `zerogo/gocodegen`
-- [ ] Phase 5b: Migrate `fincore/compiler` to consume `fmir` + `fverify` + `fcodegen` (preserving 3-stage offline `finc2 == finc3` bootstrap)
+
+#### Track 1 — Deep Formal Verification Engines (`fsolve v0.2.0` + `fverify v0.2.0`)
+- [ ] **`fsolve/sat/proof.fc` (Lean5-style RUP/DRAT Proof Checker):** Independent pure Layer-2 Total UNSAT witness verifier checking SAT refutations without trusting the solver
+- [ ] **`fsolve/bv/bmc.fc` (Zani/Certus Bitvector BMC):** Full bit-blasted ripple-carry `Add`/`Sub`/`Xor`/`And`/`Or`/`Eq`/`ULt` with concrete counterexample extraction
+- [ ] **`fsolve/crown/alpha.fc` (α,β-CROWN Linear Relaxation & BaB):** Correlation-preserving affine lower/upper bounds (`x - x == [0, 0]`), triangle ReLU relaxation, and bounded Branch-and-Bound
+- [ ] **`fverify/verify/tla_bfs.fc` (TLA2 Finite State-Space BFS Model Checker):** Executes `fMIR` actions over `EvalVM`, deduplicates states by 64-bit fingerprint, verifies invariants across all reachable states, emits concrete counterexample traces
+- [ ] **`fverify/verify/prophecy.fc` (Sunder RustHorn `(cur, final)` Prophecy VC):** Verifies postconditions across `BorrowMut`/`Store`/`EndBorrow` without global heap models
+- [ ] **`fverify/verify/bmc_pass.fc` + `gate.fc` (Zani BMC Pass + tRust CI Domination Gate):** Discharges remaining asserts with kernel-checked UNSAT proofs or reports concrete counterexamples; enforces zero-regression evidence gates
+
+#### Track 2 — Backend Parity & Real Code Deduplication (`fcodegen v0.3.0` + `zerogo`)
+- [ ] **`fcodegen/backend/x64` Parity & Translation Validation:** `.rodata` (`OpConstBytes`), `.bss` (`OpAddrGlobal`), 1/2/4/8B memory ops, `OpZeroInit`, `OpCallIndirect`, `OpFatMake`/`Data`/`Meta`, DWARF v4 `.debug_line`, DRAT-verified Alive2, and per-instruction translation validation (`tv.fc`)
+- [ ] **`zerogo` Consolidation & Deduplication:** Upgrade to `fsolve v0.2.0` / `fverify v0.2.0` / `fcodegen v0.3.0`, migrate `zerogo`'s duplicated CHC/VRange & native codegen paths onto the shared stack, delete obsolete duplicate code, and verify all 22+ tests + Go examples green
+- [ ] **Phase 6 (Follow-up):** Migrate `fincore/compiler` incrementally onto `fmir` + `fsolve` + `fverify` + `fcodegen` while preserving offline 3-stage `finc2 == finc3` bootstrap
