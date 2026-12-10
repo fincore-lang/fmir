@@ -1,135 +1,56 @@
-# fMIR — Universal Proof-Carrying Zero-GC Mid-Level IR & Verified Native Backend
+# fMIR Architecture & 4-Repo Ecosystem Plan (`fincore-lang`)
 
-> **Status:** Active Implementation (Phase 1–5 tracked below)
-> **Module:** `github.com/fincore-lang/fmir`
-> **Implementation Language:** 100% Pure FinCore (zero LLVM, zero GCC, zero libc, zero GC, Layer-2 Total trusted kernel)
+> **Architecture:** 4 orthogonal, zero-GC, pure-FinCore compiler infrastructure repositories with a strictly acyclic dependency DAG (zero LLVM, zero GCC, zero Z3, zero C++).
 
----
-
-## 1. Mission & Foundational Axioms
-
-`fMIR` is **not** a lowest-common-denominator IR (like C or untyped LLVM IR). It is a **formal, proof-carrying, multi-language intermediate representation and zero-toolchain native compiler backend** designed specifically for the family of systems languages that share five foundational axioms:
-
-1. **Deterministic Memory (Zero Tracing GC):**
-   Every allocation belongs to one of five statically classified, deterministic tiers:
-   - **Tier 0 (`Stack`):** Local stack frame / caller-frame promotion (`Alloca`).
-   - **Tier 1 (`Lexical Region`):** Scoped bump arena with O(1) bulk rewind (`RegionEnter`/`RegionAlloc`/`RegionExit`).
-   - **Tier 2 (`Unique Linear, 0-RC`):** Single-owner heap allocation freed deterministically with zero reference counting (`AllocLinear`/`Dealloc`).
-   - **Tier 2 (`Deterministic RC + FBIP`):** Shared acyclic allocation with Perceus/Lobster ownership RC and in-place reuse (`Retain`/`Release`/`IsUnique`).
-   - **Tier 3 (`Local Cycle Reclaim`):** Escaping cyclic SCCs reclaimed locally (Bacon–Rajan / ORC), with zero global STW pauses.
-2. **Explicit Value & Runtime Semantics:**
-   Fat pointers (`Slice`, `Str`, `Dyn`), closures (`Closure`), borrows (`Borrow`/`BorrowMut`/`EndBorrow`), and kernel boundaries (`Syscall`) are first-class IR constructs — nothing is hidden from whole-program static analyzers.
-3. **Proof-Carrying IR:**
-   Every instruction carries typed `ProofFlags` (`InBounds`, `NotNull`, `DivNonZero`, `ShiftInRange`, `NoOverflow`, `NoAlias`, `NoPanic`, `Pure`, `Terminates`, `DataRaceFree`, `UniqueOwner`, `FiniteFloat`, `UniformLane`). Verification obligations (`Assume`, `Assert`, `Requires`, `Ensures`, `Decreases`) and their discharging witnesses (`ProofLineage`) travel through every pass from frontend to machine code.
-4. **Unified Control, Effects & Concurrency:**
-   One-shot delimited continuations (`ContStart`/`ContYield`/`ContResume`) unify algebraic effects (FinCore `handle`/`perform`), cooperative/M:N fibers (ZeroGo `go`/`chan`/`select`), and zero-cost unwinding (`defer`/`panic`/`recover`).
-5. **Small Trusted Kernel + Zero-Toolchain Codegen:**
-   Optimizers and analyzers can evolve rapidly while a small, pure, Layer-2 Total **Validator + Proof Checker + EvalVM** enforces structural and semantic soundness, and built-in native backends emit ELF64+DWARF4, PE32+, Wasm32, RP2040 UF2, AVR Intel HEX, and GPU shaders with zero external tools.
+```text
+  Language Frontends:   fincore   |   zerogo   |   (future: zeroc, dsl, ...)
+                           \             |            /
+                            v            v           v
+   [1] fincore-lang/fmir     (Zero deps) — Core IR, Types, Dialects, Validator, Binary/Text, Diff, EvalVM
+   [2] fincore-lang/fsolve   (Zero deps) — Pure-FinCore CDCL SAT, Bitvector/LIA, CHC Lattice, gamma-CROWN FP
+                             /                      \
+                            v                        v
+   [3] fincore-lang/fverify  (fmir + fsolve)       [4] fincore-lang/fcodegen (fmir + fsolve)
+       Andersen 5-Tier, VRange/CROWN,                  Opt + E-Graph, x64 (MInst+ISLE+Alive2+ELF64+PE32+),
+       RustHorn/Linear, TLA+ Temporal,                 Wasm32, RP2040 (Thumb-16+UF2+VM), AVR (HEX+VM),
+       GPU Gate, JSON Evidence Bundle                  [Next: SPIR-V/WGSL, AArch64, RISC-V]
+```
 
 ---
 
-## 2. Architectural Synthesis (Ideas Integrated from Reference Ecosystems)
+## Repository Responsibilities & Status
 
-`fMIR` unifies the battle-tested native compilers in `fincore-lang` (`fincore`, `zerogo`) with the core formal verification and IR breakthroughs from the `t*` verification ecosystem:
+### 1. `github.com/fincore-lang/fmir` — Trusted Kernel IR & Reference Oracle (`v0.2.0`)
+- [x] `ir/pool.fc`, `ir/types.fc`, `ir/proof.fc`, `ir/inst.fc`, `ir/module.fc` — Universal Zero-GC CFG IR (55 core ops, `FatPtr`, `AddrSpace`, `ProofFlags`, `ProofLineage`)
+- [x] `ir/dialect.fc` — MLIR/tMIR-style `DialectOp` + bounded fixpoint progressive lowering (`nn.*`, `temporal.*`, `go.*`, `finc.*`)
+- [x] `ir/validate.fc` — Pure Layer-2 Total Trusted Checking Kernel (Lean5-style)
+- [x] `ir/print.fc`, `ir/binary.fc`, `ir/diff.fc` — Canonical `.fmir` text printer, `.fmir.bin` round-trip codec with FNV-1a checksum, semantic diff (`--ignore-proofs`)
+- [x] `eval/vm.fc` — Layer-2 Total `EvalVM` Reference Oracle (stack, regions, linear UAF/double-free traps, Perceus RC/`IsUnique`)
+- [x] Standalone `fmir` CLI (`version`, `validate`, `dump`, `run`)
 
-| Inspiration | Core Breakthrough | Concrete Realization in `fMIR` |
-|---|---|---|
-| **`tMIR`** | Proof-carrying IR, MLIR-style `DialectOp` with progressive fixpoint lowering, `Borrow`/`Retain`/`Release`/`IsUnique`, `Divergence`, `ProofLineage`, text/binary/diff tools | `ir/inst.fc`, `ir/dialect.fc`, `ir/proof.fc`, `ir/print.fc`, `ir/binary.fc`, `ir/diff.fc`, `ir/validate.fc` |
-| **`llvm2`** | Purpose-built verified backend, Alive2-style bit-exact translation validation, Triple-Oracle testing (`EvalVM == O0 == O2`), proof certificates | `eval/vm.fc`, `backend/x64/isle.fc`, `backend/x64/isle_verify_test.fc`, `verify/audit.fc` |
-| **`certus`** | First-class function contracts (`Requires`, `Ensures`, `Decreases`) and `Assume`/`Assert` obligations | `ir/module.fc` (`FuncContract`), `ir/inst.fc` (`OpAssume`/`OpAssert`), `verify/vrange.fc` |
-| **`sunder`** | RustHorn prophecy encoding (`(current, final)` value pairs for `&mut` / unique borrows) | `verify/linear.fc` (`ProphecyState` for `BorrowMut`/`EndBorrow` verification without global heap arrays) |
-| **`zani`** | CHC (Constrained Horn Clauses) for automatic loop invariants | `verify/vrange.fc` (Flix-style Lattice Datalog + relational CHC fixed point over CFG blocks) |
-| **`tla2`** | State-machine & temporal semantics (`State`, `Action`, `Guard`, `Invariant`, `Liveness`) | `verify/temporal.fc` (`temporal.*` dialect & state-machine safety/progress checker) |
-| **`gamma-crown`** | Interval & linear bound propagation for floating-point (`BoundedOutput { lo, hi }`, `Monotonic`, `NoNaN`) | `verify/vrange.fc` (`FloatRange` + `FiniteFloat` / affine bound propagation alongside integer intervals) |
-| **`lean5`** | Minimal pure trusted checking kernel & explicit trust reporting | `ir/validate.fc` (`pure`, Layer-2 Total, zero unsafe) + `OpTrustBoundary` tracking |
-| **`trust`** | Verification-by-default UX & machine-readable JSON evidence bundles | `verify/audit.fc` (`AuditBundle` JSON + `ProofLineageManifest`) + `cli` (`fmir audit --format json`) |
+### 2. `github.com/fincore-lang/fsolve` — Pure-FinCore SAT / BV / CHC / CROWN Solver (`v0.1.0`)
+- [x] `sat/` — Pure Layer-2 Total DPLL/CDCL SAT solver (unit propagation, pure literal / conflict backtracking, model extraction, UNSAT refutation)
+- [x] `bv/` — Bitvector & LIA equivalence/refutation checker (powers Alive2 machine-code translation validation & Certus bitvector arithmetic checks)
+- [x] `chc/` — Flix-style Lattice Datalog & Constrained Horn Clause (CHC) relational solver (`LT`/`LE`/`EQ` transitivity + signed/unsigned integer interval narrowing)
+- [x] `crown/` — `gamma-crown`-inspired floating-point interval & monotonic/linear bound propagation (`Add`, `Sub`, `Mul`, `ReLU`, `Clamp`, `Affine`, `FiniteFloat`)
 
----
+### 3. `github.com/fincore-lang/fverify` — Unified Proof-Carrying Verifier (`v0.1.0`)
+- [x] `andersen.fc` — Whole-program Andersen points-to + escape analysis + 5-tier Zero-GC memory planner (`Tier0Stack`..`Tier3Cycle`)
+- [x] `vrange.fc` — `fsolve/chc` + `fsolve/crown` powered relational Int & Float verifier discharging `OpAssert` and stamping `ProofFlags` + `ProofLineage`
+- [x] `linear.fc` — Linear resource lifecycle + Sunder/RustHorn `(cur, final)` prophecy mutable borrow exclusivity + termination + kernel syscall ABI contracts
+- [x] `temporal.fc` — TLA+-inspired state-machine safety (`Invariant`) & liveness (`Eventually`) checker
+- [x] `gpu_gate.fc` — tMIR-style GPU eligibility gate (`Uniform`/`Low` divergence + `NoPanic` + `Terminates`)
+- [x] `audit.fc` — tRust-style machine-readable `fmir-evidence-v1` JSON Evidence Bundle + hash-chained `ProofLineageManifest`
 
-## 3. Formal Specification of `fMIR`
+### 4. `github.com/fincore-lang/fcodegen` — Verified Zero-Toolchain Multi-Target Backend (`v0.1.0`)
+- [x] `opt/` — Constant folding, copy prop, proof-driven `PFDischarged` assert elision, DCE, bounded E-Graph algebraic rewriter
+- [x] `backend/x64/` — `MInst`, `ISLE` declarative rewriter + **`fsolve/bv`-powered Alive2 bit-exact verifier**, Linux ELF64 linker, Windows PE32+ (`.exe`) linker
+- [x] `backend/wasm/` — WebAssembly 1.0 binary backend (single-block fast path + `loop + br_table` CFG dispatch)
+- [x] `backend/rp2040/` — ARMv6-M Thumb-16 encoder + RP2040 Boot2 MPEG-2 CRC32 + Microsoft UF2 + built-in Thumb-16 VM
+- [x] `backend/avr/` — ATmega32U4 8-bit AVR encoder + Intel HEX + built-in bit-accurate AVR VM
 
-### 3.1. Type & Layout System (`ir/types.fc`)
-Pointer-free flat arena (`TypeTable`), zero dependency on any frontend typechecker:
-- **Primitives:** `Void`, `Never`, `Bool`, `I8`, `I16`, `I32`, `I64`, `U8`, `U16`, `U32`, `U64`, `F32`, `F64`
-- **Address Spaces:** `AddrGeneric`, `AddrStack`, `AddrRegion`, `AddrLinear`, `AddrRC`, `AddrConst`, `AddrShared`
-- **Pointers:**
-  - `Ptr(ElemTy, Mutability, AddrSpace)`
-  - `FatPtr(FatSlice(ElemTy) | FatStr | FatDyn(TraitID))`
-- **Composites:**
-  - `Struct(Size, Align, FieldStart, FieldCount)`
-  - `Array(ElemTy, Len)`
-  - `Enum(TagTy, VariantStart, VariantCount)`
-  - `FuncSig(ParamStart, ParamCount, RetStart, RetCount, CallConv)`
-  - `Closure(SigTy, EnvTy)`
-- **Target Layout Parameterization:** `TargetLayout{PtrSize, StackAlign, LittleEndian}` computes exact `SizeOf` and `AlignOf` deterministically for 64-bit (`x64`/`pe64`), 32-bit (`wasm32`/`rp2040`/`gpu`), and 16-bit (`avr`).
-
-### 3.2. Module & CFG Structure (`ir/module.fc`)
-- **Whole-Program `Module`:** holds `Types`, `Strings` (flat interned pool), `Globals`, `AllocSites`, `Funcs`, `Blocks`, `Insts`, `Args`, `Consts`, `Proofs`, `Lineage`, `DialectOps`.
-- **CFG with Optional Structured Hints:**
-  - Every `Block` has `Succ0`, `Succ1`, `Pred0`, `Pred1`, `LoopDepth`, and `StructHint` (`None`, `IfHeader`, `IfMerge`, `LoopHeader`, `LoopLatch`, `LoopExit`).
-  - Reducible CFGs emit native structured Wasm/SPIR-V/WGSL; arbitrary Go/C `goto` falls back cleanly to `br_table` dispatch.
-- **Function Contracts & Metadata:**
-  - `Func` carries `TrustLevel` (`Verified`, `Checked`, `TrustedBoundary`), `Divergence` (`Uniform`, `Low`, `High`), `IsPure`, `IsNoPanic`, `IsTerminating`, `CapMask` (OS capabilities: `FS`, `Net`, `Clock`, `Env`, `Proc`, `Mem`, `Unsafe`), and `Requires`/`Ensures`/`Decreases` spans.
-
-### 3.3. Core Orthogonal Instruction Set (`ir/inst.fc`)
-1. **Constants & Aggregates:** `Nop`, `ConstInt`, `ConstFloat`, `ConstBytes`, `Copy`, `ZeroInit`, `ExtractField`, `InsertField`, `FatMake`, `FatData`, `FatMeta`
-2. **Arithmetic, Logic & Casts:** `Unary`, `Binary`, `Overflow`, `Cmp`, `Cast`, `Select`
-3. **Memory Addressing:** `Load`, `Store`, `FieldAddr`, `IndexAddr`, `AddrGlobal`
-4. **Zero-GC Ownership & Deterministic Memory:** `Alloca`, `RegionEnter`, `RegionAlloc`, `RegionExit`, `AllocLinear`, `Dealloc`, `Retain`, `Release`, `IsUnique`, `Borrow`, `BorrowMut`, `EndBorrow`
-5. **Control Flow & Calls:** `Br`, `CondBr`, `Switch`, `Call`, `CallIndirect`, `Return`, `Unreachable`
-6. **Atomics, Delimited Continuations & Kernel ABI:** `AtomicLoad`, `AtomicStore`, `AtomicRMW`, `CmpXchg`, `Fence`, `ContStart`, `ContYield`, `ContResume`, `Syscall`
-7. **Proofs, Contracts & Extensibility:** `Assume`, `Assert`, `TrustBoundary`, `Loc` (DWARF debug location), `DialectOp`
-
-### 3.4. Dialect Progressive Lowering (`ir/dialect.fc`)
-Frontend-specific high-level operations ride inside `OpDialectOp(DialectID, SubOp, Args[], Attrs[])`:
-- `finc.*` (`datalog`, `grad`, `handle`, `perform`, `resume`)
-- `go.*` (`iface_box`, `iface_call`, `type_assert`, `map_new/get/set/del`, `defer`, `panic`, `recover`, `chan_make/send/recv`, `fmt_call`)
-- `temporal.*` (`state`, `action`, `guard`, `invariant`, `eventually`)
-- `nn.*` (`linear`, `relu`, `clamp`, `matmul` for `gamma-crown` bound propagation)
-
-Dialects round-trip losslessly through text (`.fmir`) and binary (`.fmir.bin`) formats and lower to core `fMIR` via a bounded fixpoint driver (`LowerDialects`).
-
----
-
-## 4. Phased Implementation Plan & Live Progress
-
-### Phase 0 — Organization & Repo Bootstrap
-- [x] Migrate `zerogo` under `fincore-lang/zerogo` (`/home/rossen/dev/fincore-lang/zerogo`) and verify 21/21 tests passing
-- [x] Initialize `fincore-lang/fmir` (`/home/rossen/dev/fincore-lang/fmir`) and commit `PLAN.md`
-
-### Phase 1 — Core `fMIR` Representation, Dialects, Proof Lineage & Formats (`ir/`)
-- [x] `ir/pool.fc` — flat-arena string interner, source file table, diagnostics, and formatting helpers
-- [x] `ir/types.fc` — universal layout type system (`Ty`, `FatPtr`, `AddrSpace`, `TargetLayout`)
-- [x] `ir/proof.fc` — `ProofFlags`, `FloatBound`, `LineageEntry`, `Divergence`, `TrustLevel`, `CapMask`
-- [x] `ir/inst.fc` & `ir/module.fc` — CFG `Module`, `Func`, `Block`, `Inst`, `AllocSite`, `Builder` API
-- [x] `ir/dialect.fc` — MLIR-style `DialectOp` + bounded fixpoint lowering driver (`nn.*`, `temporal.*`, `go.*`, `finc.*`)
-- [x] `ir/validate.fc` — pure Layer-2 Total trusted validator (CFG integrity, type soundness, region/borrow balance, `TrustBoundary`)
-- [x] `ir/print.fc`, `ir/binary.fc`, `ir/diff.fc` — canonical text pretty-printer, compact `.fmir.bin` round-trip codec with FNV-1a checksum, semantic module diff
-- [x] `ir/ir_test.fc` — unit tests for builder, validator, dialects, binary round-trip, and semantic diff
-
-### Phase 2 — Reference Oracle VM (`eval/`), Formal Verifiers (`verify/`) & Optimizer (`opt/`)
-- [x] `eval/vm.fc` + `eval/vm_test.fc` — Layer-2 Total `fMIR` reference interpreter (Triple-Oracle ground truth: stack, scoped regions, linear UAF/double-free traps, Perceus RC/IsUnique)
-- [x] `verify/andersen.fc` — Whole-program Andersen Datalog points-to solver + escape analysis + 5-tier memory planner
-- [x] `verify/vrange.fc` — CHC / Flix-Lattice relational value-range verifier (int intervals + relational `LT`/`LE`/`EQ` + **`gamma-crown`-style `f32`/`f64` interval/monotonic bound propagation & `FiniteFloat` proofs**)
-- [x] `verify/linear.fc` — Principle-based linear resource lifecycle + **Sunder/RustHorn `(cur, final)` prophecy borrow exclusivity** + loop/recursion termination + kernel syscall ABI dependent contracts
-- [x] `verify/temporal.fc` — TLA+-inspired state-machine safety (`Invariant`) & liveness/progress checker
-- [x] `verify/gpu_gate.fc` — `tMIR`-style GPU eligibility checker (`Uniform`/`Low` divergence + `NoPanic` + `Terminates` + capability checks)
-- [x] `verify/audit.fc` — `trust`-style machine-readable JSON Evidence Bundle + `ProofLineageManifest` emitter
-- [x] `verify/verify_test.fc` — end-to-end verification tests covering all analyzers
-- [x] `opt/opt.fc` + `opt/egraph.fc` + `opt/opt_test.fc` — constant folding, copy prop, DCE, bounded E-Graph algebraic rewrites, discharged-assert elision, Triple-Oracle verification against `EvalVM`
-
-### Phase 3 — Zero-Toolchain Native Backends (`backend/`) & CLI
-- [x] `backend/x64/` — `MInst`, `ISLE` declarative rewriter + **Alive2 bit-exact peephole verifier**, direct x86-64 binary encoder, **Linux ELF64 linker** (verified live on Linux kernel), and **Windows PE32+ `.exe` linker**
-- [x] `backend/wasm/` — WebAssembly 1.0 binary backend with single-block fast path + universal `loop + br_table` CFG dispatch (verified live on V8/Node.js)
-- [x] `backend/rp2040/` — ARMv6-M Cortex-M0+ Thumb-16 encoder + RP2040 Boot2 MPEG-2 CRC32 + UF2 packager + built-in ARMv6-M VM verification test
-- [x] `backend/avr/` — ATmega32U4 8-bit AVR encoder + Intel HEX packager + built-in bit-accurate AVR VM verification test
-- [x] `main.fc` — standalone `fmir` CLI (`version`, `dump`, `audit`, `emit-x64`, `emit-pe64`, `emit-wasm`, `emit-rp2040`, `emit-avr`)
-
-### Phase 4 — `zerogo` Integration & Ecosystem Adoption
-- [x] Add `github.com/fincore-lang/fmir v0.1.0` dependency to `fincore-lang/zerogo` (`finc.mod` + `finc get`)
-- [x] Bridge `zerogo` (`gomir/fmir_bridge.fc`) to `fMIR` — unlocking `zerogo audit --json` (JSON Evidence Bundle + GPU eligibility + Proof Lineage), `zerogo build --target=windows-amd64` (PE32+ `.exe` + ISLE), and end-to-end 5-backend verification (`TestGoSourceEndToEndThroughUniversalFMIRAndAll5Backends`)
-- [x] Full regression suite passing across both `fmir` (12/12 tests) and `zerogo` (22/22 tests)
-
-### Phase 5 — `fincore` Migration (Follow-up)
-- [ ] Decouple `fincore/compiler/codegen` from `codegen.Ctx` and migrate `fincore/compiler` to consume `fmir` (with pinned/vendored offline 3-stage `finc2 == finc3` bootstrap verification)
-- [ ] Add `backend/aarch64/` and `backend/riscv64/` once for all languages in `fincore-lang`
+### 5. Ecosystem Integration
+- [x] `fincore-lang/zerogo` integrated with `fmir` + `fverify` + `fcodegen` (`zerogo audit --json`, `zerogo build --target=windows-amd64`, 5-backend end-to-end test)
+- [ ] Phase 5a: Expand `zerogo` `fmir_bridge` + `fcodegen` to cover full Go runtime (slices, strings, maps, DWARF4) and retire duplicated `zerogo/gocodegen`
+- [ ] Phase 5b: Migrate `fincore/compiler` to consume `fmir` + `fverify` + `fcodegen` (preserving 3-stage offline `finc2 == finc3` bootstrap)
+- [ ] Phase 5c: Add `backend/aarch64/` and `backend/riscv64/` in `fcodegen` once for all languages in `fincore-lang`

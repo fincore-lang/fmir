@@ -1,12 +1,10 @@
-# fMIR — Universal Proof-Carrying Zero-GC MIR & Verified Native Backend
+# fMIR — Universal Proof-Carrying Zero-GC Mid-Level IR (Trusted Kernel)
 
-`fMIR` is the shared proof-carrying intermediate representation, static verification suite, and zero-toolchain native compiler backend for the [`fincore-lang`](https://github.com/fincore-lang) ecosystem (`fincore`, `zerogo`, and future zero-GC frontends).
+`fMIR` is the minimal, zero-dependency, proof-carrying intermediate representation and reference `EvalVM` oracle shared across the [`fincore-lang`](https://github.com/fincore-lang) 4-repo compiler stack:
 
-## Highlights
+1. **`fincore-lang/fmir`** (this repo) — Core IR, layout types, MLIR/tMIR-style dialects, pure Layer-2 Total trusted validator, `.fmir` text & binary codecs, semantic diff, and `EvalVM` reference interpreter.
+2. **`fincore-lang/fsolve`** — Pure-FinCore CDCL SAT, Bitvector/LIA, CHC/Flix-Lattice Datalog, and `gamma-crown` floating-point bound solver.
+3. **`fincore-lang/fverify`** — Formal verification engine (Andersen 5-tier memory planner, CHC + CROWN value-range, RustHorn/Linear borrow & termination checker, TLA+ temporal checker, GPU gate, JSON evidence bundles).
+4. **`fincore-lang/fcodegen`** — Proof-preserving optimizer (E-Graph + ISLE + Alive2) and zero-toolchain native backends (x86-64 ELF64/PE32+, Wasm32, RP2040 UF2, AVR HEX).
 
-- **Zero-GC Native IR:** First-class deterministic memory & ownership ops (`Alloca`, `RegionEnter`/`Alloc`/`Exit`, `AllocLinear`/`Dealloc`, `Retain`/`Release`/`IsUnique`, `Borrow`/`BorrowMut`/`EndBorrow`).
-- **Proof-Carrying + Dialects:** Per-instruction `ProofFlags`, `Assume`/`Assert`/`TrustBoundary`, `ProofLineage` certificates, and MLIR-style `DialectOp` progressive lowering.
-- **Unified Verification Engine:** Whole-program Andersen points-to & 5-tier memory planning, CHC / Flix-lattice Int + Float (`gamma-crown`-style) bound propagation, RustHorn prophecy borrow tracking, TLA+-style state-machine invariant checking, GPU eligibility gating, and JSON audit evidence bundles.
-- **Zero-Toolchain Native Backends:** Direct machine code emission with zero LLVM/GCC/ld for Linux x86-64 (ELF64 + DWARF v4 + ISLE + Alive2 verifier), Windows x86-64 (PE32+ `.exe`), WebAssembly (Wasm32 + WASI), RP2040 (ARMv6-M Thumb-16 + UF2), and AVR (ATmega32U4 + Intel HEX), validated via a built-in `EvalVM` Triple-Oracle.
-
-See [PLAN.md](PLAN.md) for the full formal specification and implementation roadmap.
+See [PLAN.md](PLAN.md) for the full ecosystem architecture and roadmap.

@@ -1,36 +1,14 @@
-// Standalone Zero-Toolchain fMIR CLI (`main.fc`).
-// Commands:
-//   fmir version
-//   fmir dump
-//   fmir audit
-//   fmir emit-x64 <out>
-//   fmir emit-pe64 <out.exe>
-//   fmir emit-wasm <out.wasm>
-//   fmir emit-rp2040 <out.uf2>
-//   fmir emit-avr <out.hex>
-package main with Stdio, FS, Env, Globals
+// Standalone fMIR Trusted Kernel CLI (`main.fc`).
+// Commands: fmir version | fmir dump | fmir validate | fmir run
+package main with Stdio, Env, Globals
 
 import (
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fmir/eval"
-	"github.com/fincore-lang/fmir/verify"
-	"github.com/fincore-lang/fmir/opt"
-	"github.com/fincore-lang/fmir/backend/x64"
-	"github.com/fincore-lang/fmir/backend/wasm"
-	"github.com/fincore-lang/fmir/backend/rp2040"
-	"github.com/fincore-lang/fmir/backend/avr"
 )
 
 var gMod ir.Module
 var gVM eval.VM
-var gAnd verify.AndersenState
-var gVR verify.VRangeState
-var gOpt opt.OptState
-var gX64 x64.State
-var gLC x64.LowerCtx
-var gWasm wasm.State
-var gRP rp2040.State
-var gAVR avr.State
 var gBuf [32768]byte
 
 func buildDemoModule() {
@@ -83,90 +61,34 @@ func buildDemoModule() {
 	gMod.EmitRet(mb, res)
 }
 
-func main(io Stdio, fs FS, env Env) error {
-	argc := env.ArgsCount()
+func main(io Stdio, env Env) error {
 	cmd := ""
-	if argc >= 2 {
+	if env.ArgsCount() >= 2 {
 		cmd = env.Arg(1)
 	}
 	cb := const []byte(cmd)
-
 	if ir.BytesEqStr(cb, "version") {
-		_ = io.WriteStdout(const []byte("fmir v0.1.0 (Universal Proof-Carrying Zero-GC MIR & Native Backend)\n"))
+		_ = io.WriteStdout(const []byte("fmir v0.2.0 (Universal Proof-Carrying Zero-GC MIR Trusted Kernel)\n"))
 		return nil
 	}
-
 	buildDemoModule()
 	vr := ir.ValidateModule(&gMod)
 	if !vr.OK {
 		_ = io.WriteStderr(const []byte("fmir: validation failed\n"))
 		return ErrIO
 	}
-	verify.RunAll(&gMod, &gAnd, &gVR)
-	opt.OptimizeModule(&gMod, &gOpt)
-
-	if ir.BytesEqStr(cb, "audit") {
-		n := verify.EmitAuditJSON(&gMod, &gAnd, gBuf[:])
-		_ = io.WriteStdout(gBuf[:n])
-		return nil
-	}
-
 	if ir.BytesEqStr(cb, "dump") {
 		n := ir.PrintModule(&gMod, gBuf[:])
 		_ = io.WriteStdout(gBuf[:n])
 		return nil
 	}
-
-	if ir.BytesEqStr(cb, "emit-x64") && argc >= 3 {
-		outPath := env.Arg(2)
-		if x64.CompileModule(&gMod, &gX64, &gLC, false) && x64.LinkELF64(&gX64) {
-			return fs.WriteFile(outPath, gX64.OutBuf[:gX64.OutLen])
-		}
-		return ErrIO
-	}
-
-	if ir.BytesEqStr(cb, "emit-pe64") && argc >= 3 {
-		outPath := env.Arg(2)
-		if x64.CompileModule(&gMod, &gX64, &gLC, true) && x64.LinkPE32Plus(&gX64) {
-			return fs.WriteFile(outPath, gX64.OutBuf[:gX64.OutLen])
-		}
-		return ErrIO
-	}
-
-	if ir.BytesEqStr(cb, "emit-wasm") && argc >= 3 {
-		outPath := env.Arg(2)
-		if wasm.CompileModule(&gMod, &gWasm) {
-			return fs.WriteFile(outPath, gWasm.OutBuf[:gWasm.OutLen])
-		}
-		return ErrIO
-	}
-
-	if ir.BytesEqStr(cb, "emit-rp2040") && argc >= 3 {
-		outPath := env.Arg(2)
-		if rp2040.CompileModule(&gMod, &gRP) {
-			return fs.WriteFile(outPath, gRP.UF2[:gRP.UF2Len])
-		}
-		return ErrIO
-	}
-
-	if ir.BytesEqStr(cb, "emit-avr") && argc >= 3 {
-		outPath := env.Arg(2)
-		if avr.CompileModule(&gMod, &gAVR) {
-			return fs.WriteFile(outPath, gAVR.Hex[:gAVR.HexLen])
-		}
-		return ErrIO
-	}
-
-	// Default: run EvalVM oracle and print summary
 	noArgs := [0]i64{}
 	res := gVM.Run(&gMod, u32(gMod.EntryFunc), noArgs[:], 10000)
 	var pos usize = 0
 	ir.BufAppendStr(gBuf[:], &pos, "fmir: validated=ok eval_result=")
 	ir.BufAppendI64(gBuf[:], &pos, res.IntVal)
-	ir.BufAppendStr(gBuf[:], &pos, " gpu_safe=")
-	ir.BufAppendU64(gBuf[:], &pos, u64(gMod.GPUEligibleFuncs))
-	ir.BufAppendStr(gBuf[:], &pos, " lineage=")
-	ir.BufAppendU64(gBuf[:], &pos, u64(gMod.LineageCount))
+	ir.BufAppendStr(gBuf[:], &pos, " live_heap=")
+	ir.BufAppendU64(gBuf[:], &pos, u64(res.LiveHeapObj))
 	ir.BufAppendByte(gBuf[:], &pos, '\n')
 	_ = io.WriteStdout(gBuf[:pos])
 	return nil
