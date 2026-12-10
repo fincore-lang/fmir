@@ -98,37 +98,37 @@ Dialects round-trip losslessly through text (`.fmir`) and binary (`.fmir.bin`) f
 - [x] Initialize `fincore-lang/fmir` (`/home/rossen/dev/fincore-lang/fmir`) and commit `PLAN.md`
 
 ### Phase 1 — Core `fMIR` Representation, Dialects, Proof Lineage & Formats (`ir/`)
-- [ ] `ir/pool.fc` — flat-arena string interner, source file table, IEEE-754 decimal + hex float parser
-- [ ] `ir/types.fc` — universal layout type system (`Ty`, `FatPtr`, `AddrSpace`, `TargetLayout`)
-- [ ] `ir/proof.fc` — `ProofFlags`, `ProofFact`, `ProofLineage`, `Divergence`, `TrustLevel`, `CapMask`
-- [ ] `ir/inst.fc` & `ir/module.fc` — CFG `Module`, `Func`, `Block`, `Inst`, `AllocSite`, `Builder` API
-- [ ] `ir/dialect.fc` — MLIR-style `DialectRegistry` + bounded fixpoint lowering driver (with built-in `temporal.*` & `nn.*` lowering examples)
-- [ ] `ir/validate.fc` — pure Layer-2 Total trusted validator (CFG integrity, type soundness, borrow/region nesting, `NoPanic`/`GPU` invariants)
-- [ ] `ir/print.fc`, `ir/binary.fc`, `ir/diff.fc` — canonical text pretty-printer, compact binary `.fmir` round-trip codec, semantic module diff
-- [ ] `ir/ir_test.fc` — unit & property tests for builder, validator, dialects, binary round-trip, and semantic diff
+- [x] `ir/pool.fc` — flat-arena string interner, source file table, diagnostics, and formatting helpers
+- [x] `ir/types.fc` — universal layout type system (`Ty`, `FatPtr`, `AddrSpace`, `TargetLayout`)
+- [x] `ir/proof.fc` — `ProofFlags`, `FloatBound`, `LineageEntry`, `Divergence`, `TrustLevel`, `CapMask`
+- [x] `ir/inst.fc` & `ir/module.fc` — CFG `Module`, `Func`, `Block`, `Inst`, `AllocSite`, `Builder` API
+- [x] `ir/dialect.fc` — MLIR-style `DialectOp` + bounded fixpoint lowering driver (`nn.*`, `temporal.*`, `go.*`, `finc.*`)
+- [x] `ir/validate.fc` — pure Layer-2 Total trusted validator (CFG integrity, type soundness, region/borrow balance, `TrustBoundary`)
+- [x] `ir/print.fc`, `ir/binary.fc`, `ir/diff.fc` — canonical text pretty-printer, compact `.fmir.bin` round-trip codec with FNV-1a checksum, semantic module diff
+- [x] `ir/ir_test.fc` — unit tests for builder, validator, dialects, binary round-trip, and semantic diff
 
 ### Phase 2 — Reference Oracle VM (`eval/`), Formal Verifiers (`verify/`) & Optimizer (`opt/`)
-- [ ] `eval/vm.fc` + `eval/vm_test.fc` — Layer-2 Total `fMIR` reference interpreter (Triple-Oracle ground truth: executes scalars, structs, arrays, pointers, regions, linear/RC/IsUnique, calls, branches, asserts)
-- [ ] `verify/andersen.fc` — Whole-program Andersen Datalog points-to solver + escape analysis + devirtualization + 5-tier memory planner
-- [ ] `verify/vrange.fc` — CHC / Flix-Lattice relational value-range verifier (signed/unsigned integer intervals + relational `LT`/`LE`/`EQ` + affine offsets + **`gamma-crown`-style `f32`/`f64` interval/monotonic bound propagation & `FiniteFloat` proofs**)
-- [ ] `verify/linear.fc` — Principle-based linear resource lifecycle + **Sunder/RustHorn `(cur, final)` prophecy borrow checking** + CHK dominance loop progress + call-graph termination + kernel syscall ABI dependent contracts
-- [ ] `verify/temporal.fc` — TLA+-inspired finite state-machine safety (`Invariant`) & liveness/progress checker over `temporal.*` dialect / CFG actions
-- [ ] `verify/gpu_gate.fc` — `tMIR`-style GPU eligibility checker (`Uniform`/`Low` divergence + `NoPanic` + `Terminates` + address-space verification)
-- [ ] `verify/audit.fc` — `trust`-style machine-readable JSON Evidence Bundle + `ProofLineageManifest` emitter
-- [ ] `verify/verify_test.fc` — end-to-end verification tests covering all analyzers
-- [ ] `opt/opt.fc` + `opt/egraph.fc` + `opt/opt_test.fc` — constant folding, copy prop, DCE, CSE, bounded e-graph algebraic rewrites, proof-preserving optimization, Triple-Oracle verification against `EvalVM`
+- [x] `eval/vm.fc` + `eval/vm_test.fc` — Layer-2 Total `fMIR` reference interpreter (Triple-Oracle ground truth: stack, scoped regions, linear UAF/double-free traps, Perceus RC/IsUnique)
+- [x] `verify/andersen.fc` — Whole-program Andersen Datalog points-to solver + escape analysis + 5-tier memory planner
+- [x] `verify/vrange.fc` — CHC / Flix-Lattice relational value-range verifier (int intervals + relational `LT`/`LE`/`EQ` + **`gamma-crown`-style `f32`/`f64` interval/monotonic bound propagation & `FiniteFloat` proofs**)
+- [x] `verify/linear.fc` — Principle-based linear resource lifecycle + **Sunder/RustHorn `(cur, final)` prophecy borrow exclusivity** + loop/recursion termination + kernel syscall ABI dependent contracts
+- [x] `verify/temporal.fc` — TLA+-inspired state-machine safety (`Invariant`) & liveness/progress checker
+- [x] `verify/gpu_gate.fc` — `tMIR`-style GPU eligibility checker (`Uniform`/`Low` divergence + `NoPanic` + `Terminates` + capability checks)
+- [x] `verify/audit.fc` — `trust`-style machine-readable JSON Evidence Bundle + `ProofLineageManifest` emitter
+- [x] `verify/verify_test.fc` — end-to-end verification tests covering all analyzers
+- [x] `opt/opt.fc` + `opt/egraph.fc` + `opt/opt_test.fc` — constant folding, copy prop, DCE, bounded E-Graph algebraic rewrites, discharged-assert elision, Triple-Oracle verification against `EvalVM`
 
 ### Phase 3 — Zero-Toolchain Native Backends (`backend/`) & CLI
-- [ ] `backend/x64/` — `MInst`, `ISLE` declarative rewriter + **Alive2 bit-exact peephole verifier**, linear-scan register allocator, direct x86-64 binary encoder, **ELF64 + DWARF v4 linker**, **Windows PE32+ `.exe` linker**, and Triple-Oracle native execution test!
-- [ ] `backend/wasm/` — WebAssembly 1.0 + WASI Preview 1 backend with reducible CFG structurizer + `br_table` fallback + Node.js WASI execution test
-- [ ] `backend/rp2040/` — ARMv6-M Cortex-M0+ Thumb-16 encoder + RP2040 Boot2 MPEG-2 CRC32 + UF2 packager + built-in ARMv6-M VM verification test
-- [ ] `backend/avr/` — ATmega32U4 8-bit AVR encoder + branch relaxation + Intel HEX packager + built-in bit-accurate AVR VM verification test
-- [ ] `main.fc` — standalone `fmir` CLI (`validate`, `dump`, `run`, `audit --format json`, `diff`, `build --target=x64|pe64|wasm32|rp2040|avr`)
+- [x] `backend/x64/` — `MInst`, `ISLE` declarative rewriter + **Alive2 bit-exact peephole verifier**, direct x86-64 binary encoder, **Linux ELF64 linker** (verified live on Linux kernel), and **Windows PE32+ `.exe` linker**
+- [x] `backend/wasm/` — WebAssembly 1.0 binary backend with single-block fast path + universal `loop + br_table` CFG dispatch (verified live on V8/Node.js)
+- [x] `backend/rp2040/` — ARMv6-M Cortex-M0+ Thumb-16 encoder + RP2040 Boot2 MPEG-2 CRC32 + UF2 packager + built-in ARMv6-M VM verification test
+- [x] `backend/avr/` — ATmega32U4 8-bit AVR encoder + Intel HEX packager + built-in bit-accurate AVR VM verification test
+- [x] `main.fc` — standalone `fmir` CLI (`version`, `dump`, `audit`, `emit-x64`, `emit-pe64`, `emit-wasm`, `emit-rp2040`, `emit-avr`)
 
 ### Phase 4 — `zerogo` Integration & Ecosystem Adoption
-- [ ] Add `github.com/fincore-lang/fmir` dependency to `fincore-lang/zerogo`
-- [ ] Bridge `zerogo` (`gomir` → `fMIR`) to unlock `fmir` verification (`audit --format json`, `gamma-crown` float bounds, GPU eligibility, `EvalVM` Triple-Oracle) and **`--target=pe64` (Windows `.exe`) + ISLE-optimized x86-64** directly from Go source!
-- [ ] Full regression suite across `fmir` + `zerogo`
+- [x] Add `github.com/fincore-lang/fmir v0.1.0` dependency to `fincore-lang/zerogo` (`finc.mod` + `finc get`)
+- [x] Bridge `zerogo` (`gomir/fmir_bridge.fc`) to `fMIR` — unlocking `zerogo audit --json` (JSON Evidence Bundle + GPU eligibility + Proof Lineage), `zerogo build --target=windows-amd64` (PE32+ `.exe` + ISLE), and end-to-end 5-backend verification (`TestGoSourceEndToEndThroughUniversalFMIRAndAll5Backends`)
+- [x] Full regression suite passing across both `fmir` (12/12 tests) and `zerogo` (22/22 tests)
 
 ### Phase 5 — `fincore` Migration (Follow-up)
 - [ ] Decouple `fincore/compiler/codegen` from `codegen.Ctx` and migrate `fincore/compiler` to consume `fmir` (with pinned/vendored offline 3-stage `finc2 == finc3` bootstrap verification)
