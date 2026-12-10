@@ -1,0 +1,122 @@
+// Proof-Carrying IR Metadata, Proof Lineage & Trust Boundaries (`ir/proof.fc`).
+// Synthesizes tMIR ProofAnnotation + ProofLineage, Certus contracts, gamma-crown
+// float bounds, Lean5 explicit trust reporting, and tRust evidence bundles.
+package ir pure
+
+const (
+	// Per-instruction ProofFlags bitmask (u32)
+	PFNone          u32 = 0
+	PFInBounds      u32 = 1 << 0  // index / slice access statically proven in-bounds
+	PFNotNull       u32 = 1 << 1  // pointer proven non-null
+	PFDivNonZero    u32 = 1 << 2  // divisor proven != 0
+	PFShiftInRange  u32 = 1 << 3  // shift amount proven in [0, bitwidth)
+	PFNoOverflow    u32 = 1 << 4  // integer arithmetic proven overflow-free
+	PFNoAlias       u32 = 1 << 5  // pointer proven disjoint from aliasing writes
+	PFNoPanic       u32 = 1 << 6  // instruction/function guaranteed panic-free (GPU gate!)
+	PFPure          u32 = 1 << 7  // side-effect-free
+	PFTerminates    u32 = 1 << 8  // loop/function proven terminating
+	PFDataRaceFree  u32 = 1 << 9  // memory access proven race-free across fibers/threads
+	PFUniqueOwner   u32 = 1 << 10 // linear / uniquely owned allocation (0-RC / FBIP eligible)
+	PFFiniteFloat   u32 = 1 << 11 // float proven finite (no NaN / no Inf — gamma-crown!)
+	PFMonotonic     u32 = 1 << 12 // function/op proven monotonic (gamma-crown!)
+	PFUniformLane   u32 = 1 << 13 // GPU uniform control flow across all lanes
+	PFReadonlyTable u32 = 1 << 14 // GPU constant/readonly table (tMIR ReadonlyTable)
+	PFAppendOnly    u32 = 1 << 15 // monotonic append-only buffer (tMIR AppendOnlyBuffer)
+	PFDischarged    u32 = 1 << 16 // Assert obligation statically discharged (0 runtime cost!)
+
+	// Assert / Verification Obligation kinds
+	AssertUser       u8 = 0 // user-written contract (requires/ensures/assert)
+	AssertBounds     u8 = 1 // 0 <= idx < len
+	AssertNotNull    u8 = 2 // ptr != nil
+	AssertDivZero    u8 = 3 // denom != 0
+	AssertShiftRange u8 = 4 // 0 <= shift < width
+	AssertNoOverflow u8 = 5 // no signed/unsigned wrap
+	AssertLinear     u8 = 6 // linear resource released exactly once
+	AssertSyscallABI u8 = 7 // kernel syscall dependent-type contract
+	AssertFloatBound u8 = 8 // float output in [lo, hi] & finite (gamma-crown)
+	AssertInvariant  u8 = 9 // TLA+ state-machine invariant
+
+	// Function / Module Trust Levels (Lean5 / tRust style)
+	TrustVerified u8 = 0 // all obligations statically discharged, zero TrustBoundary
+	TrustChecked  u8 = 1 // runtime checks remain for undischarged obligations
+	TrustUnsafe   u8 = 2 // contains explicit TrustBoundary (unsafe/FFI/asm)
+
+	// GPU Divergence classes (tMIR Divergence)
+	DivUniform u8 = 0 // all lanes follow identical path
+	DivLow     u8 = 1 // bounded lane masking
+	DivHigh    u8 = 2 // unpredictable divergence — disqualifies GPU
+
+	// OS / Effect Capability Bitmask (inferred whole-program for audit!)
+	CapNone   u32 = 0
+	CapMem    u32 = 1 << 0
+	CapFS     u32 = 1 << 1
+	CapNet    u32 = 1 << 2
+	CapClock  u32 = 1 << 3
+	CapEnv    u32 = 1 << 4
+	CapProc   u32 = 1 << 5
+	CapUnsafe u32 = 1 << 6
+	CapGPU    u32 = 1 << 7
+
+	// Verification Pass IDs for ProofLineage certificates
+	PassFrontend u8 = 1
+	PassAndersen u8 = 2
+	PassVRange   u8 = 3
+	PassLinear   u8 = 4
+	PassTemporal u8 = 5
+	PassEGraph   u8 = 6
+	PassISLE     u8 = 7
+	PassGPUGate  u8 = 8
+
+	// Memory Allocation Tiers (5-Tier Zero-GC Engine)
+	TierUnknown u8 = 0
+	Tier0Stack  u8 = 1 // stack / caller-frame promotion (0 heap, 0 RC)
+	Tier1Region u8 = 2 // scoped bump arena (O(1) rewind)
+	Tier2Linear u8 = 3 // unique owner BiBOP slab (0 RC, deterministic Dealloc)
+	Tier2RC     u8 = 4 // shared acyclic Perceus RC + FBIP IsUnique reuse
+	Tier3Cycle  u8 = 5 // escaping cyclic SCC local trial deletion (ORC)
+
+	MaxLineageEntries usize = 8192
+	MaxFloatBounds    usize = 2048
+)
+
+// FloatBound records a gamma-crown-style verified floating-point output interval.
+type FloatBound struct {
+	ValID    u32
+	Lo       f64
+	Hi       f64
+	Finite   bool
+	NonNeg   bool
+}
+
+// LineageEntry records a single auditable proof step in the ProofLineageManifest.
+type LineageEntry struct {
+	FuncID     u32
+	InstIdx    u32
+	PassID     u8
+	AssertKind u8
+	Discharged bool
+	Pad        u8
+	AddedFlags u32
+	Witness    u64 // deterministic hash witness of the proof step
+}
+
+func PassName(passID u8) string {
+	if passID == PassFrontend { return "frontend" }
+	if passID == PassAndersen { return "andersen" }
+	if passID == PassVRange { return "vrange-chc" }
+	if passID == PassLinear { return "linear-rusthorn" }
+	if passID == PassTemporal { return "temporal-tla" }
+	if passID == PassEGraph { return "egraph" }
+	if passID == PassISLE { return "isle-alive2" }
+	if passID == PassGPUGate { return "gpu-gate" }
+	return "unknown"
+}
+
+func TierName(tier u8) string {
+	if tier == Tier0Stack { return "Tier0Stack" }
+	if tier == Tier1Region { return "Tier1Region" }
+	if tier == Tier2Linear { return "Tier2Linear" }
+	if tier == Tier2RC { return "Tier2RC" }
+	if tier == Tier3Cycle { return "Tier3Cycle" }
+	return "Unknown"
+}

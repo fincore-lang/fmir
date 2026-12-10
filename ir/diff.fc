@@ -1,0 +1,77 @@
+// Semantic Module Diff (`ir/diff.fc`).
+// Mirrors tmir-diff: compares two fMIR modules semantically by function name,
+// opcode sequence, and constants, with an `ignoreProofs` option.
+package ir pure
+
+type DiffSummary struct {
+	Equal           bool
+	FuncCountDiff   bool
+	InstDiffs       u32
+	ProofOnlyDiffs  u32
+}
+
+func DiffModules(a const *Module, b const *Module, ignoreProofs bool) DiffSummary {
+	res := DiffSummary{Equal: true}
+	if a.FuncCount != b.FuncCount {
+		res.Equal = false
+		res.FuncCountDiff = true
+		return res
+	}
+	for fi := u32(0); fi < a.FuncCount; fi++ {
+		fa := a.Funcs[fi]
+		name := a.Strings.Slice(fa.NameStr)
+		// Match function by name (order-insensitive!)
+		var fbIdx u32 = 0
+		found := false
+		for j := u32(0); j < b.FuncCount; j++ {
+			if BytesEq(name, b.Strings.Slice(b.Funcs[j].NameStr)) {
+				fbIdx = j
+				found = true
+				break
+			}
+		}
+		if !found {
+			res.Equal = false
+			res.InstDiffs++
+			continue
+		}
+		fb := b.Funcs[fbIdx]
+		if fa.BlockCount != fb.BlockCount || fa.ParamCount != fb.ParamCount {
+			res.Equal = false
+			res.InstDiffs++
+			continue
+		}
+		for rel := u32(0); rel < fa.BlockCount; rel++ {
+			ba := a.Blocks[fa.BlockStart+rel]
+			bb := b.Blocks[fb.BlockStart+rel]
+			if ba.InstCount != bb.InstCount {
+				res.Equal = false
+				res.InstDiffs++
+				continue
+			}
+			for ii := u32(0); ii < ba.InstCount; ii++ {
+				ia := a.Insts[ba.InstStart+ii]
+				ib := b.Insts[bb.InstStart+ii]
+				if ia.Op != ib.Op || ia.Aux != ib.Aux {
+					res.Equal = false
+					res.InstDiffs++
+					continue
+				}
+				if ia.Op == OpConstInt && ia.A < a.ConstCount && ib.A < b.ConstCount {
+					if a.Consts[ia.A] != b.Consts[ib.A] {
+						res.Equal = false
+						res.InstDiffs++
+						continue
+					}
+				}
+				if ia.ProofFlags != ib.ProofFlags {
+					res.ProofOnlyDiffs++
+					if !ignoreProofs {
+						res.Equal = false
+					}
+				}
+			}
+		}
+	}
+	return res
+}

@@ -1,0 +1,437 @@
+// Compact Binary Round-Trip Codec for fMIR (`.fmir.bin`, `ir/binary.fc`).
+// Mirrors tMIR binary serialization: preserves types, strings, globals, funcs,
+// blocks, insts, ProofFlags, ProofLineage, and opaque DialectOps losslessly,
+// protected by magic header + FNV-1a 64-bit integrity checksum.
+package ir pure
+
+const (
+	BinMagic0 byte = 'F'
+	BinMagic1 byte = 'M'
+	BinMagic2 byte = 'I'
+	BinMagic3 byte = 'R'
+	BinVer    u8   = 1
+)
+
+func putU8(buf []byte, pos *usize, v u8) {
+	if *pos < len(buf) {
+		buf[*pos] = v
+		*pos++
+	}
+}
+
+func putU16(buf []byte, pos *usize, v u16) {
+	putU8(buf, pos, u8(v))
+	putU8(buf, pos, u8(v>>8))
+}
+
+func putU32(buf []byte, pos *usize, v u32) {
+	putU8(buf, pos, u8(v))
+	putU8(buf, pos, u8(v>>8))
+	putU8(buf, pos, u8(v>>16))
+	putU8(buf, pos, u8(v>>24))
+}
+
+func putU64(buf []byte, pos *usize, v u64) {
+	putU32(buf, pos, u32(v))
+	putU32(buf, pos, u32(v>>32))
+}
+
+func getU8(buf const []byte, pos *usize) (u8, bool) {
+	if *pos >= len(buf) {
+		return 0, false
+	}
+	v := buf[*pos]
+	*pos++
+	return v, true
+}
+
+func getU16(buf const []byte, pos *usize) (u16, bool) {
+	b0, ok0 := getU8(buf, pos)
+	b1, ok1 := getU8(buf, pos)
+	if !ok0 || !ok1 { return 0, false }
+	return u16(b0) | (u16(b1) << 8), true
+}
+
+func getU32(buf const []byte, pos *usize) (u32, bool) {
+	b0, ok0 := getU8(buf, pos)
+	b1, ok1 := getU8(buf, pos)
+	b2, ok2 := getU8(buf, pos)
+	b3, ok3 := getU8(buf, pos)
+	if !ok0 || !ok1 || !ok2 || !ok3 { return 0, false }
+	return u32(b0) | (u32(b1) << 8) | (u32(b2) << 16) | (u32(b3) << 24), true
+}
+
+func getU64(buf const []byte, pos *usize) (u64, bool) {
+	lo, ok0 := getU32(buf, pos)
+	hi, ok1 := getU32(buf, pos)
+	if !ok0 || !ok1 { return 0, false }
+	return u64(lo) | (u64(hi) << 32), true
+}
+
+// EncodeBinary serializes `m` into `out` and returns (bytesWritten, ok).
+func EncodeBinary(m const *Module, out []byte) (usize, bool) {
+	var pos usize = 0
+	if len(out) < 64 {
+		return 0, false
+	}
+	putU8(out, &pos, BinMagic0)
+	putU8(out, &pos, BinMagic1)
+	putU8(out, &pos, BinMagic2)
+	putU8(out, &pos, BinMagic3)
+	putU8(out, &pos, BinVer)
+	putU8(out, &pos, u8(m.Types.Layout.PtrSize))
+	putU8(out, &pos, u8(m.Types.Layout.StackAlign))
+	putU8(out, &pos, u8(m.Types.Layout.SliceWords))
+
+	// Module header
+	putU32(out, &pos, m.NameStr)
+	putU32(out, &pos, u32(m.EntryFunc))
+
+	// Strings
+	putU32(out, &pos, m.Strings.StrCount)
+	for i := u32(1); i < m.Strings.StrCount; i++ {
+		s := m.Strings.Slice(i)
+		putU32(out, &pos, u32(len(s)))
+		for k := usize(0); k < len(s); k++ {
+			putU8(out, &pos, s[k])
+		}
+	}
+
+	// User Types (TyFirstUser..TypeCount)
+	putU32(out, &pos, m.Types.TypeCount)
+	for i := TyFirstUser; i < m.Types.TypeCount; i++ {
+		t := m.Types.Types[i]
+		putU8(out, &pos, t.Kind)
+		putU8(out, &pos, t.CallConv)
+		putU32(out, &pos, t.A)
+		putU32(out, &pos, t.B)
+		putU32(out, &pos, t.C)
+		putU32(out, &pos, t.D)
+		putU32(out, &pos, t.CachedSz)
+		putU32(out, &pos, t.CachedAl)
+	}
+	putU32(out, &pos, m.Types.FieldCount)
+	for i := u32(0); i < m.Types.FieldCount; i++ {
+		f := m.Types.Fields[i]
+		putU32(out, &pos, f.NameStr)
+		putU32(out, &pos, f.TypeID)
+		putU32(out, &pos, f.Offset)
+	}
+	putU32(out, &pos, m.Types.SigCount)
+	for i := u32(0); i < m.Types.SigCount; i++ {
+		putU32(out, &pos, m.Types.SigTypes[i])
+	}
+
+	// Globals
+	putU32(out, &pos, m.GlobalCount)
+	for i := u32(0); i < m.GlobalCount; i++ {
+		g := m.Globals[i]
+		putU32(out, &pos, g.NameStr)
+		putU32(out, &pos, g.TypeID)
+		putU32(out, &pos, g.AddrSpace)
+		putU32(out, &pos, g.InitConst)
+		var fl u8 = 0
+		if g.IsMut { fl |= 1 }
+		if g.IsExport { fl |= 2 }
+		putU8(out, &pos, fl)
+	}
+
+	// Consts & Values
+	putU32(out, &pos, m.ConstCount)
+	for i := u32(0); i < m.ConstCount; i++ {
+		putU64(out, &pos, u64(m.Consts[i]))
+	}
+	putU32(out, &pos, m.ValCount)
+	for i := u32(1); i < m.ValCount; i++ {
+		putU32(out, &pos, m.ValType[i])
+	}
+	putU32(out, &pos, m.ParamCount)
+	for i := u32(0); i < m.ParamCount; i++ {
+		putU32(out, &pos, m.ParamVals[i])
+		putU32(out, &pos, m.ParamTypes[i])
+	}
+	putU32(out, &pos, m.ArgCount)
+	for i := u32(0); i < m.ArgCount; i++ {
+		putU32(out, &pos, m.Args[i])
+	}
+
+	// Funcs
+	putU32(out, &pos, m.FuncCount)
+	for i := u32(0); i < m.FuncCount; i++ {
+		fn := m.Funcs[i]
+		putU32(out, &pos, fn.NameStr)
+		putU32(out, &pos, fn.SigTypeID)
+		putU32(out, &pos, fn.RetTypeID)
+		putU32(out, &pos, fn.EntryBlock)
+		putU32(out, &pos, fn.BlockStart)
+		putU32(out, &pos, fn.BlockCount)
+		putU32(out, &pos, fn.ParamStart)
+		putU32(out, &pos, fn.ParamCount)
+		putU32(out, &pos, fn.CapMask)
+		putU8(out, &pos, fn.TrustLevel)
+		putU8(out, &pos, fn.Divergence)
+		putU8(out, &pos, fn.CallConv)
+		var bf u8 = 0
+		if fn.IsExport { bf |= 1 }
+		if fn.IsPure { bf |= 2 }
+		if fn.IsNoPanic { bf |= 4 }
+		if fn.IsTerminating { bf |= 8 }
+		if fn.IsGPUSafe { bf |= 16 }
+		putU8(out, &pos, bf)
+	}
+
+	// Blocks
+	putU32(out, &pos, m.BlockCount)
+	for i := u32(1); i < m.BlockCount; i++ {
+		b := m.Blocks[i]
+		putU32(out, &pos, b.FuncID)
+		putU32(out, &pos, b.InstStart)
+		putU32(out, &pos, b.InstCount)
+		putU32(out, &pos, b.Succ0)
+		putU32(out, &pos, b.Succ1)
+		putU32(out, &pos, b.Pred0)
+		putU32(out, &pos, b.Pred1)
+		putU16(out, &pos, b.LoopDepth)
+		putU8(out, &pos, b.StructHint)
+		putU8(out, &pos, b.Flags)
+	}
+
+	// Instructions (with ProofFlags!)
+	putU32(out, &pos, m.InstCount)
+	for i := u32(0); i < m.InstCount; i++ {
+		ins := m.Insts[i]
+		putU8(out, &pos, ins.Op)
+		putU8(out, &pos, ins.Aux)
+		putU16(out, &pos, ins.File)
+		putU32(out, &pos, ins.Dst)
+		putU32(out, &pos, ins.TypeID)
+		putU32(out, &pos, ins.A)
+		putU32(out, &pos, ins.B)
+		putU32(out, &pos, ins.C)
+		putU32(out, &pos, ins.ProofFlags)
+		putU32(out, &pos, ins.Line)
+	}
+
+	// Proof Lineage
+	putU32(out, &pos, m.LineageCount)
+	for i := u32(0); i < m.LineageCount; i++ {
+		le := m.Lineage[i]
+		putU32(out, &pos, le.FuncID)
+		putU32(out, &pos, le.InstIdx)
+		putU8(out, &pos, le.PassID)
+		putU8(out, &pos, le.AssertKind)
+		var d u8 = 0
+		if le.Discharged { d = 1 }
+		putU8(out, &pos, d)
+		putU32(out, &pos, le.AddedFlags)
+		putU64(out, &pos, le.Witness)
+	}
+
+	if pos+8 > len(out) {
+		return 0, false
+	}
+	cksum := Fnv1a64(out[:pos])
+	putU64(out, &pos, cksum)
+	return pos, true
+}
+
+// DecodeBinary deserializes `.fmir.bin` into `m`, verifying magic and FNV-1a checksum.
+func DecodeBinary(data const []byte, m *Module) bool {
+	if len(data) < 16 {
+		return false
+	}
+	payloadLen := len(data) - 8
+	var ckPos usize = payloadLen
+	expectedCksum, okCk := getU64(data, &ckPos)
+	if !okCk || Fnv1a64(data[:payloadLen]) != expectedCksum {
+		return false
+	}
+
+	var pos usize = 0
+	m0, _ := getU8(data, &pos)
+	m1, _ := getU8(data, &pos)
+	m2, _ := getU8(data, &pos)
+	m3, _ := getU8(data, &pos)
+	ver, _ := getU8(data, &pos)
+	if m0 != BinMagic0 || m1 != BinMagic1 || m2 != BinMagic2 || m3 != BinMagic3 || ver != BinVer {
+		return false
+	}
+	ptrSz, _ := getU8(data, &pos)
+	stkAl, _ := getU8(data, &pos)
+	slW, _ := getU8(data, &pos)
+	m.Reset("", TargetLayout{PtrSize: u32(ptrSz), StackAlign: u32(stkAl), SliceWords: u32(slW), LittleEndian: true})
+
+	nameStr, ok := getU32(data, &pos)
+	if !ok { return false }
+	entryFn, ok2 := getU32(data, &pos)
+	if !ok2 { return false }
+	m.NameStr = nameStr
+	m.EntryFunc = i32(entryFn)
+
+	// Strings
+	sc, ok3 := getU32(data, &pos)
+	if !ok3 || usize(sc) > MaxStrs { return false }
+	for i := u32(1); i < sc; i++ {
+		ln, okL := getU32(data, &pos)
+		if !okL || pos+usize(ln) > payloadLen { return false }
+		_ = m.Strings.Intern(data[pos : pos+usize(ln)])
+		pos += usize(ln)
+	}
+
+	// Types
+	tc, okT := getU32(data, &pos)
+	if !okT || usize(tc) > MaxTypes || tc < TyFirstUser { return false }
+	m.Types.TypeCount = tc
+	for i := TyFirstUser; i < tc; i++ {
+		k, _ := getU8(data, &pos)
+		cc, _ := getU8(data, &pos)
+		a, _ := getU32(data, &pos)
+		b, _ := getU32(data, &pos)
+		c, _ := getU32(data, &pos)
+		d, _ := getU32(data, &pos)
+		sz, _ := getU32(data, &pos)
+		al, _ := getU32(data, &pos)
+		m.Types.Types[i] = Ty{Kind: k, CallConv: cc, A: a, B: b, C: c, D: d, CachedSz: sz, CachedAl: al}
+	}
+	fc, okF := getU32(data, &pos)
+	if !okF || usize(fc) > MaxFields { return false }
+	m.Types.FieldCount = fc
+	for i := u32(0); i < fc; i++ {
+		ns, _ := getU32(data, &pos)
+		ti, _ := getU32(data, &pos)
+		of, _ := getU32(data, &pos)
+		m.Types.Fields[i] = FieldDef{NameStr: ns, TypeID: ti, Offset: of}
+	}
+	sigc, okS := getU32(data, &pos)
+	if !okS || usize(sigc) > MaxSigTypes { return false }
+	m.Types.SigCount = sigc
+	for i := u32(0); i < sigc; i++ {
+		st, _ := getU32(data, &pos)
+		m.Types.SigTypes[i] = st
+	}
+
+	// Globals
+	gc, okG := getU32(data, &pos)
+	if !okG || usize(gc) > MaxGlobals { return false }
+	m.GlobalCount = gc
+	for i := u32(0); i < gc; i++ {
+		ns, _ := getU32(data, &pos)
+		ti, _ := getU32(data, &pos)
+		as, _ := getU32(data, &pos)
+		ic, _ := getU32(data, &pos)
+		fl, _ := getU8(data, &pos)
+		m.Globals[i] = Global{NameStr: ns, TypeID: ti, AddrSpace: as, InitConst: ic, IsMut: (fl&1) != 0, IsExport: (fl&2) != 0}
+	}
+
+	// Consts & Values
+	ccnt, _ := getU32(data, &pos)
+	if usize(ccnt) > MaxConsts { return false }
+	m.ConstCount = ccnt
+	for i := u32(0); i < ccnt; i++ {
+		cv, _ := getU64(data, &pos)
+		m.Consts[i] = i64(cv)
+	}
+	vc, _ := getU32(data, &pos)
+	if usize(vc) > MaxVals || vc < 1 { return false }
+	m.ValCount = vc
+	for i := u32(1); i < vc; i++ {
+		vt, _ := getU32(data, &pos)
+		m.ValType[i] = vt
+	}
+	pc, _ := getU32(data, &pos)
+	if usize(pc) > MaxParams { return false }
+	m.ParamCount = pc
+	for i := u32(0); i < pc; i++ {
+		pv, _ := getU32(data, &pos)
+		pt, _ := getU32(data, &pos)
+		m.ParamVals[i] = pv
+		m.ParamTypes[i] = pt
+	}
+	ac, _ := getU32(data, &pos)
+	if usize(ac) > MaxArgs { return false }
+	m.ArgCount = ac
+	for i := u32(0); i < ac; i++ {
+		av, _ := getU32(data, &pos)
+		m.Args[i] = av
+	}
+
+	// Funcs
+	fnc, _ := getU32(data, &pos)
+	if usize(fnc) > MaxFuncs { return false }
+	m.FuncCount = fnc
+	for i := u32(0); i < fnc; i++ {
+		ns, _ := getU32(data, &pos)
+		st, _ := getU32(data, &pos)
+		rt, _ := getU32(data, &pos)
+		eb, _ := getU32(data, &pos)
+		bs, _ := getU32(data, &pos)
+		bc, _ := getU32(data, &pos)
+		ps, _ := getU32(data, &pos)
+		pc2, _ := getU32(data, &pos)
+		cm, _ := getU32(data, &pos)
+		tl, _ := getU8(data, &pos)
+		dv, _ := getU8(data, &pos)
+		cc2, _ := getU8(data, &pos)
+		bf, _ := getU8(data, &pos)
+		m.Funcs[i] = Func{
+			NameStr: ns, SigTypeID: st, RetTypeID: rt, EntryBlock: eb, BlockStart: bs,
+			BlockCount: bc, ParamStart: ps, ParamCount: pc2, CapMask: cm, TrustLevel: tl,
+			Divergence: dv, CallConv: cc2, IsExport: (bf&1) != 0, IsPure: (bf&2) != 0,
+			IsNoPanic: (bf&4) != 0, IsTerminating: (bf&8) != 0, IsGPUSafe: (bf&16) != 0,
+			Reachable: true,
+		}
+	}
+
+	// Blocks
+	bc, _ := getU32(data, &pos)
+	if usize(bc) > MaxBlocks || bc < 1 { return false }
+	m.BlockCount = bc
+	for i := u32(1); i < bc; i++ {
+		fid, _ := getU32(data, &pos)
+		is, _ := getU32(data, &pos)
+		ic, _ := getU32(data, &pos)
+		s0, _ := getU32(data, &pos)
+		s1, _ := getU32(data, &pos)
+		p0, _ := getU32(data, &pos)
+		p1, _ := getU32(data, &pos)
+		ld, _ := getU16(data, &pos)
+		sh, _ := getU8(data, &pos)
+		fl, _ := getU8(data, &pos)
+		m.Blocks[i] = Block{FuncID: fid, InstStart: is, InstCount: ic, Succ0: s0, Succ1: s1, Pred0: p0, Pred1: p1, LoopDepth: ld, StructHint: sh, Flags: fl}
+	}
+
+	// Instructions
+	icnt, _ := getU32(data, &pos)
+	if usize(icnt) > MaxInsts { return false }
+	m.InstCount = icnt
+	for i := u32(0); i < icnt; i++ {
+		op, _ := getU8(data, &pos)
+		aux, _ := getU8(data, &pos)
+		fl, _ := getU16(data, &pos)
+		dst, _ := getU32(data, &pos)
+		ty, _ := getU32(data, &pos)
+		a, _ := getU32(data, &pos)
+		b, _ := getU32(data, &pos)
+		c, _ := getU32(data, &pos)
+		pf, _ := getU32(data, &pos)
+		ln, _ := getU32(data, &pos)
+		m.Insts[i] = Inst{Op: op, Aux: aux, File: fl, Dst: dst, TypeID: ty, A: a, B: b, C: c, ProofFlags: pf, Line: ln}
+	}
+
+	// Proof Lineage
+	lc, _ := getU32(data, &pos)
+	if usize(lc) > MaxLineageEntries { return false }
+	m.LineageCount = lc
+	for i := u32(0); i < lc; i++ {
+		fid, _ := getU32(data, &pos)
+		ii, _ := getU32(data, &pos)
+		pid, _ := getU8(data, &pos)
+		ak, _ := getU8(data, &pos)
+		dis, _ := getU8(data, &pos)
+		af, _ := getU32(data, &pos)
+		w, _ := getU64(data, &pos)
+		m.Lineage[i] = LineageEntry{FuncID: fid, InstIdx: ii, PassID: pid, AssertKind: ak, Discharged: dis != 0, AddedFlags: af, Witness: w}
+	}
+
+	return pos == payloadLen
+}

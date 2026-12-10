@@ -1,0 +1,256 @@
+// Core Orthogonal Instruction Set for fMIR (`ir/inst.fc`).
+// 46 clean, language-neutral opcodes across 7 orthogonal groups + MLIR-style DialectOp.
+package ir pure
+
+const (
+	// Group 1: Constants & Aggregates
+	OpNop          u8 = 0
+	OpConstInt     u8 = 1  // Dst = Consts[A] (i64/u64 of TypeID)
+	OpConstFloat   u8 = 2  // Dst = FloatConsts[A] (f32/f64 of TypeID)
+	OpConstBytes   u8 = 3  // Dst = static rodata slice/str (A = StrID)
+	OpCopy         u8 = 4  // Dst = Val(A)
+	OpZeroInit     u8 = 5  // zero-fill *Ptr(A) of size B
+	OpExtractField u8 = 6  // Dst = field B of aggregate Val(A)
+	OpInsertField  u8 = 7  // Dst = aggregate Val(A) with field B = Val(C)
+	OpFatMake      u8 = 8  // Dst = FatPtr(data=Val(A), meta=Val(B), cap=Val(C))
+	OpFatData      u8 = 9  // Dst = data ptr of FatPtr Val(A)
+	OpFatMeta      u8 = 10 // Dst = len/vtable metadata of FatPtr Val(A) (Aux: 0=len/vtable, 1=cap)
+
+	// Group 2: Arithmetic, Logic, Overflow, Cmp, Cast & Select
+	OpUnary        u8 = 11 // Dst = UnOp(Aux) Val(A)
+	OpBinary       u8 = 12 // Dst = Val(A) BinOp(Aux) Val(B)
+	OpOverflow     u8 = 13 // Dst = Val(A) OvOp(Aux) Val(B); Dst+1 = overflow bool
+	OpCmp          u8 = 14 // Dst = Val(A) CmpOp(Aux) Val(B) -> Bool
+	OpCast         u8 = 15 // Dst = CastOp(Aux)<TypeID>(Val(A))
+	OpSelect       u8 = 16 // Dst = Val(A) ? Val(B) : Val(C)
+
+	// Group 3: Memory Addressing
+	OpLoad         u8 = 17 // Dst = *(Ptr(A) + B) of TypeID
+	OpStore        u8 = 18 // *(Ptr(A) + C) = Val(B) of TypeID
+	OpFieldAddr    u8 = 19 // Dst = Ptr(A) + byteOffset(B)
+	OpIndexAddr    u8 = 20 // Dst = &Base(A)[Idx(B)] (C = elemStride)
+	OpAddrGlobal   u8 = 21 // Dst = &Globals[A]
+
+	// Group 4: Zero-GC Deterministic Memory & Ownership
+	OpAlloca       u8 = 22 // Dst = stack slot ptr (AllocID=A, countVal=B)
+	OpRegionEnter  u8 = 23 // Dst = region token (RegionID=A)
+	OpRegionAlloc  u8 = 24 // Dst = bump alloc in Region(A), sizeVal=B, AllocID=C
+	OpRegionExit   u8 = 25 // O(1) bulk rewind of Region(A)
+	OpAllocLinear  u8 = 26 // Dst = unique-owner slab alloc (AllocID=A, sizeVal=B)
+	OpDealloc      u8 = 27 // deterministic 0-RC free of Ptr(A), AllocID=B
+	OpRetain       u8 = 28 // Perceus RC increment of Ptr(A), AllocID=B (Aux: 1=atomic)
+	OpRelease      u8 = 29 // Perceus RC decrement + free-on-zero of Ptr(A), AllocID=B (Aux: 1=atomic)
+	OpIsUnique     u8 = 30 // Dst(Bool) = (RC(Ptr(A)) == 1) for FBIP in-place reuse!
+	OpBorrow       u8 = 31 // Dst = shared borrow of Ptr(A) (BorrowID=B)
+	OpBorrowMut    u8 = 32 // Dst = exclusive mutable borrow of Ptr(A) (BorrowID=B; RustHorn prophecy!)
+	OpEndBorrow    u8 = 33 // end borrow token Ptr(A) (BorrowID=B)
+
+	// Group 5: Control Flow & Calls (Terminators: 34, 35, 36, 39, 40)
+	OpBr           u8 = 34 // goto Block(A)
+	OpCondBr       u8 = 35 // if Val(A) != 0 goto Block(B) else Block(C)
+	OpSwitch       u8 = 36 // switch Val(A), default=Block(B), cases in Args[C..C+Aux*2)
+	OpCall         u8 = 37 // Dst = call Func(A)(Args[B..B+C)); Aux = retCount
+	OpCallIndirect u8 = 38 // Dst = call *FnOrClosure(A)(Args[B..B+C)); Aux = retCount
+	OpReturn       u8 = 39 // return Args[A..A+B) (or single Val(A) if Aux==1, void if Aux==0)
+	OpUnreachable  u8 = 40 // statically unreachable trap
+
+	// Group 6: Atomics, Delimited Continuations & Kernel ABI
+	OpAtomicLoad   u8 = 41 // Dst = atomic_load(Ptr(A), Ordering=Aux)
+	OpAtomicStore  u8 = 42 // atomic_store(Ptr(A), Val(B), Ordering=Aux)
+	OpAtomicRMW    u8 = 43 // Dst = atomic_rmw(Aux=AtomicOp, Ptr(A), Val(B), Ordering=C)
+	OpCmpXchg      u8 = 44 // Dst = cmpxchg(Ptr(A), expected=Val(B), desired=Val(C))
+	OpFence        u8 = 45 // memory fence (Ordering=Aux)
+	OpContStart    u8 = 46 // Dst = start one-shot continuation(Func=A, arg=Val(B), stack=Val(C))
+	OpContYield    u8 = 47 // Dst = yield(Val(A)) to enclosing handler/scheduler
+	OpContResume   u8 = 48 // Dst = resume(Cont=Val(A), val=Val(B))
+	OpSyscall      u8 = 49 // Dst = raw kernel syscall(trap=Val(A), Args[B..B+C)); Aux=contractKind
+
+	// Group 7: Proof-Carrying, Debug & Dialects
+	OpAssume       u8 = 50 // assume(Val(A) != 0), Aux=AssertKind
+	OpAssert       u8 = 51 // assert(Val(A) != 0), Aux=AssertKind, B=diagStrID
+	OpTrustBoundary u8 = 52 // explicit unsafe/FFI trust boundary (A=reasonStrID)
+	OpLoc          u8 = 53 // debug source location: A=fileID, B=line, C=col
+	OpDialectOp    u8 = 54 // MLIR-style extensible op: Aux=DialectID, A=SubOp, B=argStart, C=argCount
+
+	// Unary sub-ops (Inst.Aux for OpUnary)
+	UnNeg    u8 = 1 // -x (int)
+	UnFNeg   u8 = 2 // -x (float)
+	UnNot    u8 = 3 // !x (bool)
+	UnBitNot u8 = 4 // ~x (int)
+	UnPopCnt u8 = 5 // popcount
+	UnClz    u8 = 6 // count leading zeros
+	UnCtz    u8 = 7 // count trailing zeros
+
+	// Binary sub-ops (Inst.Aux for OpBinary)
+	BinAdd  u8 = 1
+	BinSub  u8 = 2
+	BinMul  u8 = 3
+	BinSDiv u8 = 4
+	BinUDiv u8 = 5
+	BinSRem u8 = 6
+	BinURem u8 = 7
+	BinFAdd u8 = 8
+	BinFSub u8 = 9
+	BinFMul u8 = 10
+	BinFDiv u8 = 11
+	BinAnd  u8 = 12
+	BinOr   u8 = 13
+	BinXor  u8 = 14
+	BinShl  u8 = 15
+	BinLShr u8 = 16
+	BinAShr u8 = 17
+	BinFMin u8 = 18
+	BinFMax u8 = 19
+
+	// Overflow sub-ops (Inst.Aux for OpOverflow)
+	OvSAdd u8 = 1
+	OvSSub u8 = 2
+	OvSMul u8 = 3
+	OvUAdd u8 = 4
+	OvUSub u8 = 5
+	OvUMul u8 = 6
+
+	// Compare sub-ops (Inst.Aux for OpCmp)
+	CmpEq  u8 = 1
+	CmpNe  u8 = 2
+	CmpSLt u8 = 3
+	CmpSLe u8 = 4
+	CmpSGt u8 = 5
+	CmpSGe u8 = 6
+	CmpULt u8 = 7
+	CmpULe u8 = 8
+	CmpUGt u8 = 9
+	CmpUGe u8 = 10
+	CmpFEq u8 = 11
+	CmpFNe u8 = 12
+	CmpFLt u8 = 13
+	CmpFLe u8 = 14
+	CmpFGt u8 = 15
+	CmpFGe u8 = 16
+
+	// Cast sub-ops (Inst.Aux for OpCast)
+	CastTrunc    u8 = 1
+	CastZExt     u8 = 2
+	CastSExt     u8 = 3
+	CastFPTrunc  u8 = 4
+	CastFPExt    u8 = 5
+	CastSIToFP   u8 = 6
+	CastUIToFP   u8 = 7
+	CastFPToSI   u8 = 8
+	CastFPToUI   u8 = 9
+	CastPtrToInt u8 = 10
+	CastIntToPtr u8 = 11
+	CastBitcast  u8 = 12
+
+	// Atomic RMW ops
+	AtXchg u8 = 1
+	AtAdd  u8 = 2
+	AtSub  u8 = 3
+	AtAnd  u8 = 4
+	AtOr   u8 = 5
+	AtXor  u8 = 6
+
+	// Atomic memory orderings
+	OrdRelaxed u8 = 0
+	OrdAcquire u8 = 1
+	OrdRelease u8 = 2
+	OrdAcqRel  u8 = 3
+	OrdSeqCst  u8 = 4
+
+	// Calling conventions
+	CCDefault u8 = 0
+	CCC       u8 = 1
+	CCFast    u8 = 2
+	CCGPU     u8 = 3
+
+	// Structured CFG hints (for zero-overhead Wasm/SPIR-V/WGSL emission)
+	HintNone       u8 = 0
+	HintIfHeader   u8 = 1
+	HintIfMerge    u8 = 2
+	HintLoopHeader u8 = 3
+	HintLoopLatch  u8 = 4
+	HintLoopExit   u8 = 5
+
+	// Built-in Dialect IDs (Inst.Aux for OpDialectOp)
+	DialectCore     u8 = 0
+	DialectFinc     u8 = 1 // finc.* (datalog, grad, handle/perform)
+	DialectGo       u8 = 2 // go.* (map, iface, defer, panic, chan, fmt)
+	DialectTemporal u8 = 3 // temporal.* (TLA+ state, action, guard, invariant, eventually)
+	DialectNN       u8 = 4 // nn.* (gamma-crown affine, relu, clamp, matmul)
+)
+
+type Inst struct {
+	Op         u8
+	Aux        u8
+	File       u16
+	Dst        u32 // Result ValueID (0 if none)
+	TypeID     u32 // Result or operation TypeID
+	A          u32
+	B          u32
+	C          u32
+	ProofFlags u32 // PF* bitmask verified by passes!
+	Line       u32 // Source line for DWARF & diagnostics
+}
+
+func IsTerminator(op u8) bool {
+	return op == OpBr || op == OpCondBr || op == OpSwitch || op == OpReturn || op == OpUnreachable
+}
+
+func OpName(op u8) string {
+	if op == OpNop { return "nop" }
+	if op == OpConstInt { return "const.int" }
+	if op == OpConstFloat { return "const.float" }
+	if op == OpConstBytes { return "const.bytes" }
+	if op == OpCopy { return "copy" }
+	if op == OpZeroInit { return "zero_init" }
+	if op == OpExtractField { return "extract_field" }
+	if op == OpInsertField { return "insert_field" }
+	if op == OpFatMake { return "fat.make" }
+	if op == OpFatData { return "fat.data" }
+	if op == OpFatMeta { return "fat.meta" }
+	if op == OpUnary { return "unary" }
+	if op == OpBinary { return "binary" }
+	if op == OpOverflow { return "overflow" }
+	if op == OpCmp { return "cmp" }
+	if op == OpCast { return "cast" }
+	if op == OpSelect { return "select" }
+	if op == OpLoad { return "load" }
+	if op == OpStore { return "store" }
+	if op == OpFieldAddr { return "field_addr" }
+	if op == OpIndexAddr { return "index_addr" }
+	if op == OpAddrGlobal { return "addr_global" }
+	if op == OpAlloca { return "alloca" }
+	if op == OpRegionEnter { return "region.enter" }
+	if op == OpRegionAlloc { return "region.alloc" }
+	if op == OpRegionExit { return "region.exit" }
+	if op == OpAllocLinear { return "alloc.linear" }
+	if op == OpDealloc { return "dealloc" }
+	if op == OpRetain { return "retain" }
+	if op == OpRelease { return "release" }
+	if op == OpIsUnique { return "is_unique" }
+	if op == OpBorrow { return "borrow" }
+	if op == OpBorrowMut { return "borrow.mut" }
+	if op == OpEndBorrow { return "end_borrow" }
+	if op == OpBr { return "br" }
+	if op == OpCondBr { return "cond_br" }
+	if op == OpSwitch { return "switch" }
+	if op == OpCall { return "call" }
+	if op == OpCallIndirect { return "call.indirect" }
+	if op == OpReturn { return "ret" }
+	if op == OpUnreachable { return "unreachable" }
+	if op == OpAtomicLoad { return "atomic.load" }
+	if op == OpAtomicStore { return "atomic.store" }
+	if op == OpAtomicRMW { return "atomic.rmw" }
+	if op == OpCmpXchg { return "atomic.cmpxchg" }
+	if op == OpFence { return "fence" }
+	if op == OpContStart { return "cont.start" }
+	if op == OpContYield { return "cont.yield" }
+	if op == OpContResume { return "cont.resume" }
+	if op == OpSyscall { return "syscall" }
+	if op == OpAssume { return "assume" }
+	if op == OpAssert { return "assert" }
+	if op == OpTrustBoundary { return "trust_boundary" }
+	if op == OpLoc { return "loc" }
+	if op == OpDialectOp { return "dialect.op" }
+	return "unknown"
+}

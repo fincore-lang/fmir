@@ -1,0 +1,178 @@
+// Trusted Kernel Validator for fMIR (`ir/validate.fc`).
+// Inspired by Lean5's small trusted checking kernel & tMIR's validate_module:
+// 100% pure, Layer-2 Total, zero unsafe. Verifies structural, type, CFG,
+// region-nesting, borrow-balance, and trust-boundary soundness.
+package ir pure
+
+type ValidateResult struct {
+	OK             bool
+	ErrorCount     u32
+	FuncChecked    u32
+	BlockChecked   u32
+	InstChecked    u32
+	TrustBoundaryN u32
+	DialectOpN     u32
+}
+
+func valErr(m *Module, res *ValidateResult, file u16, line u32, msg string) {
+	res.OK = false
+	res.ErrorCount++
+	m.Strings.AddError(file, line, 0, msg)
+}
+
+// ValidateModule runs the small trusted kernel over the entire fMIR Module.
+func ValidateModule(m *Module) ValidateResult {
+	res := ValidateResult{OK: true}
+
+	if m.EntryFunc >= 0 && u32(m.EntryFunc) >= m.FuncCount {
+		valErr(m, &res, 0, 0, "fmir-validate: EntryFunc out of range")
+	}
+
+	// 1. Validate Globals
+	for gi := u32(0); gi < m.GlobalCount; gi++ {
+		g := m.Globals[gi]
+		if !m.Types.IsValid(g.TypeID) {
+			valErr(m, &res, 0, 0, "fmir-validate: global has invalid TypeID")
+		}
+	}
+
+	// 2. Validate every Function and its CFG blocks
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		res.FuncChecked++
+		if fn.BlockCount == 0 {
+			continue // external / declaration-only function
+		}
+		if fn.EntryBlock == 0 || fn.EntryBlock >= m.BlockCount {
+			valErr(m, &res, fn.FileID, fn.DeclLine, "fmir-validate: function EntryBlock invalid")
+			continue
+		}
+		if m.Blocks[fn.EntryBlock].FuncID != fi {
+			valErr(m, &res, fn.FileID, fn.DeclLine, "fmir-validate: EntryBlock belongs to another function")
+		}
+
+		var regionDepth i32 = 0
+		var borrowDepth i32 = 0
+		hasTrustBoundary := false
+
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			bid := fn.BlockStart + rel
+			if bid == 0 || bid >= m.BlockCount {
+				valErr(m, &res, fn.FileID, fn.DeclLine, "fmir-validate: block ID out of range")
+				continue
+			}
+			blk := m.Blocks[bid]
+			if blk.FuncID != fi {
+				continue
+			}
+			res.BlockChecked++
+			if blk.InstCount == 0 {
+				valErr(m, &res, fn.FileID, fn.DeclLine, "fmir-validate: empty basic block (missing terminator)")
+				continue
+			}
+			if blk.InstStart+blk.InstCount > m.InstCount {
+				valErr(m, &res, fn.FileID, fn.DeclLine, "fmir-validate: block instruction slice out of bounds")
+				continue
+			}
+
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				res.InstChecked++
+				isLast := (ii + 1) == blk.InstCount
+
+				if IsTerminator(ins.Op) && !isLast {
+					valErr(m, &res, ins.File, ins.Line, "fmir-validate: terminator instruction in middle of basic block")
+				}
+				if isLast && !IsTerminator(ins.Op) {
+					valErr(m, &res, ins.File, ins.Line, "fmir-validate: basic block does not end with a terminator")
+				}
+
+				// Validate result ValueID and TypeID
+				if ins.Dst != 0 {
+					if ins.Dst >= m.ValCount {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: Dst ValueID out of range")
+					}
+					if ins.TypeID != TyInvalid && !m.Types.IsValid(ins.TypeID) {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: instruction has invalid TypeID")
+					}
+				}
+
+				// Opcode-specific structural invariants
+				if ins.Op == OpConstInt {
+					if ins.A >= m.ConstCount {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: ConstInt index out of range")
+					}
+				} else if ins.Op == OpConstFloat {
+					if ins.A >= m.FloatCount {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: ConstFloat index out of range")
+					}
+				} else if ins.Op == OpBinary {
+					if ins.A == 0 || ins.A >= m.ValCount || ins.B == 0 || ins.B >= m.ValCount {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: Binary operand out of range")
+					}
+					if ins.Aux == 0 || ins.Aux > BinFMax {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: Binary invalid sub-opcode")
+					}
+				} else if ins.Op == OpCmp {
+					if ins.A == 0 || ins.A >= m.ValCount || ins.B == 0 || ins.B >= m.ValCount {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: Cmp operand out of range")
+					}
+					if ins.TypeID != TyBool {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: Cmp result type must be Bool")
+					}
+				} else if ins.Op == OpBr {
+					if ins.A == 0 || ins.A >= m.BlockCount || m.Blocks[ins.A].FuncID != fi {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: Br target block invalid or cross-function")
+					}
+				} else if ins.Op == OpCondBr {
+					if ins.A == 0 || ins.A >= m.ValCount {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: CondBr condition ValueID invalid")
+					}
+					if ins.B == 0 || ins.B >= m.BlockCount || m.Blocks[ins.B].FuncID != fi ||
+						ins.C == 0 || ins.C >= m.BlockCount || m.Blocks[ins.C].FuncID != fi {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: CondBr target block invalid or cross-function")
+					}
+				} else if ins.Op == OpCall {
+					if ins.A >= m.FuncCount {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: Call target FuncID out of range")
+					}
+					if ins.B+ins.C > m.ArgCount {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: Call arg slice out of bounds")
+					}
+				} else if ins.Op == OpRegionEnter {
+					regionDepth++
+				} else if ins.Op == OpRegionExit {
+					regionDepth--
+					if regionDepth < 0 {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: RegionExit without matching RegionEnter")
+					}
+				} else if ins.Op == OpBorrow || ins.Op == OpBorrowMut {
+					borrowDepth++
+				} else if ins.Op == OpEndBorrow {
+					borrowDepth--
+					if borrowDepth < 0 {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: EndBorrow without matching Borrow")
+					}
+				} else if ins.Op == OpTrustBoundary {
+					hasTrustBoundary = true
+					res.TrustBoundaryN++
+				} else if ins.Op == OpDialectOp {
+					res.DialectOpN++
+					if ins.B+ins.C > m.ArgCount {
+						valErr(m, &res, ins.File, ins.Line, "fmir-validate: DialectOp arg slice out of bounds")
+					}
+				}
+			}
+		}
+
+		if regionDepth != 0 {
+			valErr(m, &res, fn.FileID, fn.DeclLine, "fmir-validate: unbalanced RegionEnter/RegionExit in function")
+		}
+		if hasTrustBoundary {
+			m.Funcs[fi].TrustLevel = TrustUnsafe
+		}
+	}
+
+	m.TrustBoundaries = res.TrustBoundaryN
+	return res
+}

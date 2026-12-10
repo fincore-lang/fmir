@@ -1,0 +1,361 @@
+// Universal Layout Type System for fMIR (`ir/types.fc`).
+// Completely independent of any frontend typechecker (finc/types, gotype, etc.).
+package ir pure
+
+const (
+	MaxTypes      usize = 2048
+	MaxFields     usize = 4096
+	MaxSigTypes   usize = 2048
+
+	// Primitive TypeIDs (pre-populated in Reset() so they are always fixed IDs)
+	TyInvalid u32 = 0
+	TyVoid    u32 = 1
+	TyNever   u32 = 2
+	TyBool    u32 = 3
+	TyI8      u32 = 4
+	TyI16     u32 = 5
+	TyI32     u32 = 6
+	TyI64     u32 = 7
+	TyU8      u32 = 8
+	TyU16     u32 = 9
+	TyU32     u32 = 10
+	TyU64     u32 = 11
+	TyF32     u32 = 12
+	TyF64     u32 = 13
+	TyRawPtr  u32 = 14 // opaque *void (generic addrspace)
+	TyStr     u32 = 15 // FatPtr(Str) = {ptr, len}
+	TyFirstUser u32 = 16
+
+	// Type kinds
+	TKVoid    u8 = 1
+	TKNever   u8 = 2
+	TKBool    u8 = 3
+	TKInt     u8 = 4  // A=bits (8,16,32,64), B=isSigned (0/1)
+	TKFloat   u8 = 5  // A=bits (32,64)
+	TKPtr     u8 = 6  // A=elemTy, B=addrSpace, C=isMut (0/1)
+	TKFatPtr  u8 = 7  // A=elemTy (or traitID), B=FatKind (1=Slice, 2=Str, 3=Dyn)
+	TKStruct  u8 = 8  // A=fieldStart, B=fieldCount, C=nameStrID
+	TKArray   u8 = 9  // A=elemTy, B=len
+	TKEnum    u8 = 10 // A=tagTy, B=variantStart, C=variantCount
+	TKFuncSig u8 = 11 // A=paramStart, B=paramCount, C=retStart, D=retCount
+	TKClosure u8 = 12 // A=sigTy, B=envTy
+
+	// Fat pointer kinds (inspired by tMIR FatPtrKind)
+	FatSlice u32 = 1 // {ptr, len, cap} or {ptr, len}
+	FatStr   u32 = 2 // {ptr, len}
+	FatDyn   u32 = 3 // {vtable/typeDesc, dataPtr}
+
+	// Address spaces (unifies 5-tier Zero-GC memory & GPU address spaces!)
+	AddrGeneric u32 = 0
+	AddrStack   u32 = 1 // Tier 0 Stack
+	AddrRegion  u32 = 2 // Tier 1 Scoped Bump Region
+	AddrLinear  u32 = 3 // Tier 2 Unique Linear (0-RC)
+	AddrRC      u32 = 4 // Tier 2/3 Deterministic RC (BiBOP/Perceus)
+	AddrConst   u32 = 5 // Immutable / GPU constant
+	AddrShared  u32 = 6 // Workgroup/threadgroup shared
+)
+
+// TargetLayout parameterizes target-specific pointer width & alignment.
+type TargetLayout struct {
+	PtrSize      u32  // 8 (x86_64/pe64/aarch64), 4 (wasm32/rp2040/spirv/wgsl), 2 (avr)
+	StackAlign   u32  // 16 (x86_64/wasm), 4 (rp2040), 1 (avr)
+	SliceWords   u32  // 2 for FinCore {ptr,len}, 3 for Go {ptr,len,cap}
+	LittleEndian bool
+}
+
+func LayoutX64() TargetLayout {
+	return TargetLayout{PtrSize: 8, StackAlign: 16, SliceWords: 3, LittleEndian: true}
+}
+
+func LayoutWasm32() TargetLayout {
+	return TargetLayout{PtrSize: 4, StackAlign: 16, SliceWords: 3, LittleEndian: true}
+}
+
+func LayoutRP2040() TargetLayout {
+	return TargetLayout{PtrSize: 4, StackAlign: 4, SliceWords: 3, LittleEndian: true}
+}
+
+func LayoutAVR() TargetLayout {
+	return TargetLayout{PtrSize: 2, StackAlign: 1, SliceWords: 2, LittleEndian: true}
+}
+
+type FieldDef struct {
+	NameStr u32
+	TypeID  u32
+	Offset  u32 // computed by LayoutStruct
+}
+
+type Ty struct {
+	Kind      u8
+	CallConv  u8
+	Pad       u16
+	A         u32
+	B         u32
+	C         u32
+	D         u32
+	CachedSz  u32
+	CachedAl  u32
+}
+
+type TypeTable struct {
+	Types      [MaxTypes]Ty
+	TypeCount  u32
+	Fields     [MaxFields]FieldDef
+	FieldCount u32
+	SigTypes   [MaxSigTypes]u32
+	SigCount   u32
+	Layout     TargetLayout
+}
+
+func (tt *TypeTable) Reset(layout TargetLayout) {
+	tt.Layout = layout
+	tt.TypeCount = TyFirstUser
+	tt.FieldCount = 0
+	tt.SigCount = 0
+	for i := u32(0); i < TyFirstUser; i++ {
+		tt.Types[i] = Ty{}
+	}
+	tt.Types[TyVoid] = Ty{Kind: TKVoid, CachedSz: 0, CachedAl: 1}
+	tt.Types[TyNever] = Ty{Kind: TKNever, CachedSz: 0, CachedAl: 1}
+	tt.Types[TyBool] = Ty{Kind: TKBool, CachedSz: 1, CachedAl: 1}
+	tt.Types[TyI8] = Ty{Kind: TKInt, A: 8, B: 1, CachedSz: 1, CachedAl: 1}
+	tt.Types[TyI16] = Ty{Kind: TKInt, A: 16, B: 1, CachedSz: 2, CachedAl: 2}
+	tt.Types[TyI32] = Ty{Kind: TKInt, A: 32, B: 1, CachedSz: 4, CachedAl: 4}
+	tt.Types[TyI64] = Ty{Kind: TKInt, A: 64, B: 1, CachedSz: 8, CachedAl: 8}
+	tt.Types[TyU8] = Ty{Kind: TKInt, A: 8, B: 0, CachedSz: 1, CachedAl: 1}
+	tt.Types[TyU16] = Ty{Kind: TKInt, A: 16, B: 0, CachedSz: 2, CachedAl: 2}
+	tt.Types[TyU32] = Ty{Kind: TKInt, A: 32, B: 0, CachedSz: 4, CachedAl: 4}
+	tt.Types[TyU64] = Ty{Kind: TKInt, A: 64, B: 0, CachedSz: 8, CachedAl: 8}
+	tt.Types[TyF32] = Ty{Kind: TKFloat, A: 32, CachedSz: 4, CachedAl: 4}
+	tt.Types[TyF64] = Ty{Kind: TKFloat, A: 64, CachedSz: 8, CachedAl: 8}
+	tt.Types[TyRawPtr] = Ty{Kind: TKPtr, A: TyVoid, B: AddrGeneric, C: 1, CachedSz: layout.PtrSize, CachedAl: layout.PtrSize}
+	tt.Types[TyStr] = Ty{Kind: TKFatPtr, A: TyU8, B: FatStr, CachedSz: layout.PtrSize * 2, CachedAl: layout.PtrSize}
+}
+
+func alignUp(n u32, a u32) u32 {
+	if a <= 1 {
+		return n
+	}
+	rem := n % a
+	if rem == 0 {
+		return n
+	}
+	return n + (a - rem)
+}
+
+func (tt const *TypeTable) IsValid(id u32) bool {
+	return id > 0 && id < tt.TypeCount
+}
+
+func (tt const *TypeTable) IsInt(id u32) bool {
+	return tt.IsValid(id) && tt.Types[id].Kind == TKInt
+}
+
+func (tt const *TypeTable) IsSigned(id u32) bool {
+	return tt.IsValid(id) && tt.Types[id].Kind == TKInt && tt.Types[id].B != 0
+}
+
+func (tt const *TypeTable) IsFloat(id u32) bool {
+	return tt.IsValid(id) && tt.Types[id].Kind == TKFloat
+}
+
+func (tt const *TypeTable) IsPtr(id u32) bool {
+	return tt.IsValid(id) && tt.Types[id].Kind == TKPtr
+}
+
+func (tt const *TypeTable) IsFatPtr(id u32) bool {
+	return tt.IsValid(id) && tt.Types[id].Kind == TKFatPtr
+}
+
+func (tt const *TypeTable) IsScalar(id u32) bool {
+	if !tt.IsValid(id) {
+		return false
+	}
+	k := tt.Types[id].Kind
+	return k == TKBool || k == TKInt || k == TKFloat || k == TKPtr
+}
+
+func (tt const *TypeTable) SizeOf(id u32) u32 {
+	if !tt.IsValid(id) {
+		return 0
+	}
+	return tt.Types[id].CachedSz
+}
+
+func (tt const *TypeTable) AlignOf(id u32) u32 {
+	if !tt.IsValid(id) {
+		return 1
+	}
+	al := tt.Types[id].CachedAl
+	if al == 0 {
+		return 1
+	}
+	return al
+}
+
+func (tt *TypeTable) addType(t Ty) u32 {
+	if usize(tt.TypeCount) >= MaxTypes {
+		return TyInvalid
+	}
+	id := tt.TypeCount
+	tt.TypeCount++
+	tt.Types[id] = t
+	return id
+}
+
+func (tt *TypeTable) InternPtr(elemTy u32, addrSpace u32, isMut bool) u32 {
+	var m u32 = 0
+	if isMut {
+		m = 1
+	}
+	for i := TyFirstUser; i < tt.TypeCount; i++ {
+		t := tt.Types[i]
+		if t.Kind == TKPtr && t.A == elemTy && t.B == addrSpace && t.C == m {
+			return i
+		}
+	}
+	return tt.addType(Ty{
+		Kind:     TKPtr,
+		A:        elemTy,
+		B:        addrSpace,
+		C:        m,
+		CachedSz: tt.Layout.PtrSize,
+		CachedAl: tt.Layout.PtrSize,
+	})
+}
+
+func (tt *TypeTable) InternSlice(elemTy u32) u32 {
+	for i := TyFirstUser; i < tt.TypeCount; i++ {
+		t := tt.Types[i]
+		if t.Kind == TKFatPtr && t.B == FatSlice && t.A == elemTy {
+			return i
+		}
+	}
+	words := tt.Layout.SliceWords
+	if words < 2 {
+		words = 2
+	}
+	return tt.addType(Ty{
+		Kind:     TKFatPtr,
+		A:        elemTy,
+		B:        FatSlice,
+		CachedSz: tt.Layout.PtrSize * words,
+		CachedAl: tt.Layout.PtrSize,
+	})
+}
+
+func (tt *TypeTable) InternDyn(traitID u32) u32 {
+	for i := TyFirstUser; i < tt.TypeCount; i++ {
+		t := tt.Types[i]
+		if t.Kind == TKFatPtr && t.B == FatDyn && t.A == traitID {
+			return i
+		}
+	}
+	return tt.addType(Ty{
+		Kind:     TKFatPtr,
+		A:        traitID,
+		B:        FatDyn,
+		CachedSz: tt.Layout.PtrSize * 2,
+		CachedAl: tt.Layout.PtrSize,
+	})
+}
+
+func (tt *TypeTable) InternArray(elemTy u32, length u32) u32 {
+	for i := TyFirstUser; i < tt.TypeCount; i++ {
+		t := tt.Types[i]
+		if t.Kind == TKArray && t.A == elemTy && t.B == length {
+			return i
+		}
+	}
+	esz := tt.SizeOf(elemTy)
+	eal := tt.AlignOf(elemTy)
+	stride := alignUp(esz, eal)
+	return tt.addType(Ty{
+		Kind:     TKArray,
+		A:        elemTy,
+		B:        length,
+		CachedSz: stride * length,
+		CachedAl: eal,
+	})
+}
+
+func (tt *TypeTable) AddStruct(nameStr u32, fieldNames const []u32, fieldTypes const []u32) u32 {
+	n := len(fieldTypes)
+	if usize(tt.FieldCount)+n > MaxFields {
+		return TyInvalid
+	}
+	start := tt.FieldCount
+	var off u32 = 0
+	var maxAl u32 = 1
+	for i := usize(0); i < n; i++ {
+		fty := fieldTypes[i]
+		fsz := tt.SizeOf(fty)
+		fal := tt.AlignOf(fty)
+		if fal > maxAl {
+			maxAl = fal
+		}
+		off = alignUp(off, fal)
+		var fname u32 = 0
+		if i < len(fieldNames) {
+			fname = fieldNames[i]
+		}
+		tt.Fields[tt.FieldCount] = FieldDef{
+			NameStr: fname,
+			TypeID:  fty,
+			Offset:  off,
+		}
+		tt.FieldCount++
+		off += fsz
+	}
+	totalSz := alignUp(off, maxAl)
+	return tt.addType(Ty{
+		Kind:     TKStruct,
+		A:        start,
+		B:        u32(n),
+		C:        nameStr,
+		CachedSz: totalSz,
+		CachedAl: maxAl,
+	})
+}
+
+func (tt *TypeTable) AddFuncSig(params const []u32, rets const []u32, cc u8) u32 {
+	if usize(tt.SigCount)+len(params)+len(rets) > MaxSigTypes {
+		return TyInvalid
+	}
+	ps := tt.SigCount
+	for i := usize(0); i < len(params); i++ {
+		tt.SigTypes[tt.SigCount] = params[i]
+		tt.SigCount++
+	}
+	rs := tt.SigCount
+	for i := usize(0); i < len(rets); i++ {
+		tt.SigTypes[tt.SigCount] = rets[i]
+		tt.SigCount++
+	}
+	return tt.addType(Ty{
+		Kind:     TKFuncSig,
+		CallConv: cc,
+		A:        ps,
+		B:        u32(len(params)),
+		C:        rs,
+		D:        u32(len(rets)),
+		CachedSz: tt.Layout.PtrSize,
+		CachedAl: tt.Layout.PtrSize,
+	})
+}
+
+func (tt *TypeTable) InternClosure(sigTy u32, envTy u32) u32 {
+	for i := TyFirstUser; i < tt.TypeCount; i++ {
+		t := tt.Types[i]
+		if t.Kind == TKClosure && t.A == sigTy && t.B == envTy {
+			return i
+		}
+	}
+	return tt.addType(Ty{
+		Kind:     TKClosure,
+		A:        sigTy,
+		B:        envTy,
+		CachedSz: tt.Layout.PtrSize * 2,
+		CachedAl: tt.Layout.PtrSize,
+	})
+}

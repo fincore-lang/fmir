@@ -1,0 +1,217 @@
+// Canonical Text Pretty-Printer for fMIR (`ir/print.fc`).
+// Mirrors tmir-fmt: deterministic, diff-friendly human-readable .fmir output
+// including types, CFG blocks, ProofFlags annotations, and ProofLineage summary.
+package ir pure
+
+func formatType(m const *Module, ty u32, buf []byte, pos *usize) {
+	if !m.Types.IsValid(ty) {
+		BufAppendStr(buf, pos, "invalid")
+		return
+	}
+	t := m.Types.Types[ty]
+	if t.Kind == TKVoid { BufAppendStr(buf, pos, "void"); return }
+	if t.Kind == TKNever { BufAppendStr(buf, pos, "never"); return }
+	if t.Kind == TKBool { BufAppendStr(buf, pos, "bool"); return }
+	if t.Kind == TKInt {
+		if t.B != 0 { BufAppendByte(buf, pos, 'i') } else { BufAppendByte(buf, pos, 'u') }
+		BufAppendU64(buf, pos, u64(t.A))
+		return
+	}
+	if t.Kind == TKFloat {
+		BufAppendByte(buf, pos, 'f')
+		BufAppendU64(buf, pos, u64(t.A))
+		return
+	}
+	if t.Kind == TKPtr {
+		if t.C != 0 { BufAppendStr(buf, pos, "*mut ") } else { BufAppendStr(buf, pos, "*") }
+		BufAppendStr(buf, pos, "ty.")
+		BufAppendU64(buf, pos, u64(t.A))
+		if t.B != AddrGeneric {
+			BufAppendStr(buf, pos, "@as")
+			BufAppendU64(buf, pos, u64(t.B))
+		}
+		return
+	}
+	if t.Kind == TKFatPtr {
+		if t.B == FatStr { BufAppendStr(buf, pos, "str"); return }
+		if t.B == FatSlice {
+			BufAppendStr(buf, pos, "[]ty.")
+			BufAppendU64(buf, pos, u64(t.A))
+			return
+		}
+		BufAppendStr(buf, pos, "dyn.")
+		BufAppendU64(buf, pos, u64(t.A))
+		return
+	}
+	if t.Kind == TKArray {
+		BufAppendByte(buf, pos, '[')
+		BufAppendU64(buf, pos, u64(t.B))
+		BufAppendStr(buf, pos, "]ty.")
+		BufAppendU64(buf, pos, u64(t.A))
+		return
+	}
+	if t.Kind == TKStruct {
+		BufAppendStr(buf, pos, "struct.")
+		if t.C != 0 {
+			BufAppendBytes(buf, pos, m.Strings.Slice(t.C))
+		} else {
+			BufAppendU64(buf, pos, u64(ty))
+		}
+		return
+	}
+	BufAppendStr(buf, pos, "ty.")
+	BufAppendU64(buf, pos, u64(ty))
+}
+
+func formatProofFlags(flags u32, buf []byte, pos *usize) {
+	if flags == 0 {
+		return
+	}
+	if (flags & PFInBounds) != 0 { BufAppendStr(buf, pos, " !inbounds") }
+	if (flags & PFNotNull) != 0 { BufAppendStr(buf, pos, " !nonull") }
+	if (flags & PFDivNonZero) != 0 { BufAppendStr(buf, pos, " !divnz") }
+	if (flags & PFShiftInRange) != 0 { BufAppendStr(buf, pos, " !shiftrange") }
+	if (flags & PFNoOverflow) != 0 { BufAppendStr(buf, pos, " !nowrap") }
+	if (flags & PFNoAlias) != 0 { BufAppendStr(buf, pos, " !noalias") }
+	if (flags & PFNoPanic) != 0 { BufAppendStr(buf, pos, " !nopanic") }
+	if (flags & PFPure) != 0 { BufAppendStr(buf, pos, " !pure") }
+	if (flags & PFTerminates) != 0 { BufAppendStr(buf, pos, " !term") }
+	if (flags & PFDataRaceFree) != 0 { BufAppendStr(buf, pos, " !drf") }
+	if (flags & PFUniqueOwner) != 0 { BufAppendStr(buf, pos, " !unique") }
+	if (flags & PFFiniteFloat) != 0 { BufAppendStr(buf, pos, " !finite") }
+	if (flags & PFMonotonic) != 0 { BufAppendStr(buf, pos, " !mono") }
+	if (flags & PFUniformLane) != 0 { BufAppendStr(buf, pos, " !uniform") }
+	if (flags & PFDischarged) != 0 { BufAppendStr(buf, pos, " !discharged") }
+}
+
+// PrintModule formats a complete fMIR Module into `buf` and returns bytes written.
+func PrintModule(m const *Module, buf []byte) usize {
+	var pos usize = 0
+	BufAppendStr(buf, &pos, "module @")
+	BufAppendBytes(buf, &pos, m.Strings.Slice(m.NameStr))
+	BufAppendStr(buf, &pos, " {\n")
+
+	for gi := u32(0); gi < m.GlobalCount; gi++ {
+		g := m.Globals[gi]
+		BufAppendStr(buf, &pos, "  global @")
+		BufAppendBytes(buf, &pos, m.Strings.Slice(g.NameStr))
+		BufAppendStr(buf, &pos, ": ")
+		formatType(m, g.TypeID, buf, &pos)
+		BufAppendByte(buf, &pos, '\n')
+	}
+
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		BufAppendStr(buf, &pos, "  func @")
+		BufAppendBytes(buf, &pos, m.Strings.Slice(fn.NameStr))
+		BufAppendByte(buf, &pos, '(')
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			if pi > 0 { BufAppendStr(buf, &pos, ", ") }
+			BufAppendByte(buf, &pos, '%')
+			BufAppendU64(buf, &pos, u64(m.ParamVals[fn.ParamStart+pi]))
+			BufAppendStr(buf, &pos, ": ")
+			formatType(m, m.ParamTypes[fn.ParamStart+pi], buf, &pos)
+		}
+		BufAppendStr(buf, &pos, ") -> ")
+		formatType(m, fn.RetTypeID, buf, &pos)
+		if fn.IsGPUSafe {
+			BufAppendStr(buf, &pos, " [gpu_safe]")
+		}
+		BufAppendStr(buf, &pos, " {\n")
+
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			bid := fn.BlockStart + rel
+			blk := m.Blocks[bid]
+			if blk.FuncID != fi {
+				continue
+			}
+			BufAppendStr(buf, &pos, "  bb")
+			BufAppendU64(buf, &pos, u64(bid))
+			BufAppendStr(buf, &pos, ":\n")
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				BufAppendStr(buf, &pos, "    ")
+				if ins.Dst != 0 {
+					BufAppendByte(buf, &pos, '%')
+					BufAppendU64(buf, &pos, u64(ins.Dst))
+					BufAppendStr(buf, &pos, ": ")
+					formatType(m, ins.TypeID, buf, &pos)
+					BufAppendStr(buf, &pos, " = ")
+				}
+				if ins.Op == OpDialectOp {
+					BufAppendStr(buf, &pos, DialectName(ins.Aux))
+					BufAppendStr(buf, &pos, ".op#")
+					BufAppendU64(buf, &pos, u64(ins.A))
+					BufAppendByte(buf, &pos, '(')
+					for k := u32(0); k < ins.C; k++ {
+						if k > 0 { BufAppendStr(buf, &pos, ", ") }
+						BufAppendByte(buf, &pos, '%')
+						BufAppendU64(buf, &pos, u64(m.Args[ins.B+k]))
+					}
+					BufAppendByte(buf, &pos, ')')
+				} else {
+					BufAppendStr(buf, &pos, OpName(ins.Op))
+					if ins.Op == OpConstInt && ins.A < m.ConstCount {
+						BufAppendByte(buf, &pos, ' ')
+						BufAppendI64(buf, &pos, m.Consts[ins.A])
+					} else if ins.Op == OpBr {
+						BufAppendStr(buf, &pos, " bb")
+						BufAppendU64(buf, &pos, u64(ins.A))
+					} else if ins.Op == OpCondBr {
+						BufAppendStr(buf, &pos, " %")
+						BufAppendU64(buf, &pos, u64(ins.A))
+						BufAppendStr(buf, &pos, ", bb")
+						BufAppendU64(buf, &pos, u64(ins.B))
+						BufAppendStr(buf, &pos, ", bb")
+						BufAppendU64(buf, &pos, u64(ins.C))
+					} else if ins.Op == OpCall && ins.A < m.FuncCount {
+						BufAppendStr(buf, &pos, " @")
+						BufAppendBytes(buf, &pos, m.Strings.Slice(m.Funcs[ins.A].NameStr))
+						BufAppendByte(buf, &pos, '(')
+						for k := u32(0); k < ins.C; k++ {
+							if k > 0 { BufAppendStr(buf, &pos, ", ") }
+							BufAppendByte(buf, &pos, '%')
+							BufAppendU64(buf, &pos, u64(m.Args[ins.B+k]))
+						}
+						BufAppendByte(buf, &pos, ')')
+					} else if ins.Op == OpReturn {
+						if ins.Aux >= 1 {
+							BufAppendStr(buf, &pos, " %")
+							BufAppendU64(buf, &pos, u64(ins.A))
+						}
+					} else {
+						if ins.Aux != 0 {
+							BufAppendByte(buf, &pos, '.')
+							BufAppendU64(buf, &pos, u64(ins.Aux))
+						}
+						if ins.A != 0 {
+							BufAppendStr(buf, &pos, " %")
+							BufAppendU64(buf, &pos, u64(ins.A))
+						}
+						if ins.B != 0 {
+							BufAppendStr(buf, &pos, ", %")
+							BufAppendU64(buf, &pos, u64(ins.B))
+						}
+						if ins.C != 0 {
+							BufAppendStr(buf, &pos, ", ")
+							BufAppendU64(buf, &pos, u64(ins.C))
+						}
+					}
+				}
+				formatProofFlags(ins.ProofFlags, buf, &pos)
+				BufAppendByte(buf, &pos, '\n')
+			}
+		}
+		BufAppendStr(buf, &pos, "  }\n")
+	}
+
+	if m.LineageCount > 0 {
+		BufAppendStr(buf, &pos, "  ; proof_lineage: ")
+		BufAppendU64(buf, &pos, u64(m.LineageCount))
+		BufAppendStr(buf, &pos, " entries, head_witness=")
+		BufAppendHex64(buf, &pos, m.Lineage[m.LineageCount-1].Witness)
+		BufAppendByte(buf, &pos, '\n')
+	}
+	BufAppendStr(buf, &pos, "}\n")
+	return pos
+}

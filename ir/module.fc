@@ -1,0 +1,498 @@
+// Whole-Program fMIR Module & Builder API (`ir/module.fc`).
+// Pointer-free flat-arena representation suitable for BSS/slab allocation,
+// Layer-2 Total verification, and parallel per-function lowering/codegen.
+package ir pure
+
+const (
+	MaxFuncs       usize = 512
+	MaxBlocks      usize = 4096
+	MaxInsts       usize = 32768
+	MaxVals        usize = 32768
+	MaxArgs        usize = 16384
+	MaxConsts      usize = 8192
+	MaxFloatConsts usize = 2048
+	MaxGlobals     usize = 1024
+	MaxAllocs      usize = 512
+	MaxParams      usize = 2048
+
+	// AllocSite flags (computed by Andersen + Linear planner)
+	AFEscapesRet   u16 = 1 << 0
+	AFEscapesGlob  u16 = 1 << 1
+	AFEscapesParam u16 = 1 << 2
+	AFEscapesFiber u16 = 1 << 3
+	AFNonLIFO      u16 = 1 << 4
+	AFUniqueLinear u16 = 1 << 5
+	AFCyclic       u16 = 1 << 6
+	AFStackPromo   u16 = 1 << 7
+)
+
+type Global struct {
+	NameStr   u32
+	TypeID    u32
+	AddrSpace u32
+	InitConst u32 // 0 = zero-init, >0 = StrID of raw init bytes
+	IsMut     bool
+	IsExport  bool
+}
+
+type AllocSite struct {
+	FuncID     u32
+	InstIdx    u32
+	TypeID     u32
+	ElemCount  u32 // >0 if constant-sized slice/array allocation
+	Flags      u16
+	Tier       u8  // Tier0Stack..Tier3Cycle
+	AliasCount u8
+}
+
+type Block struct {
+	FuncID     u32
+	InstStart  u32
+	InstCount  u32
+	Succ0      u32 // 0 = none
+	Succ1      u32 // 0 = none
+	Pred0      u32
+	Pred1      u32
+	LoopDepth  u16
+	StructHint u8
+	Flags      u8  // bit 0 = reachable, bit 1 = inLoop, bit 2 = returns
+}
+
+type Func struct {
+	NameStr      u32
+	SigTypeID    u32
+	RetTypeID    u32
+	EntryBlock   u32
+	BlockStart   u32
+	BlockCount   u32
+	ParamStart   u32
+	ParamCount   u32
+	RetVal       u32 // merged return ValueID for inter-procedural points-to
+	CapMask      u32 // inferred/declared OS capabilities (Cap*)
+	TrustLevel   u8  // TrustVerified / TrustChecked / TrustUnsafe
+	Divergence   u8  // DivUniform / DivLow / DivHigh
+	CallConv     u8
+	IsExport     bool
+	IsPure       bool
+	IsNoPanic    bool
+	IsTerminating bool
+	IsGPUSafe    bool
+	Reachable    bool
+	HasDecreases bool
+	DecreasesVal u32 // ValueID of termination measure (Certus-style)
+	FileID       u16
+	DeclLine     u32
+}
+
+type Module struct {
+	NameStr    u32
+	Strings    StrPool
+	Types      TypeTable
+
+	Globals    [MaxGlobals]Global
+	GlobalCount u32
+
+	Funcs      [MaxFuncs]Func
+	FuncCount  u32
+	EntryFunc  i32 // -1 if library module, else FuncID of main/entry
+
+	Blocks     [MaxBlocks]Block
+	BlockCount u32 // 1-based (0 = none)
+
+	Insts      [MaxInsts]Inst
+	InstCount  u32
+
+	Args       [MaxArgs]u32
+	ArgCount   u32
+
+	ValCount   u32 // 1-based ValueIDs
+	ValType    [MaxVals]u32
+	ValDefInst [MaxVals]u32 // Inst index that defines Val (0 if param/undef)
+
+	ParamVals  [MaxParams]u32
+	ParamTypes [MaxParams]u32
+	ParamCount u32
+
+	Consts      [MaxConsts]i64
+	ConstCount  u32
+	FloatConsts [MaxFloatConsts]f64
+	FloatCount  u32
+
+	Allocs     [MaxAllocs]AllocSite
+	AllocCount u32 // 1-based
+
+	// Proof-Carrying Lineage & Float Bounds (tMIR + gamma-crown)
+	Lineage      [MaxLineageEntries]LineageEntry
+	LineageCount u32
+	FloatBounds  [MaxFloatBounds]FloatBound
+	FloatBoundCount u32
+
+	// Summary verification metrics
+	TotalAsserts       u32
+	DischargedAsserts  u32
+	TrustBoundaries    u32
+	VRangeBCE          u32
+	VRangeBugs         u32
+	FloatBoundsProven  u32
+	LinearBugs         u32
+	TemporalInvariants u32
+	TemporalViolations u32
+	GPUEligibleFuncs   u32
+	AndersenIters      u32
+	OptFolded          u32
+	OptDCE             u32
+	EGraphRewrites     u32
+}
+
+func (m *Module) Reset(name string, layout TargetLayout) {
+	m.Strings.Reset()
+	m.Types.Reset(layout)
+	m.NameStr = m.Strings.InternStr(name)
+	m.GlobalCount = 0
+	m.FuncCount = 0
+	m.EntryFunc = -1
+	m.BlockCount = 1 // 0 reserved
+	m.Blocks[0] = Block{}
+	m.InstCount = 0
+	m.ArgCount = 0
+	m.ValCount = 1 // 0 reserved
+	m.ValType[0] = TyInvalid
+	m.ValDefInst[0] = 0
+	m.ParamCount = 0
+	m.ConstCount = 0
+	m.FloatCount = 0
+	m.AllocCount = 1 // 0 reserved
+	m.Allocs[0] = AllocSite{}
+	m.LineageCount = 0
+	m.FloatBoundCount = 0
+	m.TotalAsserts = 0
+	m.DischargedAsserts = 0
+	m.TrustBoundaries = 0
+	m.VRangeBCE = 0
+	m.VRangeBugs = 0
+	m.FloatBoundsProven = 0
+	m.LinearBugs = 0
+	m.TemporalInvariants = 0
+	m.TemporalViolations = 0
+	m.GPUEligibleFuncs = 0
+	m.AndersenIters = 0
+	m.OptFolded = 0
+	m.OptDCE = 0
+	m.EGraphRewrites = 0
+}
+
+func (m *Module) AddGlobal(name string, ty u32, addrSpace u32, isMut bool, isExport bool) u32 {
+	if usize(m.GlobalCount) >= MaxGlobals {
+		return 0
+	}
+	id := m.GlobalCount
+	m.GlobalCount++
+	m.Globals[id] = Global{
+		NameStr:   m.Strings.InternStr(name),
+		TypeID:    ty,
+		AddrSpace: addrSpace,
+		IsMut:     isMut,
+		IsExport:  isExport,
+	}
+	return id
+}
+
+func (m *Module) NewVal(ty u32) u32 {
+	if usize(m.ValCount) >= MaxVals {
+		return u32(MaxVals - 1)
+	}
+	v := m.ValCount
+	m.ValCount++
+	m.ValType[v] = ty
+	m.ValDefInst[v] = 0
+	return v
+}
+
+func (m *Module) AddConst(v i64) u32 {
+	for i := u32(0); i < m.ConstCount; i++ {
+		if m.Consts[i] == v {
+			return i
+		}
+	}
+	if usize(m.ConstCount) >= MaxConsts {
+		return 0
+	}
+	id := m.ConstCount
+	m.ConstCount++
+	m.Consts[id] = v
+	return id
+}
+
+func (m *Module) AddFloatConst(v f64) u32 {
+	if usize(m.FloatCount) >= MaxFloatConsts {
+		return 0
+	}
+	id := m.FloatCount
+	m.FloatCount++
+	m.FloatConsts[id] = v
+	return id
+}
+
+func (m *Module) AddArg(v u32) u32 {
+	if usize(m.ArgCount) >= MaxArgs {
+		return 0
+	}
+	idx := m.ArgCount
+	m.ArgCount++
+	m.Args[idx] = v
+	return idx
+}
+
+func (m *Module) AddAllocSite(funcID u32, ty u32, elemCount u32) u32 {
+	if usize(m.AllocCount) >= MaxAllocs {
+		return 0
+	}
+	id := m.AllocCount
+	m.AllocCount++
+	m.Allocs[id] = AllocSite{
+		FuncID:    funcID,
+		TypeID:    ty,
+		ElemCount: elemCount,
+		Tier:      Tier0Stack,
+	}
+	return id
+}
+
+func (m *Module) AddFunc(name string, paramTypes const []u32, retType u32) u32 {
+	if usize(m.FuncCount) >= MaxFuncs {
+		return 0
+	}
+	var rets [1]u32
+	var retSlice const []u32 = rets[:0]
+	if retType != TyVoid && retType != TyInvalid {
+		rets[0] = retType
+		retSlice = rets[:1]
+	}
+	sigTy := m.Types.AddFuncSig(paramTypes, retSlice, CCDefault)
+	fid := m.FuncCount
+	m.FuncCount++
+	pStart := m.ParamCount
+	for i := usize(0); i < len(paramTypes); i++ {
+		if usize(m.ParamCount) < MaxParams {
+			pv := m.NewVal(paramTypes[i])
+			m.ParamVals[m.ParamCount] = pv
+			m.ParamTypes[m.ParamCount] = paramTypes[i]
+			m.ParamCount++
+		}
+	}
+	m.Funcs[fid] = Func{
+		NameStr:       m.Strings.InternStr(name),
+		SigTypeID:     sigTy,
+		RetTypeID:     retType,
+		BlockStart:    m.BlockCount,
+		ParamStart:    pStart,
+		ParamCount:    m.ParamCount - pStart,
+		TrustLevel:    TrustVerified,
+		Divergence:    DivUniform,
+		IsPure:        true,
+		IsNoPanic:     true,
+		IsTerminating: true,
+		Reachable:     true,
+	}
+	return fid
+}
+
+func (m const *Module) FuncParamVal(fid u32, idx u32) u32 {
+	if fid >= m.FuncCount {
+		return 0
+	}
+	fn := m.Funcs[fid]
+	if idx >= fn.ParamCount {
+		return 0
+	}
+	return m.ParamVals[fn.ParamStart+idx]
+}
+
+func (m *Module) AddBlock(fid u32, hint u8) u32 {
+	if usize(m.BlockCount) >= MaxBlocks || fid >= m.FuncCount {
+		return 0
+	}
+	bid := m.BlockCount
+	m.BlockCount++
+	m.Blocks[bid] = Block{
+		FuncID:     fid,
+		InstStart:  m.InstCount,
+		StructHint: hint,
+	}
+	if m.Funcs[fid].EntryBlock == 0 {
+		m.Funcs[fid].EntryBlock = bid
+		m.Funcs[fid].BlockStart = bid
+	}
+	m.Funcs[fid].BlockCount++
+	return bid
+}
+
+func (m *Module) Emit(bid u32, ins Inst) u32 {
+	if usize(m.InstCount) >= MaxInsts || bid == 0 || bid >= m.BlockCount {
+		return 0
+	}
+	idx := m.InstCount
+	m.InstCount++
+	m.Insts[idx] = ins
+	if m.Blocks[bid].InstCount == 0 {
+		m.Blocks[bid].InstStart = idx
+	}
+	m.Blocks[bid].InstCount++
+	if ins.Dst != 0 && ins.Dst < m.ValCount {
+		m.ValDefInst[ins.Dst] = idx + 1 // 1-based so 0 means param/undef
+		if ins.TypeID != TyInvalid && m.ValType[ins.Dst] == TyInvalid {
+			m.ValType[ins.Dst] = ins.TypeID
+		}
+	}
+	// Wire CFG successor/predecessor edges automatically on branch terminators
+	if ins.Op == OpBr {
+		m.addEdge(bid, ins.A)
+	} else if ins.Op == OpCondBr {
+		m.addEdge(bid, ins.B)
+		m.addEdge(bid, ins.C)
+	}
+	return idx
+}
+
+func (m *Module) addEdge(from u32, to u32) {
+	if from == 0 || to == 0 || from >= m.BlockCount || to >= m.BlockCount {
+		return
+	}
+	if m.Blocks[from].Succ0 == 0 {
+		m.Blocks[from].Succ0 = to
+	} else if m.Blocks[from].Succ0 != to && m.Blocks[from].Succ1 == 0 {
+		m.Blocks[from].Succ1 = to
+	}
+	if m.Blocks[to].Pred0 == 0 {
+		m.Blocks[to].Pred0 = from
+	} else if m.Blocks[to].Pred0 != from && m.Blocks[to].Pred1 == 0 {
+		m.Blocks[to].Pred1 = from
+	}
+}
+
+func (m *Module) EmitConstInt(bid u32, ty u32, v i64) u32 {
+	dst := m.NewVal(ty)
+	cid := m.AddConst(v)
+	m.Emit(bid, Inst{Op: OpConstInt, Dst: dst, TypeID: ty, A: cid, ProofFlags: PFPure | PFNoPanic})
+	return dst
+}
+
+func (m *Module) EmitConstFloat(bid u32, ty u32, v f64) u32 {
+	dst := m.NewVal(ty)
+	cid := m.AddFloatConst(v)
+	m.Emit(bid, Inst{Op: OpConstFloat, Dst: dst, TypeID: ty, A: cid, ProofFlags: PFPure | PFNoPanic | PFFiniteFloat})
+	return dst
+}
+
+func (m *Module) EmitBin(bid u32, binOp u8, ty u32, a u32, b u32) u32 {
+	dst := m.NewVal(ty)
+	m.Emit(bid, Inst{Op: OpBinary, Aux: binOp, Dst: dst, TypeID: ty, A: a, B: b})
+	return dst
+}
+
+func (m *Module) EmitCmp(bid u32, cmpOp u8, a u32, b u32) u32 {
+	dst := m.NewVal(TyBool)
+	m.Emit(bid, Inst{Op: OpCmp, Aux: cmpOp, Dst: dst, TypeID: TyBool, A: a, B: b, ProofFlags: PFPure | PFNoPanic})
+	return dst
+}
+
+func (m *Module) EmitCall(bid u32, calleeFunc u32, args const []u32, retTy u32) u32 {
+	start := m.ArgCount
+	for i := usize(0); i < len(args); i++ {
+		m.AddArg(args[i])
+	}
+	var dst u32 = 0
+	var rc u8 = 0
+	if retTy != TyVoid && retTy != TyInvalid {
+		dst = m.NewVal(retTy)
+		rc = 1
+	}
+	m.Emit(bid, Inst{Op: OpCall, Aux: rc, Dst: dst, TypeID: retTy, A: calleeFunc, B: start, C: u32(len(args))})
+	return dst
+}
+
+func (m *Module) EmitRet(bid u32, val u32) {
+	if val == 0 {
+		m.Emit(bid, Inst{Op: OpReturn, Aux: 0})
+		return
+	}
+	m.Emit(bid, Inst{Op: OpReturn, Aux: 1, A: val, TypeID: m.ValType[val]})
+}
+
+func (m *Module) RecordLineage(funcID u32, instIdx u32, passID u8, assertKind u8, discharged bool, addedFlags u32) {
+	if usize(m.LineageCount) >= MaxLineageEntries {
+		return
+	}
+	var w u64 = 14695981039346656037
+	w = HashMix64(w, u64(funcID))
+	w = HashMix64(w, u64(instIdx))
+	w = HashMix64(w, u64(passID))
+	w = HashMix64(w, u64(addedFlags))
+	if m.LineageCount > 0 {
+		// Hash-chain to previous proof step for tamper-evident lineage!
+		w = HashMix64(w, m.Lineage[m.LineageCount-1].Witness)
+	}
+	m.Lineage[m.LineageCount] = LineageEntry{
+		FuncID:     funcID,
+		InstIdx:    instIdx,
+		PassID:     passID,
+		AssertKind: assertKind,
+		Discharged: discharged,
+		AddedFlags: addedFlags,
+		Witness:    w,
+	}
+	m.LineageCount++
+}
+
+func (m *Module) AddProofFlags(funcID u32, instIdx u32, passID u8, flags u32) {
+	if instIdx >= m.InstCount {
+		return
+	}
+	old := m.Insts[instIdx].ProofFlags
+	added := flags & ^old
+	if added != 0 {
+		m.Insts[instIdx].ProofFlags = old | flags
+		m.RecordLineage(funcID, instIdx, passID, 0, (added&PFDischarged) != 0, added)
+	}
+}
+
+func (m *Module) RecordFloatBound(valID u32, lo f64, hi f64, finite bool) {
+	for i := u32(0); i < m.FloatBoundCount; i++ {
+		if m.FloatBounds[i].ValID == valID {
+			if lo > m.FloatBounds[i].Lo { m.FloatBounds[i].Lo = lo }
+			if hi < m.FloatBounds[i].Hi { m.FloatBounds[i].Hi = hi }
+			m.FloatBounds[i].Finite = m.FloatBounds[i].Finite || finite
+			m.FloatBounds[i].NonNeg = m.FloatBounds[i].Lo >= 0.0
+			return
+		}
+	}
+	if usize(m.FloatBoundCount) >= MaxFloatBounds {
+		return
+	}
+	m.FloatBounds[m.FloatBoundCount] = FloatBound{
+		ValID:  valID,
+		Lo:     lo,
+		Hi:     hi,
+		Finite: finite,
+		NonNeg: lo >= 0.0,
+	}
+	m.FloatBoundCount++
+}
+
+func (m const *Module) FindFloatBound(valID u32) (FloatBound, bool) {
+	for i := u32(0); i < m.FloatBoundCount; i++ {
+		if m.FloatBounds[i].ValID == valID {
+			return m.FloatBounds[i], true
+		}
+	}
+	return FloatBound{}, false
+}
+
+func (m const *Module) FindFuncByName(name string) (u32, bool) {
+	for i := u32(0); i < m.FuncCount; i++ {
+		if BytesEqStr(m.Strings.Slice(m.Funcs[i].NameStr), name) {
+			return i, true
+		}
+	}
+	return 0, false
+}

@@ -1,0 +1,112 @@
+package ir_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+var modA ir.Module
+var modB ir.Module
+var binBuf [65536]byte
+var txtBuf [16384]byte
+
+func TestBuilderValidatorBinaryRoundTripAndDiff(t *testing.T) {
+	modA.Reset("demo", ir.LayoutX64())
+
+	// Build: func add_checked(x: i64, y: i64) -> i64
+	params := [2]u32{ir.TyI64, ir.TyI64}
+	fid := modA.AddFunc("add_checked", params[:], ir.TyI64)
+	modA.EntryFunc = i32(fid)
+	bb := modA.AddBlock(fid, ir.HintNone)
+
+	px := modA.FuncParamVal(fid, 0)
+	py := modA.FuncParamVal(fid, 1)
+	reg := modA.NewVal(ir.TyRawPtr)
+	modA.Emit(bb, ir.Inst{Op: ir.OpRegionEnter, Dst: reg, TypeID: ir.TyRawPtr, A: 1})
+	sum := modA.EmitBin(bb, ir.BinAdd, ir.TyI64, px, py)
+	modA.AddProofFlags(fid, modA.InstCount-1, ir.PassVRange, ir.PFNoOverflow|ir.PFPure)
+	modA.Emit(bb, ir.Inst{Op: ir.OpRegionExit, A: 1})
+	modA.EmitRet(bb, sum)
+
+	// 1. Validate passes
+	vr := ir.ValidateModule(&modA)
+	if !vr.OK || vr.ErrorCount != 0 {
+		t.Error("expected valid module")
+	}
+	if modA.LineageCount != 1 {
+		t.Error("expected 1 proof lineage entry")
+	}
+
+	// 2. Canonical pretty-print includes proof flag annotation
+	nTxt := ir.PrintModule(&modA, txtBuf[:])
+	if nTxt == 0 {
+		t.Error("expected non-empty pretty-print")
+	}
+
+	// 3. Binary round-trip preserves exact module + proofs + lineage
+	nBin, okEnc := ir.EncodeBinary(&modA, binBuf[:])
+	if !okEnc || nBin == 0 {
+		t.Error("EncodeBinary failed")
+	}
+	if !ir.DecodeBinary(binBuf[:nBin], &modB) {
+		t.Error("DecodeBinary failed")
+	}
+	d := ir.DiffModules(&modA, &modB, false)
+	if !d.Equal || d.InstDiffs != 0 || d.ProofOnlyDiffs != 0 {
+		t.Error("round-tripped module should be semantically & proof-identical")
+	}
+
+	// 4. Semantic diff with --ignore-proofs
+	modB.Insts[1].ProofFlags |= ir.PFNoPanic
+	dStrict := ir.DiffModules(&modA, &modB, false)
+	dRelaxed := ir.DiffModules(&modA, &modB, true)
+	if dStrict.Equal || !dRelaxed.Equal || dRelaxed.ProofOnlyDiffs != 1 {
+		t.Error("expected proof-only diff detection")
+	}
+}
+
+func TestDialectProgressiveLoweringAndValidatorRejection(t *testing.T) {
+	modA.Reset("dialects", ir.LayoutX64())
+	params := [2]u32{ir.TyF64, ir.TyBool}
+	fid := modA.AddFunc("step", params[:], ir.TyF64)
+	bb := modA.AddBlock(fid, ir.HintNone)
+
+	px := modA.FuncParamVal(fid, 0)
+	pcond := modA.FuncParamVal(fid, 1)
+	z := modA.EmitConstFloat(bb, ir.TyF64, 0.0)
+
+	// temporal.invariant(pcond) -> lowers to OpAssert(AssertInvariant)
+	invArgs := [1]u32{pcond}
+	_ = modA.EmitDialect(bb, ir.DialectTemporal, ir.TempOpInvariant, ir.TyVoid, invArgs[:])
+
+	// nn.relu(px, 0.0) -> lowers to OpBinary(BinFMax) with !mono
+	reluArgs := [2]u32{px, z}
+	out := modA.EmitDialect(bb, ir.DialectNN, ir.NNOpReLU, ir.TyF64, reluArgs[:])
+	modA.EmitRet(bb, out)
+
+	vr1 := ir.ValidateModule(&modA)
+	if !vr1.OK || vr1.DialectOpN != 2 {
+		t.Error("expected 2 valid dialect ops before lowering")
+	}
+
+	lowered := ir.LowerBuiltInDialects(&modA)
+	if lowered != 2 {
+		t.Error("expected 2 dialect ops lowered")
+	}
+
+	vr2 := ir.ValidateModule(&modA)
+	if !vr2.OK || vr2.DialectOpN != 0 {
+		t.Error("expected 0 remaining dialect ops after lowering")
+	}
+
+	// Unbalanced RegionEnter must be rejected by the trusted kernel validator!
+	modB.Reset("bad_region", ir.LayoutX64())
+	bfid := modB.AddFunc("leak_region", params[:0], ir.TyVoid)
+	bbb := modB.AddBlock(bfid, ir.HintNone)
+	modB.Emit(bbb, ir.Inst{Op: ir.OpRegionEnter, A: 1})
+	modB.EmitRet(bbb, 0)
+	vrBad := ir.ValidateModule(&modB)
+	if vrBad.OK || vrBad.ErrorCount == 0 {
+		t.Error("validator must reject unbalanced RegionEnter")
+	}
+}

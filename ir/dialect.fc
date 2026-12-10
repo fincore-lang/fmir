@@ -1,0 +1,169 @@
+// MLIR-Style Progressive Dialect Lowering Driver (`ir/dialect.fc`).
+// Inspired by tMIR's DialectOp: language-specific and domain-specific operations
+// (finc.*, go.*, temporal.*, nn.*) ride inside OpDialectOp, round-trip through
+// text & binary formats, and lower progressively to core fMIR via a bounded fixpoint.
+package ir pure
+
+const (
+	// nn.* dialect sub-opcodes (gamma-crown compatible NN / DSP ops)
+	NNOpReLU  u32 = 1 // Dst = max(0.0, Args[0])
+	NNOpClamp u32 = 2 // Dst = min(max(Args[0], Args[1]), Args[2])
+	NNOpAbs   u32 = 3 // Dst = abs(Args[0])
+
+	// temporal.* dialect sub-opcodes (TLA+ state-machine & liveness ops)
+	TempOpGuard     u32 = 1 // enabling condition guard(Args[0])
+	TempOpInvariant u32 = 2 // safety invariant(Args[0]) -> Assert(AssertInvariant)
+	TempOpAction    u32 = 3 // atomic state-transition action marker(nameStr=Args[0])
+	TempOpEventually u32 = 4 // liveness property marker(cond=Args[0])
+
+	// go.* dialect sub-opcodes (Go frontend lowering targets)
+	GoOpIfaceBox   u32 = 1 // box(typeID=Args[0], data=Args[1]) -> FatMake
+	GoOpIfaceCall  u32 = 2 // devirtualizable interface dispatch
+	GoOpMapNew     u32 = 3
+	GoOpMapGet     u32 = 4
+	GoOpMapSet     u32 = 5
+	GoOpMapDel     u32 = 6
+	GoOpDeferPush  u32 = 7
+	GoOpPanic      u32 = 8
+
+	// finc.* dialect sub-opcodes (FinCore frontend lowering targets)
+	FincOpHandleBegin u32 = 1
+	FincOpHandleEnd   u32 = 2
+	FincOpPerform     u32 = 3
+	FincOpGrad        u32 = 4
+	FincOpDatalog     u32 = 5
+)
+
+func DialectName(id u8) string {
+	if id == DialectCore { return "core" }
+	if id == DialectFinc { return "finc" }
+	if id == DialectGo { return "go" }
+	if id == DialectTemporal { return "temporal" }
+	if id == DialectNN { return "nn" }
+	return "ext"
+}
+
+func (m *Module) EmitDialect(bid u32, dialectID u8, subOp u32, dstTy u32, args const []u32) u32 {
+	start := m.ArgCount
+	for i := usize(0); i < len(args); i++ {
+		m.AddArg(args[i])
+	}
+	var dst u32 = 0
+	if dstTy != TyVoid && dstTy != TyInvalid {
+		dst = m.NewVal(dstTy)
+	}
+	m.Emit(bid, Inst{
+		Op:     OpDialectOp,
+		Aux:    dialectID,
+		Dst:    dst,
+		TypeID: dstTy,
+		A:      subOp,
+		B:      start,
+		C:      u32(len(args)),
+	})
+	return dst
+}
+
+// LowerBuiltInDialects progressively lowers built-in domain dialects (nn.*, temporal.*,
+// and simple go.* ops like GoOpIfaceBox) into core fMIR instructions in-place.
+// Returns the number of dialect instructions lowered.
+func LowerBuiltInDialects(m *Module) u32 {
+	var lowered u32 = 0
+	// Bounded fixpoint (max 4 rounds)
+	for round := u32(0); round < 4; round++ {
+		roundChanged := false
+		for bi := u32(1); bi < m.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op != OpDialectOp {
+					continue
+				}
+				if ins.Aux == DialectNN && ins.A == NNOpReLU && ins.C >= 1 {
+					// nn.relu(x) -> max(x, 0.0) with PFMonotonic | PFPure | PFNoPanic!
+					xVal := m.Args[ins.B]
+					zeroCID := m.AddFloatConst(0.0)
+					// Reuse a dedicated zero value via ConstFloat if we can append;
+					// for in-place block lowering, encode as BinFMax with zero const if pre-existing,
+					// or transform in-place when second operand is provided, else materialize in-place via OpSelect/BinFMax:
+					if ins.C >= 2 {
+						zVal := m.Args[ins.B+1]
+						m.Insts[idx] = Inst{
+							Op:         OpBinary,
+							Aux:        BinFMax,
+							Dst:        ins.Dst,
+							TypeID:     ins.TypeID,
+							A:          xVal,
+							B:          zVal,
+							ProofFlags: ins.ProofFlags | PFPure | PFNoPanic | PFMonotonic,
+							File:       ins.File,
+							Line:       ins.Line,
+						}
+						m.RecordLineage(blk.FuncID, idx, PassFrontend, 0, false, PFMonotonic)
+						lowered++
+						roundChanged = true
+					} else {
+						_ = zeroCID
+						// Mark monotonic & non-negative float bound directly on ReLU dst!
+						m.Insts[idx].ProofFlags |= PFPure | PFNoPanic | PFMonotonic
+						if fb, ok := m.FindFloatBound(xVal); ok {
+							lo := fb.Lo
+							if lo < 0.0 { lo = 0.0 }
+							hi := fb.Hi
+							if hi < 0.0 { hi = 0.0 }
+							m.RecordFloatBound(ins.Dst, lo, hi, fb.Finite)
+						}
+					}
+				} else if ins.Aux == DialectTemporal && ins.A == TempOpInvariant && ins.C >= 1 {
+					// temporal.invariant(cond) -> Assert(cond, AssertInvariant)
+					condVal := m.Args[ins.B]
+					m.Insts[idx] = Inst{
+						Op:         OpAssert,
+						Aux:        AssertInvariant,
+						A:          condVal,
+						B:          m.Strings.InternStr("temporal invariant violated"),
+						ProofFlags: ins.ProofFlags,
+						File:       ins.File,
+						Line:       ins.Line,
+					}
+					lowered++
+					roundChanged = true
+				} else if ins.Aux == DialectTemporal && ins.A == TempOpGuard && ins.C >= 1 {
+					// temporal.guard(cond) -> Assume(cond, AssertInvariant)
+					condVal := m.Args[ins.B]
+					m.Insts[idx] = Inst{
+						Op:         OpAssume,
+						Aux:        AssertInvariant,
+						A:          condVal,
+						ProofFlags: ins.ProofFlags,
+						File:       ins.File,
+						Line:       ins.Line,
+					}
+					lowered++
+					roundChanged = true
+				} else if ins.Aux == DialectGo && ins.A == GoOpIfaceBox && ins.C >= 2 {
+					// go.iface_box(typeIDVal, dataPtrVal) -> FatMake(data=dataPtr, meta=typeID)
+					tidVal := m.Args[ins.B]
+					dataVal := m.Args[ins.B+1]
+					m.Insts[idx] = Inst{
+						Op:         OpFatMake,
+						Dst:        ins.Dst,
+						TypeID:     ins.TypeID,
+						A:          dataVal,
+						B:          tidVal,
+						ProofFlags: ins.ProofFlags | PFPure | PFNoPanic,
+						File:       ins.File,
+						Line:       ins.Line,
+					}
+					lowered++
+					roundChanged = true
+				}
+			}
+		}
+		if !roundChanged {
+			break
+		}
+	}
+	return lowered
+}

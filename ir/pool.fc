@@ -1,0 +1,287 @@
+// Package ir implements fMIR: the Universal Proof-Carrying Zero-GC Mid-Level IR
+// for the fincore-lang ecosystem. 100% pure, zero-GC, Layer-2 Total.
+package ir pure
+
+const (
+	MaxStrs      usize = 8192
+	MaxStrBytes  usize = 262144
+	StrHashSize  usize = 16384
+	MaxFiles     usize = 128
+	MaxDiags     usize = 256
+	MaxDiagBytes usize = 32768
+)
+
+type SourceFile struct {
+	PathID u32
+}
+
+type Diag struct {
+	FileID u16
+	Line   u32
+	Col    u16
+	MsgOff u32
+	MsgLen u16
+	IsWarn bool
+}
+
+type StrPool struct {
+	StrOff   [MaxStrs]u32
+	StrLen   [MaxStrs]u32
+	StrCount u32
+	StrData  [MaxStrBytes]byte
+	StrUsed  usize
+	StrHash  [StrHashSize]u32
+
+	Files     [MaxFiles]SourceFile
+	FileCount u32
+
+	Diags     [MaxDiags]Diag
+	DiagCount u32
+	DiagBuf   [MaxDiagBytes]byte
+	DiagUsed  usize
+}
+
+func (p *StrPool) Reset() {
+	p.StrCount = 1 // 0 = empty string
+	p.StrOff[0] = 0
+	p.StrLen[0] = 0
+	p.StrUsed = 0
+	for i := usize(0); i < StrHashSize; i++ {
+		p.StrHash[i] = 0
+	}
+	p.FileCount = 0
+	p.DiagCount = 0
+	p.DiagUsed = 0
+}
+
+func fnv1a32(b const []byte) u32 {
+	var h u32 = 2166136261
+	for i := usize(0); i < len(b); i++ {
+		h ^= u32(b[i])
+		h *= 16777619
+	}
+	return h
+}
+
+func Fnv1a64(b const []byte) u64 {
+	var h u64 = 14695981039346656037
+	for i := usize(0); i < len(b); i++ {
+		h ^= u64(b[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+func HashMix64(h u64, v u64) u64 {
+	h ^= v
+	h *= 1099511628211
+	return h
+}
+
+func BytesEq(a const []byte, b const []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func BytesEqStr(a const []byte, s string) bool {
+	if len(a) != len(s) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != s[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (p const *StrPool) Slice(id u32) const []byte {
+	if id == 0 || id >= p.StrCount {
+		return p.StrData[:0]
+	}
+	off := usize(p.StrOff[id])
+	ln := usize(p.StrLen[id])
+	if off+ln > MaxStrBytes {
+		return p.StrData[:0]
+	}
+	return p.StrData[off : off+ln]
+}
+
+func (p *StrPool) Intern(b const []byte) u32 {
+	if len(b) == 0 {
+		return 0
+	}
+	mask := usize(StrHashSize - 1)
+	slot := usize(fnv1a32(b)) & mask
+	for step := usize(0); step < StrHashSize; step++ {
+		idx := (slot + step) & mask
+		existing := p.StrHash[idx]
+		if existing == 0 {
+			if usize(p.StrCount) >= MaxStrs || p.StrUsed+len(b) > MaxStrBytes {
+				return 0
+			}
+			id := p.StrCount
+			p.StrCount++
+			off := p.StrUsed
+			for i := usize(0); i < len(b); i++ {
+				p.StrData[off+i] = b[i]
+			}
+			p.StrOff[id] = u32(off)
+			p.StrLen[id] = u32(len(b))
+			p.StrUsed += len(b)
+			p.StrHash[idx] = id
+			return id
+		}
+		if BytesEq(p.Slice(existing), b) {
+			return existing
+		}
+	}
+	return 0
+}
+
+func (p *StrPool) InternStr(s string) u32 {
+	return p.Intern(const []byte(s))
+}
+
+func (p *StrPool) AddFile(path string) u16 {
+	if usize(p.FileCount) >= MaxFiles {
+		return 0
+	}
+	id := p.FileCount
+	p.FileCount++
+	p.Files[id] = SourceFile{PathID: p.InternStr(path)}
+	return u16(id)
+}
+
+func (p *StrPool) addDiag(file u16, line u32, col u16, msg const []byte, isWarn bool) {
+	if usize(p.DiagCount) >= MaxDiags {
+		return
+	}
+	n := len(msg)
+	if p.DiagUsed+n > MaxDiagBytes {
+		if MaxDiagBytes <= p.DiagUsed {
+			return
+		}
+		n = MaxDiagBytes - p.DiagUsed
+	}
+	off := p.DiagUsed
+	for i := usize(0); i < n; i++ {
+		p.DiagBuf[off+i] = msg[i]
+	}
+	p.DiagUsed += n
+	p.Diags[p.DiagCount] = Diag{
+		FileID: file,
+		Line:   line,
+		Col:    col,
+		MsgOff: u32(off),
+		MsgLen: u16(n),
+		IsWarn: isWarn,
+	}
+	p.DiagCount++
+}
+
+func (p *StrPool) AddError(file u16, line u32, col u16, msg string) {
+	p.addDiag(file, line, col, const []byte(msg), false)
+}
+
+func (p *StrPool) AddWarn(file u16, line u32, col u16, msg string) {
+	p.addDiag(file, line, col, const []byte(msg), true)
+}
+
+func (p const *StrPool) ErrorCount() u32 {
+	var c u32 = 0
+	for i := u32(0); i < p.DiagCount; i++ {
+		if !p.Diags[i].IsWarn {
+			c++
+		}
+	}
+	return c
+}
+
+func (p const *StrPool) DiagSlice(idx u32) const []byte {
+	if idx >= p.DiagCount {
+		return p.DiagBuf[:0]
+	}
+	d := p.Diags[idx]
+	off := usize(d.MsgOff)
+	ln := usize(d.MsgLen)
+	if off+ln > MaxDiagBytes {
+		return p.DiagBuf[:0]
+	}
+	return p.DiagBuf[off : off+ln]
+}
+
+// Byte buffer formatting helpers (zero allocations, Layer-2 Total).
+
+func BufAppendByte(buf []byte, pos *usize, c byte) {
+	if *pos < len(buf) {
+		buf[*pos] = c
+		*pos++
+	}
+}
+
+func BufAppendBytes(buf []byte, pos *usize, src const []byte) {
+	for i := usize(0); i < len(src); i++ {
+		if *pos >= len(buf) {
+			return
+		}
+		buf[*pos] = src[i]
+		*pos++
+	}
+}
+
+func BufAppendStr(buf []byte, pos *usize, s string) {
+	BufAppendBytes(buf, pos, const []byte(s))
+}
+
+func BufAppendU64(buf []byte, pos *usize, v u64) {
+	if v == 0 {
+		BufAppendByte(buf, pos, '0')
+		return
+	}
+	var tmp [24]byte
+	var n usize = 0
+	x := v
+	for step := u32(0); step < 24 && x != 0; step++ {
+		tmp[n] = byte('0' + (x % 10))
+		x /= 10
+		n++
+	}
+	for i := usize(0); i < n; i++ {
+		BufAppendByte(buf, pos, tmp[n-1-i])
+	}
+}
+
+func BufAppendI64(buf []byte, pos *usize, v i64) {
+	if v < 0 {
+		BufAppendByte(buf, pos, '-')
+		if v == -9223372036854775808 {
+			BufAppendStr(buf, pos, "9223372036854775808")
+			return
+		}
+		BufAppendU64(buf, pos, u64(-v))
+		return
+	}
+	BufAppendU64(buf, pos, u64(v))
+}
+
+func BufAppendHex64(buf []byte, pos *usize, v u64) {
+	hex := "0123456789abcdef"
+	BufAppendStr(buf, pos, "0x")
+	started := false
+	for i := u32(0); i < 16; i++ {
+		shift := u64((15 - i) * 4)
+		d := usize((v >> shift) & 0xF)
+		if d != 0 || started || i == 15 {
+			started = true
+			BufAppendByte(buf, pos, hex[d])
+		}
+	}
+}
