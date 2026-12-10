@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout FinCore compiler
+        uses: actions/checkout@v4
+        with:
+          repository: fincore-lang/fincore
+          path: .fincore
+      - name: Build FinCore compiler
+        run: |
+          make -C .fincore finc
+          echo "$GITHUB_WORKSPACE/.fincore/bin" >> "$GITHUB_PATH"
+      - name: Build and test fMIR
+        run: |
+          set -euo pipefail
+          finc version
+          FINC=finc make all
+          ./bin/fmir version
