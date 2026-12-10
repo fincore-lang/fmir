@@ -43,9 +43,9 @@
 - [x] `gpu_gate.fc` — tMIR-style GPU eligibility gate (`Uniform`/`Low` divergence + `NoPanic` + `Terminates`)
 - [x] `audit.fc` — tRust-style machine-readable `fmir-evidence-v1` JSON Evidence Bundle + hash-chained `ProofLineageManifest`
 
-### 4. `github.com/fincore-lang/fcodegen` — Verified Zero-Toolchain Multi-Target Backend (`v0.4.2`)
+### 4. `github.com/fincore-lang/fcodegen` — Verified Zero-Toolchain Multi-Target Backend (`v0.5.0`)
 - [x] `opt/` — Constant folding, copy prop, proof-driven `PFDischarged` assert elision, DCE, bounded E-Graph algebraic rewriter
-- [x] `backend/x64/` — `MInst`, `ISLE` declarative rewriter + **`fsolve/bv`-powered Alive2 64-bit SAT + per-instruction RUP Translation Validation (`tv.fc`)**, **SSE2 `f64` floats**, **1/2/4/8B sub-word loads/stores**, **16B `FatPtr` (`OpFatMake`/`Data`/`Meta`)**, **O(1) scoped stack regions (`OpRegionEnter`/`Alloc`/`Exit`)**, `.rodata`, `.bss`, `OpCallIndirect`, `OpSyscall`, **Linux ELF64 + `.symtab` + DWARF v4 `.debug_line`**, Windows PE32+ (`.exe`) linker
+- [x] `backend/x64/` — `MInst`, `ISLE` declarative rewriter + **`fsolve/bv`-powered Alive2 64-bit SAT + per-instruction RUP Translation Validation (`tv.fc`)**, **on-demand Zero-GC Perceus RC + `mmap` Slab Allocator (`OpAllocLinear`/`Dealloc`/`Retain`/`Release`/`IsUnique`) & One-Shot Delimited Continuation / Fiber Runtime (`OpContStart`/`Yield`/`Resume`) in `runtime.fc`**, **SSE2 `f64` floats**, **1/2/4/8B sub-word loads/stores**, **16B `FatPtr`**, **O(1) scoped stack regions**, `.rodata`, `.bss`, `OpCallIndirect`, `OpSyscall`, **Linux ELF64 + `.symtab` + DWARF v4 `.debug_line`**, Windows PE32+ (`.exe`) linker
 - [x] `backend/aarch64/` — ARM64 (ARMv8-A) encoder + static Linux AArch64 ELF64 (`EM_AARCH64`) linker + built-in 64-bit `AArch64VM`
 - [x] `backend/riscv64/` — RISC-V 64 (RV64IM) encoder + static Linux RISC-V 64 ELF64 (`EM_RISCV`) linker + built-in 64-bit `RV64VM`
 - [x] `backend/wasm/` — WebAssembly 1.0 binary backend (single-block fast path + `loop + br_table` CFG dispatch)
@@ -54,13 +54,13 @@
 - [x] `backend/wgsl/` — Proof-Gated WebGPU WGSL compute shader backend (strictly requires `fverify` `IsGPUSafe`)
 
 ### 5. Ecosystem Integration & Deepening Roadmap (Track 1 + Track 2 + Phase 6)
-- [x] **`fincore-lang/zerogo`** integrated with `fmir v0.2.1` + `fsolve v0.2.2` + `fverify v0.2.1` + `fcodegen v0.4.2`: `zerogo verify`, `zerogo audit --json`, `--target=linux-amd64-fmir` (ELF64 + DWARF v4 `.debug_line` + RUP TV), `--target=windows-amd64`, `--target=linux-arm64`, `--target=linux-riscv64`, `--target=wgsl`, 22/22 tests PASS
-- [x] **`fincore-lang/fincore` (Phase 6 Initial Integration)** integrated with `fmir v0.2.1` + `fsolve v0.2.2` + `fverify v0.2.1` + `fcodegen v0.4.2`:
-  - `compiler/mir/fmir_bridge.fc` (pure Layer-2 Total structured `finc/mir` → universal `fmir/ir.Module` lowering)
+- [x] **`fincore-lang/zerogo`** integrated with `fmir v0.2.1` + `fsolve v0.2.2` + `fverify v0.2.1` + `fcodegen v0.5.0`: `zerogo verify`, `zerogo audit --json`, `--target=linux-amd64-fmir` (ELF64 + DWARF v4 + Perceus RC slab + Continuations + RUP TV), `--target=windows-amd64`, `--target=linux-arm64`, `--target=linux-riscv64`, `--target=wgsl`, 22/22 tests PASS
+- [x] **`fincore-lang/fincore` (Phase 6 Integration)** integrated with `fmir v0.2.1` + `fsolve v0.2.2` + `fverify v0.2.1` + `fcodegen v0.5.0`:
+  - `compiler/mir/fmir_bridge.fc` (pure Layer-2 Total structured `finc/mir` + `Perform`/`Resume` → universal `fmir/ir.Module` lowering)
   - `compiler/mir/fmir_bridge_test.fc` (`TestFinCoreSourceEndToEndThroughUniversalFMIRAndAll8Backends`: real FinCore source verified & compiled across all 8 backends + `EvalVM`/`ThumbVM`/`AVRVM` = `55` + RUP TV + DWARF v4)
-  - `compiler/cmd/verify/verify_cmd.fc` (`finc verify [--json] <file.fc|dir>` emitting `fmir-evidence-v1` + RUP TV)
+  - `compiler/cmd/verify/verify_cmd.fc` (`finc verify [--json] [--emit-x64=...] [--emit-arm64=...] [--emit-riscv64=...] [--emit-pe64=...] [--emit-wgsl=...] <file.fc|dir>`) — unlocks zero-toolchain Linux ARM64 & RISC-V 64 cross-compilation directly inside `finc`!
   - Full 3-stage self-hosting fixed-point bootstrap verified (`finc_seed -> finc1 -> finc2 == finc3` bit-identical + `testdata/integration` + all 11 compiler test packages PASS)
 
 #### Remaining Follow-ups (Before Retiring Legacy Codegen Paths)
-- [ ] **Retire `zerogo/gocodegen/`:** Add Go runtime hooks (`rt_bibop`, `rt_map`, `rt_eff`, epoll fibers, `fmt.Printf` runtime) to `fcodegen` so legacy `zerogo/gocodegen/` can be deleted without regressing Go 1.27 server/crypto examples
-- [ ] **Retire duplicated `fincore/compiler/codegen/` & `mir/` passes:** Incrementally switch `finc build` targets from legacy `compiler/codegen/` onto `fcodegen` once full FinCore runtime/effects/FFI ABI parity is reached, preserving `finc2 == finc3` bootstrap at every step
+- [ ] **Retire `zerogo/gocodegen/`:** Add Go-specific runtime helpers (`rt_map`, `fmt.Printf` formatter, epoll fiber scheduler) to `fcodegen` (or a thin Go runtime layer on top of `fcodegen`'s Perceus RC + Continuation runtime) so legacy `zerogo/gocodegen/` can be deleted without regressing Go 1.27 server/crypto examples
+- [ ] **Retire duplicated `fincore/compiler/codegen/`:** Incrementally switch `finc build` targets from legacy `compiler/codegen/` onto `fcodegen` once full FinCore FFI / `runtime/*.s` ABI parity is reached, preserving `finc2 == finc3` bootstrap at every step
