@@ -42,15 +42,17 @@
 - [x] `gpu_gate.fc` — tMIR-style GPU eligibility gate (`Uniform`/`Low` divergence + `NoPanic` + `Terminates`)
 - [x] `audit.fc` — tRust-style machine-readable `fmir-evidence-v1` JSON Evidence Bundle + hash-chained `ProofLineageManifest`
 
-### 4. `github.com/fincore-lang/fcodegen` — Verified Zero-Toolchain Multi-Target Backend (`v0.1.0`)
+### 4. `github.com/fincore-lang/fcodegen` — Verified Zero-Toolchain Multi-Target Backend (`v0.2.0`)
 - [x] `opt/` — Constant folding, copy prop, proof-driven `PFDischarged` assert elision, DCE, bounded E-Graph algebraic rewriter
-- [x] `backend/x64/` — `MInst`, `ISLE` declarative rewriter + **`fsolve/bv`-powered Alive2 bit-exact verifier**, Linux ELF64 linker, Windows PE32+ (`.exe`) linker
+- [x] `backend/x64/` — `MInst`, `ISLE` declarative rewriter + **`fsolve/bv`-powered Alive2 64-bit SAT bit-exact verifier**, Linux ELF64 (with `.symtab`) linker, Windows PE32+ (`.exe`) linker
+- [x] `backend/aarch64/` — ARM64 (ARMv8-A) encoder + static Linux AArch64 ELF64 (`EM_AARCH64`) linker + built-in 64-bit `AArch64VM`
+- [x] `backend/riscv64/` — RISC-V 64 (RV64IM) encoder + static Linux RISC-V 64 ELF64 (`EM_RISCV`) linker + built-in 64-bit `RV64VM`
 - [x] `backend/wasm/` — WebAssembly 1.0 binary backend (single-block fast path + `loop + br_table` CFG dispatch)
 - [x] `backend/rp2040/` — ARMv6-M Thumb-16 encoder + RP2040 Boot2 MPEG-2 CRC32 + Microsoft UF2 + built-in Thumb-16 VM
 - [x] `backend/avr/` — ATmega32U4 8-bit AVR encoder + Intel HEX + built-in bit-accurate AVR VM
+- [x] `backend/wgsl/` — Proof-Gated WebGPU WGSL compute shader backend (strictly requires `fverify` `IsGPUSafe`)
 
 ### 5. Ecosystem Integration
-- [x] `fincore-lang/zerogo` integrated with `fmir` + `fverify` + `fcodegen` (`zerogo audit --json`, `zerogo build --target=windows-amd64`, 5-backend end-to-end test)
+- [x] `fincore-lang/zerogo` integrated with `fmir v0.2.0` + `fsolve v0.1.0` + `fverify v0.1.0` + `fcodegen v0.2.0` (`zerogo audit --json`, `--target=windows-amd64`, `--target=linux-arm64`, `--target=linux-riscv64`, `--target=wgsl`, 8-backend end-to-end test)
 - [ ] Phase 5a: Expand `zerogo` `fmir_bridge` + `fcodegen` to cover full Go runtime (slices, strings, maps, DWARF4) and retire duplicated `zerogo/gocodegen`
 - [ ] Phase 5b: Migrate `fincore/compiler` to consume `fmir` + `fverify` + `fcodegen` (preserving 3-stage offline `finc2 == finc3` bootstrap)
-- [ ] Phase 5c: Add `backend/aarch64/` and `backend/riscv64/` in `fcodegen` once for all languages in `fincore-lang`
