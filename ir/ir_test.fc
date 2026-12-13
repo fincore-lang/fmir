@@ -110,3 +110,87 @@ func TestDialectProgressiveLoweringAndValidatorRejection(t *testing.T) {
 		t.Error("validator must reject unbalanced RegionEnter")
 	}
 }
+
+func TestCFGAwareRegionBalanceValidation(t *testing.T) {
+	// 1. Valid multi-exit region: RegionEnter in body, RegionExit on BOTH early-return and normal-exit paths!
+	modA.Reset("cfg_region_ok", ir.LayoutX64())
+	params := [1]u32{ir.TyBool}
+	fid := modA.AddFunc("early_ret", params[:], ir.TyI64)
+	bEnter := modA.AddBlock(fid, ir.HintNone)
+	bEarly := modA.AddBlock(fid, ir.HintNone)
+	bNorm := modA.AddBlock(fid, ir.HintNone)
+	cond := modA.FuncParamVal(fid, 0)
+	tok := modA.NewVal(ir.TyRawPtr)
+	sz := modA.EmitConstInt(bEnter, ir.TyI64, 64)
+	ptr := modA.NewVal(ir.TyRawPtr)
+	modA.Emit(bEnter, ir.Inst{Op: ir.OpRegionEnter, Dst: tok, TypeID: ir.TyRawPtr, A: 1})
+	modA.Emit(bEnter, ir.Inst{Op: ir.OpRegionAlloc, Dst: ptr, TypeID: ir.TyRawPtr, A: tok, B: sz, C: 1})
+	modA.Emit(bEnter, ir.Inst{Op: ir.OpCondBr, A: cond, B: bEarly, C: bNorm})
+
+	z1 := modA.EmitConstInt(bEarly, ir.TyI64, 1)
+	modA.Emit(bEarly, ir.Inst{Op: ir.OpRegionExit, A: tok})
+	modA.EmitRet(bEarly, z1)
+
+	z2 := modA.EmitConstInt(bNorm, ir.TyI64, 2)
+	modA.Emit(bNorm, ir.Inst{Op: ir.OpRegionExit, A: tok})
+	modA.EmitRet(bNorm, z2)
+
+	vrOK := ir.ValidateModule(&modA)
+	if !vrOK.OK || vrOK.ErrorCount != 0 {
+		t.Error("CFG-aware validator must accept balanced RegionExit on multiple exit edges")
+	}
+
+	// 2. Callee taking a caller-owned region token parameter is also valid!
+	modA.Reset("cfg_region_param", ir.LayoutX64())
+	cparams := [2]u32{ir.TyI64, ir.TyRawPtr}
+	cfid := modA.AddFunc("alloc_in_caller", cparams[:], ir.TyRawPtr)
+	cb := modA.AddBlock(cfid, ir.HintNone)
+	nVal := modA.FuncParamVal(cfid, 0)
+	regParam := modA.FuncParamVal(cfid, 1)
+	outP := modA.NewVal(ir.TyRawPtr)
+	modA.Emit(cb, ir.Inst{Op: ir.OpRegionAlloc, Dst: outP, TypeID: ir.TyRawPtr, A: regParam, B: nVal, C: 1})
+	modA.EmitRet(cb, outP)
+	vrParam := ir.ValidateModule(&modA)
+	if !vrParam.OK || vrParam.ErrorCount != 0 {
+		t.Error("validator must allow OpRegionAlloc using a function region-token parameter")
+	}
+
+	// 3. Invalid: missing RegionExit on early-return branch must be rejected!
+	modB.Reset("cfg_region_leak", ir.LayoutX64())
+	lfid := modB.AddFunc("leak_early", params[:], ir.TyI64)
+	lb0 := modB.AddBlock(lfid, ir.HintNone)
+	lb1 := modB.AddBlock(lfid, ir.HintNone)
+	lb2 := modB.AddBlock(lfid, ir.HintNone)
+	lcond := modB.FuncParamVal(lfid, 0)
+	ltok := modB.NewVal(ir.TyRawPtr)
+	modB.Emit(lb0, ir.Inst{Op: ir.OpRegionEnter, Dst: ltok, TypeID: ir.TyRawPtr, A: 1})
+	modB.Emit(lb0, ir.Inst{Op: ir.OpCondBr, A: lcond, B: lb1, C: lb2})
+	lz1 := modB.EmitConstInt(lb1, ir.TyI64, 1)
+	modB.EmitRet(lb1, lz1) // forgot RegionExit!
+	lz2 := modB.EmitConstInt(lb2, ir.TyI64, 2)
+	modB.Emit(lb2, ir.Inst{Op: ir.OpRegionExit, A: ltok})
+	modB.EmitRet(lb2, lz2)
+	vrLeak := ir.ValidateModule(&modB)
+	if vrLeak.OK || vrLeak.ErrorCount == 0 {
+		t.Error("validator must reject early return missing RegionExit")
+	}
+
+	// 4. Invalid: mismatched region depth at CFG merge must be rejected!
+	modB.Reset("cfg_region_merge", ir.LayoutX64())
+	mfid := modB.AddFunc("bad_merge", params[:], ir.TyVoid)
+	mb0 := modB.AddBlock(mfid, ir.HintNone)
+	mb1 := modB.AddBlock(mfid, ir.HintNone)
+	mb2 := modB.AddBlock(mfid, ir.HintNone)
+	mMerge := modB.AddBlock(mfid, ir.HintNone)
+	mcond := modB.FuncParamVal(mfid, 0)
+	mtok := modB.NewVal(ir.TyRawPtr)
+	modB.Emit(mb0, ir.Inst{Op: ir.OpCondBr, A: mcond, B: mb1, C: mb2})
+	modB.Emit(mb1, ir.Inst{Op: ir.OpRegionEnter, Dst: mtok, TypeID: ir.TyRawPtr, A: 1})
+	modB.Emit(mb1, ir.Inst{Op: ir.OpBr, A: mMerge})
+	modB.Emit(mb2, ir.Inst{Op: ir.OpBr, A: mMerge})
+	modB.EmitRet(mMerge, 0)
+	vrMerge := ir.ValidateModule(&modB)
+	if vrMerge.OK || vrMerge.ErrorCount == 0 {
+		t.Error("validator must reject mismatched region depth across CFG merge")
+	}
+}

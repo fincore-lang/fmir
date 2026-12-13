@@ -333,10 +333,15 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			if ins.Dst != 0 { vm.Vals[ins.Dst] = i64(vm.RegionTop) }
 		} else if op == ir.OpRegionAlloc {
 			sz := m.Types.SizeOf(ins.TypeID)
-			if ins.B != 0 && vm.Vals[ins.B] > 0 { sz = u32(vm.Vals[ins.B]) }
+			if ins.B != 0 {
+				req := vm.Vals[ins.B]
+				if req < 0 || req > i64(VMHeapBase) { return Result{Trap: true, TrapCode: 1, Steps: step} }
+				sz = u32(req)
+			}
 			if sz < 8 { sz = 8 }
 			addr := (vm.RegionTop + 7) & ^u32(7)
-			if addr+sz >= VMHeapBase { return Result{Trap: true, TrapCode: 1, Steps: step} }
+			if addr+sz >= VMHeapBase || addr+sz < addr { return Result{Trap: true, TrapCode: 1, Steps: step} }
+			for z := u32(0); z < sz; z++ { vm.Mem[addr+z] = 0 }
 			vm.RegionTop = addr + sz
 			vm.Vals[ins.Dst] = i64(addr)
 		} else if op == ir.OpRegionExit {
