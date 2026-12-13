@@ -243,6 +243,24 @@ func validateFuncRegions(m *Module, res *ValidateResult, fi u32) {
 						matched = true
 					}
 				}
+				// Also allow caller-owned region handles loaded from scoped struct fields (e.g., DynVec.r),
+				// while still rejecting any local OpRegionEnter token used after its RegionExit!
+				if !matched && ins.A > 0 && ins.A < m.ValCount {
+					isLocalReg := false
+					for rrel := u32(0); rrel < fn.BlockCount && !isLocalReg; rrel++ {
+						rblk := m.Blocks[fn.BlockStart+rrel]
+						for rii := u32(0); rii < rblk.InstCount; rii++ {
+							rins := m.Insts[rblk.InstStart+rii]
+							if rins.Op == OpRegionEnter && (rins.Dst == ins.A || (rins.A != 0 && rins.A == ins.A)) {
+								isLocalReg = true
+								break
+							}
+						}
+					}
+					if !isLocalReg {
+						matched = true
+					}
+				}
 				if !matched {
 					valErr(m, res, ins.File, ins.Line, "fmir-validate: RegionAlloc without active or parameter region token")
 				}
