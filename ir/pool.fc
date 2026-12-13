@@ -4,7 +4,7 @@ package ir pure
 
 const (
 	MaxStrs      usize = 16384
-	MaxStrBytes  usize = 524288
+	MaxStrBytes  usize = 2097152
 	StrHashSize  usize = 32768
 	MaxFiles     usize = 256
 	MaxDiags     usize = 256
