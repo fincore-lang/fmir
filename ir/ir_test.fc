@@ -194,3 +194,35 @@ func TestCFGAwareRegionBalanceValidation(t *testing.T) {
 		t.Error("validator must reject mismatched region depth across CFG merge")
 	}
 }
+
+func TestPerFunctionStreamingArenas(t *testing.T) {
+	modA.Reset("stream_mod", ir.LayoutX64())
+	ps := [2]u32{ir.TyI64, ir.TyI64}
+	// Declare 64 functions with identical signatures: AddFuncSig deduplicates types & AddFuncDecl uses 0 vals!
+	var fids [64]u32
+	for i := usize(0); i < 64; i++ {
+		fids[i] = modA.AddFuncDecl("fn", ps[:], ir.TyI64)
+	}
+	if modA.ValCount != 1 {
+		t.Error("AddFuncDecl should not allocate ValueIDs before BeginStreamFunc")
+	}
+	if modA.Types.TypeCount > ir.TyFirstUser+4 {
+		t.Error("AddFuncSig should deduplicate identical function signatures")
+	}
+	for i := usize(0); i < 64; i++ {
+		modA.BeginStreamFunc(fids[i])
+		b0 := modA.AddBlock(fids[i], ir.HintNone)
+		a := modA.FuncParamVal(fids[i], 0)
+		b := modA.FuncParamVal(fids[i], 1)
+		s := modA.EmitBin(b0, ir.BinAdd, ir.TyI64, a, b)
+		modA.EmitRet(b0, s)
+		vr := ir.ValidateModule(&modA)
+		if !vr.OK || vr.ErrorCount != 0 {
+			t.Error("streamed function must pass ValidateModule")
+		}
+		if modA.BlockCount != 2 || modA.InstCount != 2 {
+			t.Error("per-function arena should stay O(1) across streamed functions")
+		}
+		modA.EndStreamFunc(fids[i])
+	}
+}

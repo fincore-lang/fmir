@@ -96,6 +96,7 @@ type Module struct {
 	FuncCount  u32
 	EntryFunc  i32 // -1 if library module, else FuncID of main/entry
 	InitFunc   i32 // -1 if none, else FuncID of module static initializer called before EntryFunc
+	StreamFunc i32 // -1 if whole-module mode, else active FuncID in per-function streaming mode
 
 	Blocks     [MaxBlocks]Block
 	BlockCount u32 // 1-based (0 = none)
@@ -153,6 +154,7 @@ func (m *Module) Reset(name string, layout TargetLayout) {
 	m.FuncCount = 0
 	m.EntryFunc = -1
 	m.InitFunc = -1
+	m.StreamFunc = -1
 	m.BlockCount = 1 // 0 reserved
 	m.Blocks[0] = Block{}
 	m.InstCount = 0
@@ -297,6 +299,97 @@ func (m *Module) AddFunc(name string, paramTypes const []u32, retType u32) u32 {
 		Reachable:     true,
 	}
 	return fid
+}
+
+// AddFuncDecl declares a function signature in the module without allocating
+// parameter ValueIDs yet; used with BeginStreamFunc/EndStreamFunc for O(1)-memory
+// per-function streaming lowering and codegen of arbitrarily large programs.
+func (m *Module) AddFuncDecl(name string, paramTypes const []u32, retType u32) u32 {
+	if usize(m.FuncCount) >= MaxFuncs {
+		return 0
+	}
+	var rets [1]u32
+	var retSlice const []u32 = rets[:0]
+	if retType != TyVoid && retType != TyInvalid {
+		rets[0] = retType
+		retSlice = rets[:1]
+	}
+	sigTy := m.Types.AddFuncSig(paramTypes, retSlice, CCDefault)
+	fid := m.FuncCount
+	m.FuncCount++
+	m.Funcs[fid] = Func{
+		NameStr:       m.Strings.InternStr(name),
+		SigTypeID:     sigTy,
+		RetTypeID:     retType,
+		BlockStart:    0,
+		BlockCount:    0,
+		EntryBlock:    0,
+		ParamStart:    0,
+		ParamCount:    u32(len(paramTypes)),
+		TrustLevel:    TrustVerified,
+		Divergence:    DivUniform,
+		IsPure:        true,
+		IsNoPanic:     true,
+		IsTerminating: true,
+		Reachable:     true,
+	}
+	return fid
+}
+
+// BeginStreamFunc resets per-function IR arenas (Blocks, Insts, Vals, Args,
+// Consts, FloatConsts, Params, Allocs) and allocates fresh parameter ValueIDs
+// for `fid`, keeping module-level Funcs, Globals, Types, and Strings intact.
+func (m *Module) BeginStreamFunc(fid u32) {
+	if m.StreamFunc >= 0 && u32(m.StreamFunc) < m.FuncCount {
+		prev := u32(m.StreamFunc)
+		m.Funcs[prev].BlockStart = 0
+		m.Funcs[prev].BlockCount = 0
+		m.Funcs[prev].EntryBlock = 0
+	}
+	m.BlockCount = 1
+	m.Blocks[0] = Block{}
+	m.InstCount = 0
+	m.ArgCount = 0
+	m.ValCount = 1
+	m.ValType[0] = TyInvalid
+	m.ValDefInst[0] = 0
+	m.ParamCount = 0
+	m.ConstCount = 0
+	m.FloatCount = 0
+	m.AllocCount = 1
+	m.Allocs[0] = AllocSite{}
+	m.StreamFunc = i32(fid)
+	if fid >= m.FuncCount {
+		return
+	}
+	m.Funcs[fid].BlockStart = 0
+	m.Funcs[fid].BlockCount = 0
+	m.Funcs[fid].EntryBlock = 0
+	m.Funcs[fid].ParamStart = 0
+	sigTy := m.Funcs[fid].SigTypeID
+	if sigTy != TyInvalid && m.Types.IsValid(sigTy) && m.Types.Types[sigTy].Kind == TKFuncSig {
+		sig := m.Types.Types[sigTy]
+		for i := u32(0); i < sig.B && usize(m.ParamCount) < MaxParams; i++ {
+			pty := m.Types.SigTypes[sig.A+i]
+			pv := m.NewVal(pty)
+			m.ParamVals[m.ParamCount] = pv
+			m.ParamTypes[m.ParamCount] = pty
+			m.ParamCount++
+		}
+		m.Funcs[fid].ParamCount = m.ParamCount
+	}
+}
+
+// EndStreamFunc detaches the active streamed function's block slice once compiled.
+func (m *Module) EndStreamFunc(fid u32) {
+	if fid < m.FuncCount {
+		m.Funcs[fid].BlockStart = 0
+		m.Funcs[fid].BlockCount = 0
+		m.Funcs[fid].EntryBlock = 0
+	}
+	if m.StreamFunc == i32(fid) {
+		m.StreamFunc = -1
+	}
 }
 
 func (m const *Module) FuncParamVal(fid u32, idx u32) u32 {

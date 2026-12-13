@@ -319,6 +319,31 @@ func (tt *TypeTable) AddStruct(nameStr u32, fieldNames const []u32, fieldTypes c
 }
 
 func (tt *TypeTable) AddFuncSig(params const []u32, rets const []u32, cc u8) u32 {
+	np := u32(len(params))
+	nr := u32(len(rets))
+	for i := TyFirstUser; i < tt.TypeCount; i++ {
+		t := tt.Types[i]
+		if t.Kind != TKFuncSig || t.CallConv != cc || t.B != np || t.D != nr {
+			continue
+		}
+		eq := true
+		for k := u32(0); k < np; k++ {
+			if tt.SigTypes[t.A+k] != params[k] {
+				eq = false
+				break
+			}
+		}
+		if !eq { continue }
+		for k := u32(0); k < nr; k++ {
+			if tt.SigTypes[t.C+k] != rets[k] {
+				eq = false
+				break
+			}
+		}
+		if eq {
+			return i
+		}
+	}
 	if usize(tt.SigCount)+len(params)+len(rets) > MaxSigTypes {
 		return TyInvalid
 	}
@@ -336,9 +361,9 @@ func (tt *TypeTable) AddFuncSig(params const []u32, rets const []u32, cc u8) u32
 		Kind:     TKFuncSig,
 		CallConv: cc,
 		A:        ps,
-		B:        u32(len(params)),
+		B:        np,
 		C:        rs,
-		D:        u32(len(rets)),
+		D:        nr,
 		CachedSz: tt.Layout.PtrSize,
 		CachedAl: tt.Layout.PtrSize,
 	})
