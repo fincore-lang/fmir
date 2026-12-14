@@ -374,3 +374,79 @@ func TestDecodeBinaryRebuildsConstHashFromDecodedValues(t *testing.T) {
 		t.Error("decoded constants must be found through ConstHash without duplicates")
 	}
 }
+
+func TestStaticGlobalInitAndRelocs(t *testing.T) {
+	modA.Reset("static_ro", ir.LayoutX64())
+	ps := [0]u32{}
+	fid := modA.AddFunc("target_fn", ps[:], ir.TyI64)
+	bb := modA.AddBlock(fid, ir.HintNone)
+	c1 := modA.EmitConstInt(bb, ir.TyI64, 42)
+	modA.EmitRet(bb, c1)
+
+	// 24-byte read-only table holding 3 relocated pointers: [str, &otherGlob, &target_fn]
+	arrTy := modA.Types.InternArray(ir.TyU8, 24)
+	gOther := modA.AddGlobal("other_glob", ir.TyU64, 0, true, false)
+	gTbl := modA.AddGlobal("ro_tbl", arrTy, 0, false, false)
+	var initBytes [24]byte
+	initBytes[0] = 0xAA
+	if !modA.SetGlobalInitBytes(gTbl, initBytes[:]) {
+		t.Error("SetGlobalInitBytes failed")
+	}
+	sid := modA.Strings.InternStr("hello_ro")
+	if !modA.AddGlobalReloc(gTbl, 0, ir.GRelocStr, sid, 0) {
+		t.Error("AddGlobalReloc(GRelocStr) failed")
+	}
+	if !modA.AddGlobalReloc(gTbl, 8, ir.GRelocGlobal, gOther, 4) {
+		t.Error("AddGlobalReloc(GRelocGlobal) failed")
+	}
+	if !modA.AddGlobalReloc(gTbl, 16, ir.GRelocFunc, fid, 0) {
+		t.Error("AddGlobalReloc(GRelocFunc) failed")
+	}
+
+	vr := ir.ValidateModule(&modA)
+	if !vr.OK || vr.ErrorCount != 0 {
+		t.Error("expected valid module with static global relocs")
+	}
+
+	// Binary round-trip preserves InitConst and GlobalRelocs
+	nBin, okEnc := ir.EncodeBinary(&modA, binBuf[:])
+	if !okEnc || nBin == 0 {
+		t.Error("EncodeBinary failed")
+	}
+	if !ir.DecodeBinary(binBuf[:nBin], &modB) {
+		t.Error("DecodeBinary failed")
+	}
+	if modB.GlobalRelocCount != 3 || modB.Globals[gTbl].InitConst != modA.Globals[gTbl].InitConst {
+		t.Error("DecodeBinary did not preserve static global init/relocs")
+	}
+	if modB.GlobalRelocs[1].Kind != ir.GRelocGlobal || modB.GlobalRelocs[1].Target != gOther || modB.GlobalRelocs[1].Addend != 4 {
+		t.Error("DecodeBinary corrupted GlobalReloc fields")
+	}
+	vrB := ir.ValidateModule(&modB)
+	if !vrB.OK || vrB.ErrorCount != 0 {
+		t.Error("decoded module with static global relocs must validate")
+	}
+
+	// Negative 1: relocation targeting mutable global must fail validation
+	modB.Globals[gTbl].IsMut = true
+	vrMut := ir.ValidateModule(&modB)
+	if vrMut.OK || vrMut.ErrorCount == 0 {
+		t.Error("validator must reject GlobalReloc on mutable global")
+	}
+	modB.Globals[gTbl].IsMut = false
+
+	// Negative 2: out-of-bounds relocation offset (20 + 8 > 24) must fail validation
+	modB.GlobalRelocs[2].Offset = 20
+	vrOOB := ir.ValidateModule(&modB)
+	if vrOOB.OK || vrOOB.ErrorCount == 0 {
+		t.Error("validator must reject out-of-bounds GlobalReloc")
+	}
+	modB.GlobalRelocs[2].Offset = 16
+
+	// Negative 3: invalid function target must fail validation
+	modB.GlobalRelocs[2].Target = 999
+	vrBadFn := ir.ValidateModule(&modB)
+	if vrBadFn.OK || vrBadFn.ErrorCount == 0 {
+		t.Error("validator must reject invalid GRelocFunc target")
+	}
+}

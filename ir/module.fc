@@ -32,9 +32,25 @@ type Global struct {
 	NameStr   u32
 	TypeID    u32
 	AddrSpace u32
-	InitConst u32 // 0 = zero-init, >0 = StrID of raw init bytes
+	InitConst u32 // 0 = zero-init, >0 = 1-based StrID+1 of raw static init bytes in Module.Strings
 	IsMut     bool
 	IsExport  bool
+}
+
+const (
+	MaxGlobalRelocs usize = 32768
+	GRelocGlobal    u8    = 1 // 64-bit address of Globals[Target] + Addend
+	GRelocFunc      u8    = 2 // 64-bit address of Funcs[Target] + Addend
+	GRelocStr       u8    = 3 // 64-bit address of Strings[Target] + Addend
+)
+
+// GlobalReloc records a 64-bit static pointer fixup inside a read-only global's InitConst bytes.
+type GlobalReloc struct {
+	GlobalID u32
+	Offset   u32
+	Kind     u8
+	Target   u32
+	Addend   i64
 }
 
 type AllocSite struct {
@@ -91,8 +107,10 @@ type Module struct {
 	Strings    StrPool
 	Types      TypeTable
 
-	Globals    [MaxGlobals]Global
-	GlobalCount u32
+	Globals          [MaxGlobals]Global
+	GlobalCount      u32
+	GlobalRelocs     [MaxGlobalRelocs]GlobalReloc
+	GlobalRelocCount u32
 
 	Funcs      [MaxFuncs]Func
 	FuncCount  u32
@@ -162,6 +180,7 @@ func (m *Module) Reset(name string, layout TargetLayout) {
 	m.Types.Reset(layout)
 	m.NameStr = m.Strings.InternStr(name)
 	m.GlobalCount = 0
+	m.GlobalRelocCount = 0
 	m.FuncCount = 0
 	m.EntryFunc = -1
 	m.InitFunc = -1
@@ -214,6 +233,39 @@ func (m *Module) AddGlobal(name string, ty u32, addrSpace u32, isMut bool, isExp
 		IsExport:  isExport,
 	}
 	return id
+}
+
+// SetGlobalInitBytes attaches static initial bytes to Global[gid] (stored in Module.Strings).
+func (m *Module) SetGlobalInitBytes(gid u32, data const []byte) bool {
+	if gid >= m.GlobalCount {
+		return false
+	}
+	if len(data) == 0 {
+		m.Globals[gid].InitConst = 0
+		return true
+	}
+	sid := m.Strings.Intern(data)
+	if sid >= m.Strings.StrCount || usize(m.Strings.StrLen[sid]) != len(data) {
+		return false
+	}
+	m.Globals[gid].InitConst = sid + 1
+	return true
+}
+
+// AddGlobalReloc records a static 64-bit relocation at byte `off` inside Global[gid].
+func (m *Module) AddGlobalReloc(gid u32, off u32, kind u8, target u32, addend i64) bool {
+	if gid >= m.GlobalCount || usize(m.GlobalRelocCount) >= MaxGlobalRelocs {
+		return false
+	}
+	m.GlobalRelocs[m.GlobalRelocCount] = GlobalReloc{
+		GlobalID: gid,
+		Offset:   off,
+		Kind:     kind,
+		Target:   target,
+		Addend:   addend,
+	}
+	m.GlobalRelocCount++
+	return true
 }
 
 func (m *Module) NewVal(ty u32) u32 {

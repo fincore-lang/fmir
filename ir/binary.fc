@@ -229,6 +229,17 @@ func EncodeBinary(m const *Module, out []byte) (usize, bool) {
 		putU64(out, &pos, le.Witness)
 	}
 
+	// Global Relocs
+	putU32(out, &pos, m.GlobalRelocCount)
+	for i := u32(0); i < m.GlobalRelocCount; i++ {
+		r := m.GlobalRelocs[i]
+		putU32(out, &pos, r.GlobalID)
+		putU32(out, &pos, r.Offset)
+		putU8(out, &pos, r.Kind)
+		putU32(out, &pos, r.Target)
+		putU64(out, &pos, u64(r.Addend))
+	}
+
 	if pos+8 > len(out) {
 		return 0, false
 	}
@@ -435,6 +446,21 @@ func DecodeBinary(data const []byte, m *Module) bool {
 		af, _ := getU32(data, &pos)
 		w, _ := getU64(data, &pos)
 		m.Lineage[i] = LineageEntry{FuncID: fid, InstIdx: ii, PassID: pid, AssertKind: ak, Discharged: dis != 0, AddedFlags: af, Witness: w}
+	}
+
+	// Global Relocs (optional trailing section for backwards compatibility)
+	if pos < payloadLen {
+		grc, okR := getU32(data, &pos)
+		if !okR || usize(grc) > MaxGlobalRelocs { return false }
+		m.GlobalRelocCount = grc
+		for i := u32(0); i < grc; i++ {
+			gid, _ := getU32(data, &pos)
+			off, _ := getU32(data, &pos)
+			knd, _ := getU8(data, &pos)
+			tgt, _ := getU32(data, &pos)
+			add, _ := getU64(data, &pos)
+			m.GlobalRelocs[i] = GlobalReloc{GlobalID: gid, Offset: off, Kind: knd, Target: tgt, Addend: i64(add)}
+		}
 	}
 
 	return pos == payloadLen

@@ -34,11 +34,44 @@ func ValidateModule(m *Module) ValidateResult {
 		valErr(m, &res, 0, 0, "fmir-validate: module arena capacity exceeded")
 	}
 
-	// 1. Validate Globals
+	// 1. Validate Globals & static global relocations
 	for gi := u32(0); gi < m.GlobalCount; gi++ {
 		g := m.Globals[gi]
 		if !m.Types.IsValid(g.TypeID) {
 			valErr(m, &res, 0, 0, "fmir-validate: global has invalid TypeID")
+		}
+		if g.InitConst > m.Strings.StrCount {
+			valErr(m, &res, 0, 0, "fmir-validate: global InitConst StrID out of range")
+		}
+	}
+	for ri := u32(0); ri < m.GlobalRelocCount; ri++ {
+		r := m.GlobalRelocs[ri]
+		if r.GlobalID >= m.GlobalCount {
+			valErr(m, &res, 0, 0, "fmir-validate: GlobalReloc GlobalID out of range")
+			continue
+		}
+		g := m.Globals[r.GlobalID]
+		if g.InitConst == 0 || g.IsMut {
+			valErr(m, &res, 0, 0, "fmir-validate: GlobalReloc requires read-only global with InitConst")
+		}
+		gsz := m.Types.SizeOf(g.TypeID)
+		if u64(r.Offset)+8 > u64(gsz) {
+			valErr(m, &res, 0, 0, "fmir-validate: GlobalReloc offset out of bounds")
+		}
+		if r.Kind == GRelocGlobal {
+			if r.Target >= m.GlobalCount {
+				valErr(m, &res, 0, 0, "fmir-validate: GlobalReloc GRelocGlobal target out of range")
+			}
+		} else if r.Kind == GRelocFunc {
+			if r.Target >= m.FuncCount {
+				valErr(m, &res, 0, 0, "fmir-validate: GlobalReloc GRelocFunc target out of range")
+			}
+		} else if r.Kind == GRelocStr {
+			if r.Target >= m.Strings.StrCount {
+				valErr(m, &res, 0, 0, "fmir-validate: GlobalReloc GRelocStr target out of range")
+			}
+		} else {
+			valErr(m, &res, 0, 0, "fmir-validate: GlobalReloc has unknown Kind")
 		}
 	}
 
