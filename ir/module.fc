@@ -10,6 +10,7 @@ const (
 	MaxVals        usize = 262144
 	MaxArgs        usize = 262144
 	MaxConsts      usize = 32768
+	ConstHashSize  usize = 65536
 	MaxFloatConsts usize = 4096
 	MaxGlobals     usize = 2048
 	MaxAllocs      usize = 512
@@ -117,6 +118,7 @@ type Module struct {
 	ParamCount u32
 
 	Consts      [MaxConsts]i64
+	ConstHash   [ConstHashSize]u32 // 1-based ConstID+1 open-addressing index (O(1) AddConst)
 	ConstCount  u32
 	FloatConsts [MaxFloatConsts]f64
 	FloatCount  u32
@@ -174,6 +176,11 @@ func (m *Module) Reset(name string, layout TargetLayout) {
 	m.ValType[0] = TyInvalid
 	m.ValDefInst[0] = 0
 	m.ParamCount = 0
+	if m.ConstCount > 0 {
+		for i := usize(0); i < ConstHashSize; i++ {
+			m.ConstHash[i] = 0
+		}
+	}
 	m.ConstCount = 0
 	m.FloatCount = 0
 	m.AllocCount = 1 // 0 reserved
@@ -224,19 +231,53 @@ func (m *Module) NewVal(ty u32) u32 {
 	return v
 }
 
-func (m *Module) AddConst(v i64) u32 {
-	for i := u32(0); i < m.ConstCount; i++ {
-		if m.Consts[i] == v {
-			return i
+func hashConstI64(v i64) usize {
+	x := u64(v)
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	return usize(x) & (ConstHashSize - 1)
+}
+
+func (m *Module) RebuildConstHash() {
+	for i := usize(0); i < ConstHashSize; i++ {
+		m.ConstHash[i] = 0
+	}
+	mask := ConstHashSize - 1
+	for id := u32(0); id < m.ConstCount && usize(id) < MaxConsts; id++ {
+		slot := hashConstI64(m.Consts[id])
+		for step := usize(0); step < ConstHashSize; step++ {
+			idx := (slot + step) & mask
+			if m.ConstHash[idx] == 0 {
+				m.ConstHash[idx] = id + 1
+				break
+			}
 		}
 	}
-	if usize(m.ConstCount) >= MaxConsts {
-		return 0
+}
+
+func (m *Module) AddConst(v i64) u32 {
+	mask := ConstHashSize - 1
+	slot := hashConstI64(v)
+	for step := usize(0); step < ConstHashSize; step++ {
+		idx := (slot + step) & mask
+		entry := m.ConstHash[idx]
+		if entry == 0 {
+			if usize(m.ConstCount) >= MaxConsts {
+				return 0
+			}
+			id := m.ConstCount
+			m.ConstCount++
+			m.Consts[id] = v
+			m.ConstHash[idx] = id + 1
+			return id
+		}
+		cid := entry - 1
+		if cid < m.ConstCount && m.Consts[cid] == v {
+			return cid
+		}
 	}
-	id := m.ConstCount
-	m.ConstCount++
-	m.Consts[id] = v
-	return id
+	return 0
 }
 
 func (m *Module) AddFloatConst(v f64) u32 {
@@ -385,6 +426,11 @@ func (m *Module) BeginStreamFunc(fid u32) {
 	m.ValType[0] = TyInvalid
 	m.ValDefInst[0] = 0
 	m.ParamCount = 0
+	if m.ConstCount > 0 {
+		for i := usize(0); i < ConstHashSize; i++ {
+			m.ConstHash[i] = 0
+		}
+	}
 	m.ConstCount = 0
 	m.FloatCount = 0
 	m.AllocCount = 1

@@ -284,6 +284,7 @@ func DecodeBinary(data const []byte, m *Module) bool {
 	tc, okT := getU32(data, &pos)
 	if !okT || usize(tc) > MaxTypes || tc < TyFirstUser { return false }
 	m.Types.TypeCount = tc
+	m.Types.RebuildTypeHash()
 	for i := TyFirstUser; i < tc; i++ {
 		k, _ := getU8(data, &pos)
 		cc, _ := getU8(data, &pos)
@@ -329,6 +330,7 @@ func DecodeBinary(data const []byte, m *Module) bool {
 	ccnt, _ := getU32(data, &pos)
 	if usize(ccnt) > MaxConsts { return false }
 	m.ConstCount = ccnt
+	m.RebuildConstHash()
 	for i := u32(0); i < ccnt; i++ {
 		cv, _ := getU64(data, &pos)
 		m.Consts[i] = i64(cv)

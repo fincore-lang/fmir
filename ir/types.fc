@@ -4,6 +4,7 @@ package ir pure
 
 const (
 	MaxTypes      usize = 4096
+	TypeHashSize  usize = 8192
 	MaxFields     usize = 8192
 	MaxSigTypes   usize = 4096
 
@@ -99,6 +100,7 @@ type Ty struct {
 
 type TypeTable struct {
 	Types      [MaxTypes]Ty
+	TypeHash   [TypeHashSize]u32 // 1-based TypeID+1 open-addressing index for Intern* (O(1))
 	TypeCount  u32
 	Fields     [MaxFields]FieldDef
 	FieldCount u32
@@ -109,6 +111,11 @@ type TypeTable struct {
 
 func (tt *TypeTable) Reset(layout TargetLayout) {
 	tt.Layout = layout
+	if tt.TypeCount > TyFirstUser {
+		for i := usize(0); i < TypeHashSize; i++ {
+			tt.TypeHash[i] = 0
+		}
+	}
 	tt.TypeCount = TyFirstUser
 	tt.FieldCount = 0
 	tt.SigCount = 0
@@ -203,80 +210,137 @@ func (tt *TypeTable) addType(t Ty) u32 {
 	return id
 }
 
+func hashTyKey(kind u8, a u32, b u32, c u32) usize {
+	h := u64(kind)*2654435761 ^ u64(a)*2246822519 ^ u64(b)*3266489917 ^ u64(c)*668265263
+	h ^= h >> 29
+	return usize(h) & (TypeHashSize - 1)
+}
+
+func isInternableKind(kind u8) bool {
+	return kind == TKPtr || kind == TKFatPtr || kind == TKArray || kind == TKClosure
+}
+
+func (tt *TypeTable) RebuildTypeHash() {
+	for i := usize(0); i < TypeHashSize; i++ {
+		tt.TypeHash[i] = 0
+	}
+	mask := TypeHashSize - 1
+	for id := TyFirstUser; id < tt.TypeCount && usize(id) < MaxTypes; id++ {
+		t := tt.Types[id]
+		if !isInternableKind(t.Kind) { continue }
+		slot := hashTyKey(t.Kind, t.A, t.B, t.C)
+		for step := usize(0); step < TypeHashSize; step++ {
+			idx := (slot + step) & mask
+			if tt.TypeHash[idx] == 0 {
+				tt.TypeHash[idx] = id + 1
+				break
+			}
+		}
+	}
+}
+
+func (tt *TypeTable) lookupOrInsertIntern(kind u8, a u32, b u32, c u32) (u32, usize, bool) {
+	mask := TypeHashSize - 1
+	slot := hashTyKey(kind, a, b, c)
+	for step := usize(0); step < TypeHashSize; step++ {
+		idx := (slot + step) & mask
+		entry := tt.TypeHash[idx]
+		if entry == 0 {
+			return 0, idx, false
+		}
+		tid := entry - 1
+		if tid < tt.TypeCount {
+			t := tt.Types[tid]
+			if t.Kind == kind && t.A == a && t.B == b && t.C == c {
+				return tid, idx, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
 func (tt *TypeTable) InternPtr(elemTy u32, addrSpace u32, isMut bool) u32 {
 	var m u32 = 0
 	if isMut {
 		m = 1
 	}
-	for i := TyFirstUser; i < tt.TypeCount; i++ {
-		t := tt.Types[i]
-		if t.Kind == TKPtr && t.A == elemTy && t.B == addrSpace && t.C == m {
-			return i
+	if tid, hidx, found := tt.lookupOrInsertIntern(TKPtr, elemTy, addrSpace, m); found {
+		return tid
+	} else {
+		id := tt.addType(Ty{
+			Kind:     TKPtr,
+			A:        elemTy,
+			B:        addrSpace,
+			C:        m,
+			CachedSz: tt.Layout.PtrSize,
+			CachedAl: tt.Layout.PtrSize,
+		})
+		if id != TyInvalid && tt.TypeHash[hidx] == 0 {
+			tt.TypeHash[hidx] = id + 1
 		}
+		return id
 	}
-	return tt.addType(Ty{
-		Kind:     TKPtr,
-		A:        elemTy,
-		B:        addrSpace,
-		C:        m,
-		CachedSz: tt.Layout.PtrSize,
-		CachedAl: tt.Layout.PtrSize,
-	})
 }
 
 func (tt *TypeTable) InternSlice(elemTy u32) u32 {
-	for i := TyFirstUser; i < tt.TypeCount; i++ {
-		t := tt.Types[i]
-		if t.Kind == TKFatPtr && t.B == FatSlice && t.A == elemTy {
-			return i
+	if tid, hidx, found := tt.lookupOrInsertIntern(TKFatPtr, elemTy, FatSlice, 0); found {
+		return tid
+	} else {
+		words := tt.Layout.SliceWords
+		if words < 2 {
+			words = 2
 		}
+		id := tt.addType(Ty{
+			Kind:     TKFatPtr,
+			A:        elemTy,
+			B:        FatSlice,
+			CachedSz: tt.Layout.PtrSize * words,
+			CachedAl: tt.Layout.PtrSize,
+		})
+		if id != TyInvalid && tt.TypeHash[hidx] == 0 {
+			tt.TypeHash[hidx] = id + 1
+		}
+		return id
 	}
-	words := tt.Layout.SliceWords
-	if words < 2 {
-		words = 2
-	}
-	return tt.addType(Ty{
-		Kind:     TKFatPtr,
-		A:        elemTy,
-		B:        FatSlice,
-		CachedSz: tt.Layout.PtrSize * words,
-		CachedAl: tt.Layout.PtrSize,
-	})
 }
 
 func (tt *TypeTable) InternDyn(traitID u32) u32 {
-	for i := TyFirstUser; i < tt.TypeCount; i++ {
-		t := tt.Types[i]
-		if t.Kind == TKFatPtr && t.B == FatDyn && t.A == traitID {
-			return i
+	if tid, hidx, found := tt.lookupOrInsertIntern(TKFatPtr, traitID, FatDyn, 0); found {
+		return tid
+	} else {
+		id := tt.addType(Ty{
+			Kind:     TKFatPtr,
+			A:        traitID,
+			B:        FatDyn,
+			CachedSz: tt.Layout.PtrSize * 2,
+			CachedAl: tt.Layout.PtrSize,
+		})
+		if id != TyInvalid && tt.TypeHash[hidx] == 0 {
+			tt.TypeHash[hidx] = id + 1
 		}
+		return id
 	}
-	return tt.addType(Ty{
-		Kind:     TKFatPtr,
-		A:        traitID,
-		B:        FatDyn,
-		CachedSz: tt.Layout.PtrSize * 2,
-		CachedAl: tt.Layout.PtrSize,
-	})
 }
 
 func (tt *TypeTable) InternArray(elemTy u32, length u32) u32 {
-	for i := TyFirstUser; i < tt.TypeCount; i++ {
-		t := tt.Types[i]
-		if t.Kind == TKArray && t.A == elemTy && t.B == length {
-			return i
+	if tid, hidx, found := tt.lookupOrInsertIntern(TKArray, elemTy, length, 0); found {
+		return tid
+	} else {
+		esz := tt.SizeOf(elemTy)
+		eal := tt.AlignOf(elemTy)
+		stride := alignUp(esz, eal)
+		id := tt.addType(Ty{
+			Kind:     TKArray,
+			A:        elemTy,
+			B:        length,
+			CachedSz: stride * length,
+			CachedAl: eal,
+		})
+		if id != TyInvalid && tt.TypeHash[hidx] == 0 {
+			tt.TypeHash[hidx] = id + 1
 		}
+		return id
 	}
-	esz := tt.SizeOf(elemTy)
-	eal := tt.AlignOf(elemTy)
-	stride := alignUp(esz, eal)
-	return tt.addType(Ty{
-		Kind:     TKArray,
-		A:        elemTy,
-		B:        length,
-		CachedSz: stride * length,
-		CachedAl: eal,
-	})
 }
 
 func (tt *TypeTable) AddStruct(nameStr u32, fieldNames const []u32, fieldTypes const []u32) u32 {
@@ -370,17 +434,19 @@ func (tt *TypeTable) AddFuncSig(params const []u32, rets const []u32, cc u8) u32
 }
 
 func (tt *TypeTable) InternClosure(sigTy u32, envTy u32) u32 {
-	for i := TyFirstUser; i < tt.TypeCount; i++ {
-		t := tt.Types[i]
-		if t.Kind == TKClosure && t.A == sigTy && t.B == envTy {
-			return i
+	if tid, hidx, found := tt.lookupOrInsertIntern(TKClosure, sigTy, envTy, 0); found {
+		return tid
+	} else {
+		id := tt.addType(Ty{
+			Kind:     TKClosure,
+			A:        sigTy,
+			B:        envTy,
+			CachedSz: tt.Layout.PtrSize * 2,
+			CachedAl: tt.Layout.PtrSize,
+		})
+		if id != TyInvalid && tt.TypeHash[hidx] == 0 {
+			tt.TypeHash[hidx] = id + 1
 		}
+		return id
 	}
-	return tt.addType(Ty{
-		Kind:     TKClosure,
-		A:        sigTy,
-		B:        envTy,
-		CachedSz: tt.Layout.PtrSize * 2,
-		CachedAl: tt.Layout.PtrSize,
-	})
 }
