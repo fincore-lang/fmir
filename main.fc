@@ -1,95 +1,90 @@
 // Standalone fMIR Trusted Kernel CLI (`main.fc`).
 // Commands: fmir version | fmir dump | fmir validate | fmir run
-package main with Stdio, Env, Globals
+package main with Stdio, Env
 
 import (
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fmir/eval"
 )
 
-var gMod ir.Module
-var gVM eval.VM
-var gBuf [32768]byte
-
-func buildDemoModule() {
-	gMod.Reset("fmir_demo", ir.LayoutX64())
+func buildDemoModule(m *ir.Module) {
+	m.Reset("fmir_demo", ir.LayoutX64())
 	p1 := [1]u32{ir.TyI64}
-	sumFn := gMod.AddFunc("sum_to", p1[:], ir.TyI64)
-	entry := gMod.AddBlock(sumFn, ir.HintNone)
-	hdr := gMod.AddBlock(sumFn, ir.HintLoopHeader)
-	body := gMod.AddBlock(sumFn, ir.HintNone)
-	exit := gMod.AddBlock(sumFn, ir.HintLoopExit)
+	sumFn := m.AddFunc("sum_to", p1[:], ir.TyI64)
+	entry := m.AddBlock(sumFn, ir.HintNone)
+	hdr := m.AddBlock(sumFn, ir.HintLoopHeader)
+	body := m.AddBlock(sumFn, ir.HintNone)
+	exit := m.AddBlock(sumFn, ir.HintLoopExit)
 
-	pn := gMod.FuncParamVal(sumFn, 0)
-	c0 := gMod.EmitConstInt(entry, ir.TyI64, 0)
-	c1 := gMod.EmitConstInt(entry, ir.TyI64, 1)
-	ptrTy := gMod.Types.InternPtr(ir.TyI64, ir.AddrStack, true)
-	aid1 := gMod.AddAllocSite(sumFn, ir.TyI64, 1)
-	aid2 := gMod.AddAllocSite(sumFn, ir.TyI64, 1)
-	pI := gMod.NewVal(ptrTy)
-	gMod.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: aid1})
-	pAcc := gMod.NewVal(ptrTy)
-	gMod.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pAcc, TypeID: ir.TyI64, A: aid2})
-	gMod.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: c1})
-	gMod.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pAcc, B: c0})
-	gMod.Emit(entry, ir.Inst{Op: ir.OpBr, A: hdr})
+	pn := m.FuncParamVal(sumFn, 0)
+	c0 := m.EmitConstInt(entry, ir.TyI64, 0)
+	c1 := m.EmitConstInt(entry, ir.TyI64, 1)
+	ptrTy := m.Types.InternPtr(ir.TyI64, ir.AddrStack, true)
+	aid1 := m.AddAllocSite(sumFn, ir.TyI64, 1)
+	aid2 := m.AddAllocSite(sumFn, ir.TyI64, 1)
+	pI := m.NewVal(ptrTy)
+	m.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: aid1})
+	pAcc := m.NewVal(ptrTy)
+	m.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: pAcc, TypeID: ir.TyI64, A: aid2})
+	m.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: c1})
+	m.Emit(entry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pAcc, B: c0})
+	m.Emit(entry, ir.Inst{Op: ir.OpBr, A: hdr})
 
-	curI := gMod.NewVal(ir.TyI64)
-	gMod.Emit(hdr, ir.Inst{Op: ir.OpLoad, Dst: curI, TypeID: ir.TyI64, A: pI})
-	cond := gMod.EmitCmp(hdr, ir.CmpSLe, curI, pn)
-	gMod.Emit(hdr, ir.Inst{Op: ir.OpCondBr, A: cond, B: body, C: exit})
+	curI := m.NewVal(ir.TyI64)
+	m.Emit(hdr, ir.Inst{Op: ir.OpLoad, Dst: curI, TypeID: ir.TyI64, A: pI})
+	cond := m.EmitCmp(hdr, ir.CmpSLe, curI, pn)
+	m.Emit(hdr, ir.Inst{Op: ir.OpCondBr, A: cond, B: body, C: exit})
 
-	curAcc := gMod.NewVal(ir.TyI64)
-	gMod.Emit(body, ir.Inst{Op: ir.OpLoad, Dst: curAcc, TypeID: ir.TyI64, A: pAcc})
-	newAcc := gMod.EmitBin(body, ir.BinAdd, ir.TyI64, curAcc, curI)
-	gMod.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pAcc, B: newAcc})
-	nextI := gMod.EmitBin(body, ir.BinAdd, ir.TyI64, curI, c1)
-	gMod.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: nextI})
-	gMod.Emit(body, ir.Inst{Op: ir.OpBr, A: hdr})
+	curAcc := m.NewVal(ir.TyI64)
+	m.Emit(body, ir.Inst{Op: ir.OpLoad, Dst: curAcc, TypeID: ir.TyI64, A: pAcc})
+	newAcc := m.EmitBin(body, ir.BinAdd, ir.TyI64, curAcc, curI)
+	m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pAcc, B: newAcc})
+	nextI := m.EmitBin(body, ir.BinAdd, ir.TyI64, curI, c1)
+	m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: nextI})
+	m.Emit(body, ir.Inst{Op: ir.OpBr, A: hdr})
 
-	finalAcc := gMod.NewVal(ir.TyI64)
-	gMod.Emit(exit, ir.Inst{Op: ir.OpLoad, Dst: finalAcc, TypeID: ir.TyI64, A: pAcc})
-	gMod.EmitRet(exit, finalAcc)
+	finalAcc := m.NewVal(ir.TyI64)
+	m.Emit(exit, ir.Inst{Op: ir.OpLoad, Dst: finalAcc, TypeID: ir.TyI64, A: pAcc})
+	m.EmitRet(exit, finalAcc)
 
 	empty := [0]u32{}
-	mainFn := gMod.AddFunc("main", empty[:], ir.TyI64)
-	gMod.EntryFunc = i32(mainFn)
-	mb := gMod.AddBlock(mainFn, ir.HintNone)
-	c10 := gMod.EmitConstInt(mb, ir.TyI64, 10)
+	mainFn := m.AddFunc("main", empty[:], ir.TyI64)
+	m.EntryFunc = i32(mainFn)
+	mb := m.AddBlock(mainFn, ir.HintNone)
+	c10 := m.EmitConstInt(mb, ir.TyI64, 10)
 	cArgs := [1]u32{c10}
-	res := gMod.EmitCall(mb, sumFn, cArgs[:], ir.TyI64)
-	gMod.EmitRet(mb, res)
+	res := m.EmitCall(mb, sumFn, cArgs[:], ir.TyI64)
+	m.EmitRet(mb, res)
 }
 
-func main(io Stdio, env Env) error {
+func main() error with Stdio, Env {
 	cmd := ""
-	if env.ArgsCount() >= 2 {
-		cmd = env.Arg(1)
+	if Env.ArgsCount() >= 2 {
+		cmd = Env.Arg(1)
 	}
 	cb := const []byte(cmd)
 	if ir.BytesEqStr(cb, "version") {
-		_ = io.WriteStdout(const []byte("fmir v0.2.0 (Universal Proof-Carrying Zero-GC MIR Trusted Kernel)\n"))
+		_ = Stdio.WriteStdout(const []byte("fmir v0.3.5 (Universal Proof-Carrying Zero-GC MIR Trusted Kernel)\n"))
 		return nil
 	}
-	buildDemoModule()
-	vr := ir.ValidateModule(&gMod)
-	if !vr.OK {
-		_ = io.WriteStderr(const []byte("fmir: validation failed\n"))
-		return ErrIO
+	region r {
+		m := r.Alloc[ir.Module]()
+		vm := r.Alloc[eval.VM]()
+		buf := r.Bytes(32768)
+		buildDemoModule(m)
+		vr := ir.ValidateModule(m)
+		if !vr.OK {
+			_ = Stdio.WriteStderr(const []byte("fmir: validation failed\n"))
+			return ErrIO
+		}
+		if ir.BytesEqStr(cb, "dump") {
+			n := ir.PrintModule(m, buf)
+			_ = Stdio.WriteStdout(buf[:n])
+			return nil
+		}
+		noArgs := [0]i64{}
+		res := vm.Run(m, u32(m.EntryFunc), noArgs[:], 10000)
+		_ = Stdio.WriteStdout(r.Fmt("fmir: validated=ok eval_result=%d live_heap=%d\n", res.IntVal, u64(res.LiveHeapObj)))
 	}
-	if ir.BytesEqStr(cb, "dump") {
-		n := ir.PrintModule(&gMod, gBuf[:])
-		_ = io.WriteStdout(gBuf[:n])
-		return nil
-	}
-	noArgs := [0]i64{}
-	res := gVM.Run(&gMod, u32(gMod.EntryFunc), noArgs[:], 10000)
-	var pos usize = 0
-	ir.BufAppendStr(gBuf[:], &pos, "fmir: validated=ok eval_result=")
-	ir.BufAppendI64(gBuf[:], &pos, res.IntVal)
-	ir.BufAppendStr(gBuf[:], &pos, " live_heap=")
-	ir.BufAppendU64(gBuf[:], &pos, u64(res.LiveHeapObj))
-	ir.BufAppendByte(gBuf[:], &pos, '\n')
-	_ = io.WriteStdout(gBuf[:pos])
 	return nil
 }

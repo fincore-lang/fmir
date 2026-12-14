@@ -115,7 +115,7 @@ func (vm *VM) readU64(addr u32, sz u32) (u64, bool) {
 	}
 	var v u64 = 0
 	for i := u32(0); i < sz && i < 8; i++ {
-		v |= u64(vm.Mem[usize(addr+i)]) << u64(i*8)
+		v |= u64(vm.Mem[addr+i]) << u64(i*8)
 	}
 	return v, true
 }
@@ -141,7 +141,7 @@ func (vm *VM) writeU64(addr u32, sz u32, v u64) bool {
 		}
 	}
 	for i := u32(0); i < sz && i < 8; i++ {
-		vm.Mem[usize(addr+i)] = byte(v >> u64(i*8))
+		vm.Mem[addr+i] = byte(v >> u64(i*8))
 	}
 	return true
 }
