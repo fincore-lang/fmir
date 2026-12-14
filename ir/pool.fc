@@ -28,9 +28,10 @@ type StrPool struct {
 	StrOff   [MaxStrs]u32
 	StrLen   [MaxStrs]u32
 	StrCount u32
-	StrData  [MaxStrBytes]byte
-	StrUsed  usize
-	StrHash  [StrHashSize]u32
+	StrData     [MaxStrBytes]byte
+	StrUsed     usize
+	StrHash     [StrHashSize]u32
+	StrOverflow bool
 
 	Files     [MaxFiles]SourceFile
 	FileCount u32
@@ -46,6 +47,7 @@ func (p *StrPool) Reset() {
 	p.StrOff[0] = 0
 	p.StrLen[0] = 0
 	p.StrUsed = 0
+	p.StrOverflow = false
 	for i := usize(0); i < StrHashSize; i++ {
 		p.StrHash[i] = 0
 	}
@@ -125,14 +127,13 @@ func (p *StrPool) Intern(b const []byte) u32 {
 		existing := p.StrHash[idx]
 		if existing == 0 {
 			if usize(p.StrCount) >= MaxStrs || p.StrUsed+len(b) > MaxStrBytes {
+				p.StrOverflow = true
 				return 0
 			}
 			id := p.StrCount
 			p.StrCount++
 			off := p.StrUsed
-			for i := usize(0); i < len(b); i++ {
-				p.StrData[off+i] = b[i]
-			}
+			_ = copy(p.StrData[off:], b)
 			p.StrOff[id] = u32(off)
 			p.StrLen[id] = u32(len(b))
 			p.StrUsed += len(b)
@@ -143,6 +144,7 @@ func (p *StrPool) Intern(b const []byte) u32 {
 			return existing
 		}
 	}
+	p.StrOverflow = true
 	return 0
 }
 

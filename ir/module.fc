@@ -14,6 +14,7 @@ const (
 	MaxGlobals     usize = 2048
 	MaxAllocs      usize = 512
 	MaxParams      usize = 16384
+	MaxBlobs       usize = 256
 
 	// AllocSite flags (computed by Andersen + Linear planner)
 	AFEscapesRet   u16 = 1 << 0
@@ -120,6 +121,12 @@ type Module struct {
 	FloatConsts [MaxFloatConsts]f64
 	FloatCount  u32
 
+	// Zero-copy external read-only binary blob descriptors (referenced by OpConstBytes Aux=1).
+	BlobOff      [MaxBlobs]u32
+	BlobLen      [MaxBlobs]u32
+	BlobCount    u32
+	BlobOverflow bool
+
 	Allocs     [MaxAllocs]AllocSite
 	AllocCount u32 // 1-based
 
@@ -158,6 +165,8 @@ func (m *Module) Reset(name string, layout TargetLayout) {
 	m.BlockCount = 1 // 0 reserved
 	m.Blocks[0] = Block{}
 	m.InstCount = 0
+	m.BlobCount = 0
+	m.BlobOverflow = false
 	m.ArgCount = 0
 	m.ValCount = 1 // 0 reserved
 	m.ValType[0] = TyInvalid
@@ -234,6 +243,23 @@ func (m *Module) AddFloatConst(v f64) u32 {
 	id := m.FloatCount
 	m.FloatCount++
 	m.FloatConsts[id] = v
+	return id
+}
+
+func (m *Module) AddBlob(off u32, ln u32) u32 {
+	for i := u32(0); i < m.BlobCount; i++ {
+		if m.BlobOff[i] == off && m.BlobLen[i] == ln {
+			return i
+		}
+	}
+	if usize(m.BlobCount) >= MaxBlobs {
+		m.BlobOverflow = true
+		return 0
+	}
+	id := m.BlobCount
+	m.BlobCount++
+	m.BlobOff[id] = off
+	m.BlobLen[id] = ln
 	return id
 }
 
@@ -349,6 +375,8 @@ func (m *Module) BeginStreamFunc(fid u32) {
 	m.BlockCount = 1
 	m.Blocks[0] = Block{}
 	m.InstCount = 0
+	m.BlobCount = 0
+	m.BlobOverflow = false
 	m.ArgCount = 0
 	m.ValCount = 1
 	m.ValType[0] = TyInvalid
