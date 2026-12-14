@@ -280,3 +280,97 @@ func TestComposableProofPathsIdIR(t *testing.T) {
 		t.Error("tampered StepWitness must fail VerifyProofPath")
 	}
 }
+
+func constHashEntries(m const *ir.Module) usize {
+	n := usize(0)
+	for i := usize(0); i < ir.ConstHashSize; i++ {
+		if m.ConstHash[i] != 0 {
+			n++
+		}
+	}
+	return n
+}
+
+func TestConstHashClearSparseBulkAndInconsistent(t *testing.T) {
+	ps := [1]u32{ir.TyI64}
+	// Sparse path: a small table is cleared entry by entry.
+	modA.Reset("const_hash", ir.LayoutX64())
+	f0 := modA.AddFuncDecl("f0", ps[:], ir.TyI64)
+	f1 := modA.AddFuncDecl("f1", ps[:], ir.TyI64)
+	modA.BeginStreamFunc(f0)
+	for i := i64(0); i < 3000; i++ {
+		id := modA.AddConst(i * 7919 - 100000)
+		if id != u32(i) {
+			t.Error("AddConst must assign dense ids to distinct values")
+		}
+	}
+	if constHashEntries(&modA) != 3000 {
+		t.Error("ConstHash must hold one entry per constant")
+	}
+	modA.EndStreamFunc(f0)
+	modA.BeginStreamFunc(f1)
+	if modA.ConstCount != 0 || constHashEntries(&modA) != 0 {
+		t.Error("BeginStreamFunc must leave an empty constant index (sparse path)")
+	}
+	a := modA.AddConst(42)
+	b := modA.AddConst(-1)
+	if a != 0 || b != 1 || modA.AddConst(42) != a || modA.AddConst(-1) != b {
+		t.Error("AddConst must deduplicate after a sparse clear")
+	}
+	modA.EndStreamFunc(f1)
+
+	// Bulk path: a table above the sparse limit is zeroed completely.
+	modA.BeginStreamFunc(f0)
+	for i := i64(0); i < 5000; i++ {
+		_ = modA.AddConst(i)
+	}
+	modA.EndStreamFunc(f0)
+	modA.BeginStreamFunc(f1)
+	if modA.ConstCount != 0 || constHashEntries(&modA) != 0 {
+		t.Error("BeginStreamFunc must leave an empty constant index (bulk path)")
+	}
+	modA.EndStreamFunc(f1)
+
+	// Inconsistent index: a value changed after insertion forces the bulk fallback.
+	modA.BeginStreamFunc(f0)
+	for i := i64(0); i < 100; i++ {
+		_ = modA.AddConst(i + 1000)
+	}
+	modA.Consts[3] = 123456789
+	modA.EndStreamFunc(f0)
+	modA.BeginStreamFunc(f1)
+	if modA.ConstCount != 0 || constHashEntries(&modA) != 0 {
+		t.Error("an inconsistent constant index must still be cleared completely")
+	}
+	modA.EndStreamFunc(f1)
+}
+
+func TestDecodeBinaryRebuildsConstHashFromDecodedValues(t *testing.T) {
+	modA.Reset("decode_consts", ir.LayoutX64())
+	ps := [1]u32{ir.TyI64}
+	fid := modA.AddFunc("k", ps[:], ir.TyI64)
+	modA.EntryFunc = i32(fid)
+	bb := modA.AddBlock(fid, ir.HintNone)
+	c1 := modA.EmitConstInt(bb, ir.TyI64, 77)
+	c2 := modA.EmitConstInt(bb, ir.TyI64, -5)
+	s := modA.EmitBin(bb, ir.BinAdd, ir.TyI64, c1, c2)
+	modA.EmitRet(bb, s)
+	want77 := modA.AddConst(77)
+	wantM5 := modA.AddConst(-5)
+	nBin, okEnc := ir.EncodeBinary(&modA, binBuf[:])
+	if !okEnc {
+		t.Error("EncodeBinary failed")
+	}
+	// Leave different values in the destination so a stale rebuild is visible.
+	modB.Reset("stale", ir.LayoutX64())
+	for i := i64(0); i < 64; i++ {
+		_ = modB.AddConst(i * 1000003)
+	}
+	if !ir.DecodeBinary(binBuf[:nBin], &modB) {
+		t.Error("DecodeBinary failed")
+	}
+	cnt := modB.ConstCount
+	if modB.AddConst(77) != want77 || modB.AddConst(-5) != wantM5 || modB.ConstCount != cnt {
+		t.Error("decoded constants must be found through ConstHash without duplicates")
+	}
+}

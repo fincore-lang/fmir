@@ -176,11 +176,7 @@ func (m *Module) Reset(name string, layout TargetLayout) {
 	m.ValType[0] = TyInvalid
 	m.ValDefInst[0] = 0
 	m.ParamCount = 0
-	if m.ConstCount > 0 {
-		for i := usize(0); i < ConstHashSize; i++ {
-			m.ConstHash[i] = 0
-		}
-	}
+	m.clearConstHash()
 	m.ConstCount = 0
 	m.FloatCount = 0
 	m.AllocCount = 1 // 0 reserved
@@ -237,6 +233,51 @@ func hashConstI64(v i64) usize {
 	x *= 0xff51afd7ed558ccd
 	x ^= x >> 33
 	return usize(x) & (ConstHashSize - 1)
+}
+
+// constHashSparseLimit is the largest constant count for which clearConstHash
+// removes the entries one by one instead of zeroing the whole table.
+const constHashSparseLimit u32 = 4096
+
+// clearConstHash empties ConstHash. A small table is cleared entry by entry in
+// reverse insertion order: when id k is removed, every entry that was on its
+// probe chain at insertion time belongs to an id below k and is still present,
+// so the walk from the home slot reaches k before an empty slot. An empty slot
+// before k means the index is inconsistent, and the whole table is zeroed.
+func (m *Module) clearConstHash() {
+	if m.ConstCount == 0 {
+		return
+	}
+	if m.ConstCount <= constHashSparseLimit && usize(m.ConstCount) <= MaxConsts {
+		mask := ConstHashSize - 1
+		consistent := true
+		for k := m.ConstCount; k > 0 && consistent; k-- {
+			id := k - 1
+			slot := hashConstI64(m.Consts[id])
+			found := false
+			for step := usize(0); step < ConstHashSize; step++ {
+				idx := (slot + step) & mask
+				e := m.ConstHash[idx]
+				if e == id+1 {
+					m.ConstHash[idx] = 0
+					found = true
+					break
+				}
+				if e == 0 {
+					break
+				}
+			}
+			if !found {
+				consistent = false
+			}
+		}
+		if consistent {
+			return
+		}
+	}
+	for i := usize(0); i < ConstHashSize; i++ {
+		m.ConstHash[i] = 0
+	}
 }
 
 func (m *Module) RebuildConstHash() {
@@ -426,11 +467,7 @@ func (m *Module) BeginStreamFunc(fid u32) {
 	m.ValType[0] = TyInvalid
 	m.ValDefInst[0] = 0
 	m.ParamCount = 0
-	if m.ConstCount > 0 {
-		for i := usize(0); i < ConstHashSize; i++ {
-			m.ConstHash[i] = 0
-		}
-	}
+	m.clearConstHash()
 	m.ConstCount = 0
 	m.FloatCount = 0
 	m.AllocCount = 1
