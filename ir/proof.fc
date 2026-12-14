@@ -57,15 +57,31 @@ const (
 	CapUnsafe u32 = 1 << 6
 	CapGPU    u32 = 1 << 7
 
-	// Verification Pass IDs for ProofLineage certificates
-	PassFrontend u8 = 1
-	PassAndersen u8 = 2
-	PassVRange   u8 = 3
-	PassLinear   u8 = 4
-	PassTemporal u8 = 5
-	PassEGraph   u8 = 6
-	PassISLE     u8 = 7
-	PassGPUGate  u8 = 8
+	// Verification & Optimization Pass IDs for ProofLineage and Composable Proof Paths (`Id[IR]`)
+	PassFrontend       u8 = 1
+	PassAndersen       u8 = 2
+	PassVRange         u8 = 3
+	PassLinear         u8 = 4
+	PassTemporal       u8 = 5
+	PassEGraph         u8 = 6
+	PassISLE           u8 = 7
+	PassGPUGate        u8 = 8
+	PassOptFold        u8 = 9
+	PassOptCopyProp    u8 = 10
+	PassOptDCE         u8 = 11
+	PassOptAssertElide u8 = 12
+	PassX64TV          u8 = 13
+	PassBMC            u8 = 14
+	PassProphecy       u8 = 15
+	PassCrown          u8 = 16
+
+	// HoTT Equivalence Path Step kinds (`p : Id[IR](src, dst)`)
+	ProofRefl      u8 = 0 // refl : Id[IR](a, a) (analysis/proof-flag pass leaving IR semantics unchanged)
+	ProofRewrite   u8 = 1 // equivalence-preserving rewrite (e-graph, fold, copy-prop, DCE, strength reduction)
+	ProofDischarge u8 = 2 // obligation discharge (OpAssert -> OpNop after static proof)
+	ProofRUP       u8 = 3 // independently verified RUP UNSAT proof (fsolve/bv BMC / x64 TV / HoTT quotient)
+
+	MaxProofSteps usize = 64
 
 	// Memory Allocation Tiers (5-Tier Zero-GC Engine)
 	TierUnknown u8 = 0
@@ -100,6 +116,56 @@ type LineageEntry struct {
 	Witness    u64 // deterministic hash witness of the proof step
 }
 
+// ProofStep represents a single HoTT equivalence path step `p_i : Id[IR](SrcHash, DstHash)`
+// emitted by a compiler analysis, optimization, or translation-validation pass.
+// Sequential passes compose by path transitivity (`p_1 · p_2 · ... · p_k`) when
+// `p_i.DstHash == p_{i+1}.SrcHash` and form a tamper-evident chain via `StepWitness`.
+type ProofStep struct {
+	PassID      u8
+	RuleKind    u8
+	Pad         u16
+	OpsAffected u32
+	RupProven   u32
+	Pad2        u32
+	SrcHash     u64
+	DstHash     u64
+	StepWitness u64
+}
+
+// ProofPathCheck is the output of independent verification of a module's composed `Id[IR]` certificate.
+type ProofPathCheck struct {
+	Valid           bool
+	StepCount       u32
+	TotalOps        u32
+	TotalRupProven  u32
+	StartHash       u64
+	EndHash         u64
+	ComposedWitness u64
+	BrokenAt        i32 // -1 if Valid, else failing step index (or StepCount for trailing uncertified IR mutation)
+}
+
+func ComputeProofStepWitness(prevWitness u64, passID u8, ruleKind u8, srcHash u64, dstHash u64, opsAffected u32, rupProven u32) u64 {
+	w := prevWitness
+	if w == 0 {
+		w = 14695981039346656037
+	}
+	w = HashMix64(w, u64(passID))
+	w = HashMix64(w, u64(ruleKind))
+	w = HashMix64(w, srcHash)
+	w = HashMix64(w, dstHash)
+	w = HashMix64(w, u64(opsAffected))
+	w = HashMix64(w, u64(rupProven))
+	return w
+}
+
+func ProofRuleName(ruleKind u8) string {
+	if ruleKind == ProofRefl { return "refl" }
+	if ruleKind == ProofRewrite { return "rewrite" }
+	if ruleKind == ProofDischarge { return "discharge" }
+	if ruleKind == ProofRUP { return "rup-unsat" }
+	return "unknown"
+}
+
 func PassName(passID u8) string {
 	if passID == PassFrontend { return "frontend" }
 	if passID == PassAndersen { return "andersen" }
@@ -109,6 +175,14 @@ func PassName(passID u8) string {
 	if passID == PassEGraph { return "egraph" }
 	if passID == PassISLE { return "isle-alive2" }
 	if passID == PassGPUGate { return "gpu-gate" }
+	if passID == PassOptFold { return "opt-fold" }
+	if passID == PassOptCopyProp { return "opt-copy-prop" }
+	if passID == PassOptDCE { return "opt-dce" }
+	if passID == PassOptAssertElide { return "opt-assert-elide" }
+	if passID == PassX64TV { return "x64-rup-tv" }
+	if passID == PassBMC { return "bv-bmc" }
+	if passID == PassProphecy { return "rusthorn-prophecy" }
+	if passID == PassCrown { return "gamma-crown" }
 	return "unknown"
 }
 

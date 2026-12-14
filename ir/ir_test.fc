@@ -226,3 +226,57 @@ func TestPerFunctionStreamingArenas(t *testing.T) {
 		modA.EndStreamFunc(fids[i])
 	}
 }
+
+func TestComposableProofPathsIdIR(t *testing.T) {
+	modA.Reset("hott_path", ir.LayoutX64())
+	ps := [1]u32{ir.TyI64}
+	fid := modA.AddFunc("id_demo", ps[:], ir.TyI64)
+	bb := modA.AddBlock(fid, ir.HintNone)
+	px := modA.FuncParamVal(fid, 0)
+	c0 := modA.EmitConstInt(bb, ir.TyI64, 0)
+	sum := modA.EmitBin(bb, ir.BinAdd, ir.TyI64, px, c0)
+	modA.EmitRet(bb, sum)
+
+	// Step 1: refl analysis pass
+	h0 := modA.Fingerprint()
+	if !modA.RecordProofStep(ir.PassVRange, ir.ProofRefl, h0, h0, 1, 0) {
+		t.Error("RecordProofStep 1 failed")
+	}
+
+	// Step 2: certified rewrite `x + 0 -> copy x`
+	modA.Insts[1] = ir.Inst{Op: ir.OpCopy, Dst: sum, TypeID: ir.TyI64, A: px}
+	h1 := modA.Fingerprint()
+	if h1 == h0 {
+		t.Error("expected Fingerprint to change after IR rewrite")
+	}
+	if !modA.RecordProofStep(ir.PassEGraph, ir.ProofRewrite, h0, h1, 1, 0) {
+		t.Error("RecordProofStep 2 failed")
+	}
+
+	// Step 3: RUP translation validation step
+	if !modA.RecordProofStep(ir.PassX64TV, ir.ProofRUP, h1, h1, 1, 1) {
+		t.Error("RecordProofStep 3 failed")
+	}
+
+	// Independent path verification must succeed
+	chk := ir.VerifyProofPath(&modA)
+	if !chk.Valid || chk.StepCount != 3 || chk.StartHash != h0 || chk.EndHash != h1 || chk.TotalRupProven != 1 || chk.BrokenAt != -1 {
+		t.Error("valid composable Id[IR] proof path failed verification")
+	}
+
+	// Uncertified trailing mutation must be caught immediately (BrokenAt == 3)
+	savedOp := modA.Insts[1].Op
+	modA.Insts[1].Op = ir.OpNop
+	chkMut := ir.VerifyProofPath(&modA)
+	if chkMut.Valid || chkMut.BrokenAt != 3 {
+		t.Error("uncertified IR mutation after final step must fail VerifyProofPath")
+	}
+	modA.Insts[1].Op = savedOp
+
+	// Tampered witness must be caught immediately (BrokenAt == 1)
+	modA.ProofSteps[1].StepWitness ^= 1
+	chkTamp := ir.VerifyProofPath(&modA)
+	if chkTamp.Valid || chkTamp.BrokenAt != 1 {
+		t.Error("tampered StepWitness must fail VerifyProofPath")
+	}
+}

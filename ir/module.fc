@@ -130,10 +130,12 @@ type Module struct {
 	Allocs     [MaxAllocs]AllocSite
 	AllocCount u32 // 1-based
 
-	// Proof-Carrying Lineage & Float Bounds (tMIR + gamma-crown)
-	Lineage      [MaxLineageEntries]LineageEntry
-	LineageCount u32
-	FloatBounds  [MaxFloatBounds]FloatBound
+	// Proof-Carrying Lineage, Composable Proof Paths (`Id[IR]`) & Float Bounds
+	Lineage         [MaxLineageEntries]LineageEntry
+	LineageCount    u32
+	ProofSteps      [MaxProofSteps]ProofStep
+	ProofStepCount  u32
+	FloatBounds     [MaxFloatBounds]FloatBound
 	FloatBoundCount u32
 
 	// Summary verification metrics
@@ -177,6 +179,7 @@ func (m *Module) Reset(name string, layout TargetLayout) {
 	m.AllocCount = 1 // 0 reserved
 	m.Allocs[0] = AllocSite{}
 	m.LineageCount = 0
+	m.ProofStepCount = 0
 	m.FloatBoundCount = 0
 	m.TotalAsserts = 0
 	m.DischargedAsserts = 0
@@ -565,6 +568,149 @@ func (m *Module) RecordLineage(funcID u32, instIdx u32, passID u8, assertKind u8
 		Witness:    w,
 	}
 	m.LineageCount++
+}
+
+// Fingerprint computes a deterministic structural 64-bit hash of the module's
+// IR semantics (functions, blocks, instructions, args, and constants).
+// Represents a point `a ∈ IR` for composable HoTT equivalence paths `Id[IR](a, b)`.
+func (m const *Module) Fingerprint() u64 {
+	var h u64 = 14695981039346656037
+	h = HashMix64(h, u64(m.FuncCount))
+	h = HashMix64(h, u64(m.BlockCount))
+	h = HashMix64(h, u64(m.InstCount))
+	h = HashMix64(h, u64(m.ConstCount))
+	for ci := u32(0); ci < m.ConstCount; ci++ {
+		h = HashMix64(h, u64(m.Consts[ci]))
+	}
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		h = HashMix64(h, u64(fn.BlockStart))
+		h = HashMix64(h, u64(fn.BlockCount))
+		h = HashMix64(h, u64(fn.ParamCount))
+		h = HashMix64(h, u64(fn.RetTypeID))
+	}
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		h = HashMix64(h, u64(blk.FuncID))
+		h = HashMix64(h, u64(blk.InstCount))
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			packed := u64(ins.Op) | (u64(ins.Aux) << 8) | (u64(ins.Dst) << 16)
+			h = HashMix64(h, packed)
+			h = HashMix64(h, u64(ins.TypeID))
+			h = HashMix64(h, u64(ins.A)|(u64(ins.B)<<32))
+			h = HashMix64(h, u64(ins.C))
+		}
+	}
+	return h
+}
+
+// RecordProofStep appends a composable equivalence path step `p_i : Id[IR](srcHash, dstHash)`
+// into the module's certificate, chaining `StepWitness` to the previous step.
+func (m *Module) RecordProofStep(passID u8, ruleKind u8, srcHash u64, dstHash u64, opsAffected u32, rupProven u32) bool {
+	if usize(m.ProofStepCount) >= MaxProofSteps {
+		return false
+	}
+	var prevW u64 = 0
+	if m.ProofStepCount > 0 {
+		prevW = m.ProofSteps[m.ProofStepCount-1].StepWitness
+	}
+	rk := ruleKind
+	if srcHash == dstHash && rk == ProofRewrite && opsAffected == 0 {
+		rk = ProofRefl
+	}
+	w := ComputeProofStepWitness(prevW, passID, rk, srcHash, dstHash, opsAffected, rupProven)
+	m.ProofSteps[m.ProofStepCount] = ProofStep{
+		PassID:      passID,
+		RuleKind:    rk,
+		OpsAffected: opsAffected,
+		RupProven:   rupProven,
+		SrcHash:     srcHash,
+		DstHash:     dstHash,
+		StepWitness: w,
+	}
+	m.ProofStepCount++
+	return true
+}
+
+// VerifyProofPath independently checks the entire composed HoTT equivalence path
+// `p_1 · p_2 · ... · p_k : Id[IR](start, end)`:
+//   1. Continuity: `p_{i-1}.DstHash == p_i.SrcHash` (no uncertified pass gap)
+//   2. Reflexivity: `ProofRefl` steps must satisfy `SrcHash == DstHash`
+//   3. Chain integrity: every `StepWitness` matches the deterministic hash chain
+//   4. Endpoint binding: final `DstHash` equals `m.Fingerprint()` (no uncertified post-pass mutation)
+func VerifyProofPath(m const *Module) ProofPathCheck {
+	curHash := m.Fingerprint()
+	if m.ProofStepCount == 0 {
+		return ProofPathCheck{
+			Valid:           true,
+			StepCount:       0,
+			StartHash:       curHash,
+			EndHash:         curHash,
+			ComposedWitness: curHash,
+			BrokenAt:        -1,
+		}
+	}
+	var prevW u64 = 0
+	var totalOps u32 = 0
+	var totalRup u32 = 0
+	for i := u32(0); i < m.ProofStepCount; i++ {
+		st := m.ProofSteps[i]
+		if i > 0 && m.ProofSteps[i-1].DstHash != st.SrcHash {
+			return ProofPathCheck{
+				Valid:     false,
+				StepCount: m.ProofStepCount,
+				StartHash: m.ProofSteps[0].SrcHash,
+				EndHash:   curHash,
+				BrokenAt:  i32(i),
+			}
+		}
+		if st.RuleKind == ProofRefl && st.SrcHash != st.DstHash {
+			return ProofPathCheck{
+				Valid:     false,
+				StepCount: m.ProofStepCount,
+				StartHash: m.ProofSteps[0].SrcHash,
+				EndHash:   curHash,
+				BrokenAt:  i32(i),
+			}
+		}
+		expW := ComputeProofStepWitness(prevW, st.PassID, st.RuleKind, st.SrcHash, st.DstHash, st.OpsAffected, st.RupProven)
+		if st.StepWitness != expW {
+			return ProofPathCheck{
+				Valid:     false,
+				StepCount: m.ProofStepCount,
+				StartHash: m.ProofSteps[0].SrcHash,
+				EndHash:   curHash,
+				BrokenAt:  i32(i),
+			}
+		}
+		prevW = expW
+		totalOps += st.OpsAffected
+		totalRup += st.RupProven
+	}
+	last := m.ProofSteps[m.ProofStepCount-1]
+	if last.DstHash != curHash {
+		return ProofPathCheck{
+			Valid:           false,
+			StepCount:       m.ProofStepCount,
+			TotalOps:        totalOps,
+			TotalRupProven:  totalRup,
+			StartHash:       m.ProofSteps[0].SrcHash,
+			EndHash:         curHash,
+			ComposedWitness: prevW,
+			BrokenAt:        i32(m.ProofStepCount),
+		}
+	}
+	return ProofPathCheck{
+		Valid:           true,
+		StepCount:       m.ProofStepCount,
+		TotalOps:        totalOps,
+		TotalRupProven:  totalRup,
+		StartHash:       m.ProofSteps[0].SrcHash,
+		EndHash:         curHash,
+		ComposedWitness: prevW,
+		BrokenAt:        -1,
+	}
 }
 
 func (m *Module) AddProofFlags(funcID u32, instIdx u32, passID u8, flags u32) {

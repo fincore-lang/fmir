@@ -64,7 +64,7 @@ func main() error with Stdio, Env {
 	}
 	cb := const []byte(cmd)
 	if ir.BytesEqStr(cb, "version") {
-		_ = Stdio.WriteStdout(const []byte("fmir v0.3.6 (Universal Proof-Carrying Zero-GC MIR Trusted Kernel)\n"))
+		_ = Stdio.WriteStdout(const []byte("fmir v0.3.7 (Universal Proof-Carrying Zero-GC MIR Trusted Kernel)\n"))
 		return nil
 	}
 	region r {
