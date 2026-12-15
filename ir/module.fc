@@ -334,6 +334,20 @@ func (m *Module) clearConstHash() {
 	}
 }
 
+// AddConstSlot appends a constant slot that AddConst never shares. A producer can
+// patch m.Consts[id] later (for example with a size known only after analysis)
+// without changing any other instruction that uses the same value.
+// It returns 0 when the constant table is full.
+func (m *Module) AddConstSlot(v i64) u32 {
+	if usize(m.ConstCount) >= MaxConsts {
+		return 0
+	}
+	id := m.ConstCount
+	m.ConstCount++
+	m.Consts[id] = v
+	return id
+}
+
 func (m *Module) RebuildConstHash() {
 	for i := usize(0); i < ConstHashSize; i++ {
 		m.ConstHash[i] = 0

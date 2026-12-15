@@ -450,3 +450,22 @@ func TestStaticGlobalInitAndRelocs(t *testing.T) {
 		t.Error("validator must reject invalid GRelocFunc target")
 	}
 }
+
+func TestAddConstSlotIsNotShared(t *testing.T) {
+	modA.Reset("slot", ir.LayoutX64())
+	shared := modA.AddConst(512)
+	slot := modA.AddConstSlot(512)
+	if slot == shared {
+		t.Error("AddConstSlot must not reuse the AddConst slot for the same value")
+	}
+	if modA.AddConst(512) != shared {
+		t.Error("AddConst must keep returning the shared slot after AddConstSlot")
+	}
+	modA.Consts[slot] = 64
+	if modA.Consts[shared] != 512 {
+		t.Error("patching an AddConstSlot slot must not change the shared constant")
+	}
+	if modA.AddConst(64) == slot {
+		t.Error("AddConst must not return a patched AddConstSlot slot")
+	}
+}
