@@ -13,7 +13,7 @@ const (
 	ConstHashSize  usize = 65536
 	MaxFloatConsts usize = 4096
 	MaxGlobals     usize = 2048
-	MaxAllocs      usize = 512
+	MaxAllocs      usize = 1024
 	MaxParams      usize = 16384
 	MaxBlobs       usize = 256
 
