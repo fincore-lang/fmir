@@ -173,6 +173,7 @@ type Module struct {
 	OptFolded          u32
 	OptDCE             u32
 	EGraphRewrites     u32
+	RegionInitBytes    u32 // 0 = backend default (256 KiB); otherwise 4 KiB-aligned initial Tier 1 region chunk size
 }
 
 func (m *Module) Reset(name string, layout TargetLayout) {
@@ -217,6 +218,7 @@ func (m *Module) Reset(name string, layout TargetLayout) {
 	m.OptFolded = 0
 	m.OptDCE = 0
 	m.EGraphRewrites = 0
+	m.RegionInitBytes = 0
 }
 
 func (m *Module) AddGlobal(name string, ty u32, addrSpace u32, isMut bool, isExport bool) u32 {
