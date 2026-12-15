@@ -204,7 +204,7 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 		if op == ir.OpNop || op == ir.OpLoc || op == ir.OpTrustBoundary {
 			continue
 		} else if op == ir.OpConstInt {
-			vm.Vals[ins.Dst] = m.Consts[ins.A]
+			vm.Vals[ins.Dst] = m.Const(ins.A)
 		} else if op == ir.OpConstFloat {
 			vm.FVal[ins.Dst] = m.FloatConsts[ins.A]
 		} else if op == ir.OpCopy {

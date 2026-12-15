@@ -9,7 +9,7 @@ const (
 	BinMagic1 byte = 'M'
 	BinMagic2 byte = 'I'
 	BinMagic3 byte = 'R'
-	BinVer    u8   = 1
+	BinVer    u8   = 2 // v2: private constant slot bitmap after the constants
 )
 
 func putU8(buf []byte, pos *usize, v u8) {
@@ -141,7 +141,10 @@ func EncodeBinary(m const *Module, out []byte) (usize, bool) {
 	// Consts & Values
 	putU32(out, &pos, m.ConstCount)
 	for i := u32(0); i < m.ConstCount; i++ {
-		putU64(out, &pos, u64(m.Consts[i]))
+		putU64(out, &pos, u64(m.consts[i]))
+	}
+	for w := u32(0); w < (m.ConstCount+63)/64; w++ {
+		putU64(out, &pos, m.constPrivate[w])
 	}
 	putU32(out, &pos, m.ValCount)
 	for i := u32(1); i < m.ValCount; i++ {
@@ -343,7 +346,11 @@ func DecodeBinary(data const []byte, m *Module) bool {
 	m.ConstCount = ccnt
 	for i := u32(0); i < ccnt; i++ {
 		cv, _ := getU64(data, &pos)
-		m.Consts[i] = i64(cv)
+		m.consts[i] = i64(cv)
+	}
+	for w := u32(0); w < (ccnt+63)/64; w++ {
+		pw, _ := getU64(data, &pos)
+		m.constPrivate[w] = pw
 	}
 	m.RebuildConstHash()
 	vc, _ := getU32(data, &pos)

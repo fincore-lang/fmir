@@ -58,7 +58,7 @@ func DiffModules(a const *Module, b const *Module, ignoreProofs bool) DiffSummar
 					continue
 				}
 				if ia.Op == OpConstInt && ia.A < a.ConstCount && ib.A < b.ConstCount {
-					if a.Consts[ia.A] != b.Consts[ib.A] {
+					if a.Const(ia.A) != b.Const(ib.A) {
 						res.Equal = false
 						res.InstDiffs++
 						continue

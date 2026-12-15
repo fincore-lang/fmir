@@ -1,0 +1,109 @@
+package ir
+
+import (
+	"std/testing"
+)
+
+var cmod Module
+
+func constHashEntries() usize {
+	n := usize(0)
+	for i := usize(0); i < ConstHashSize; i++ {
+		if cmod.constHash[i] != 0 {
+			n++
+		}
+	}
+	return n
+}
+
+func TestConstHashClearSparseBulkAndInconsistent(t *testing.T) {
+	ps := [1]u32{TyI64}
+	// Sparse path: a small table is cleared entry by entry.
+	cmod.Reset("const_hash", LayoutX64())
+	f0 := cmod.AddFuncDecl("f0", ps[:], TyI64)
+	f1 := cmod.AddFuncDecl("f1", ps[:], TyI64)
+	cmod.BeginStreamFunc(f0)
+	for i := i64(0); i < 3000; i++ {
+		id := cmod.AddConst(i * 7919 - 100000)
+		if id != u32(i) {
+			t.Error("AddConst must assign dense ids to distinct values")
+		}
+	}
+	if constHashEntries() != 3000 {
+		t.Error("ConstHash must hold one entry per constant")
+	}
+	cmod.EndStreamFunc(f0)
+	cmod.BeginStreamFunc(f1)
+	if cmod.ConstCount != 0 || constHashEntries() != 0 {
+		t.Error("BeginStreamFunc must leave an empty constant index (sparse path)")
+	}
+	a := cmod.AddConst(42)
+	b := cmod.AddConst(-1)
+	if a != 0 || b != 1 || cmod.AddConst(42) != a || cmod.AddConst(-1) != b {
+		t.Error("AddConst must deduplicate after a sparse clear")
+	}
+	cmod.EndStreamFunc(f1)
+
+	// Bulk path: a table above the sparse limit is zeroed completely.
+	cmod.BeginStreamFunc(f0)
+	for i := i64(0); i < 5000; i++ {
+		_ = cmod.AddConst(i)
+	}
+	cmod.EndStreamFunc(f0)
+	cmod.BeginStreamFunc(f1)
+	if cmod.ConstCount != 0 || constHashEntries() != 0 {
+		t.Error("BeginStreamFunc must leave an empty constant index (bulk path)")
+	}
+	cmod.EndStreamFunc(f1)
+
+	// Inconsistent index: a value changed after insertion forces the bulk fallback.
+	cmod.BeginStreamFunc(f0)
+	for i := i64(0); i < 100; i++ {
+		_ = cmod.AddConst(i + 1000)
+	}
+	cmod.consts[3] = 123456789
+	cmod.EndStreamFunc(f0)
+	cmod.BeginStreamFunc(f1)
+	if cmod.ConstCount != 0 || constHashEntries() != 0 {
+		t.Error("an inconsistent constant index must still be cleared completely")
+	}
+	cmod.EndStreamFunc(f1)
+}
+
+
+func TestValidateRejectsChangedInternedConstant(t *testing.T) {
+	cmod.Reset("tamper", LayoutX64())
+	ps := [0]u32{}
+	fid := cmod.AddFunc("k", ps[:], TyI64)
+	cmod.EntryFunc = i32(fid)
+	bb := cmod.AddBlock(fid, HintNone)
+	c := cmod.EmitConstInt(bb, TyI64, 512)
+	cmod.EmitRet(bb, c)
+	if !ValidateModule(&cmod).OK {
+		t.Error("untouched module must validate")
+	}
+	// What the zfiber sizing bug did: overwrite a shared interned slot.
+	cmod.consts[cmod.AddConst(512)] = 64
+	if ValidateModule(&cmod).OK {
+		t.Error("a changed interned constant must fail validation")
+	}
+}
+
+func TestValidateRejectsFullConstantTable(t *testing.T) {
+	cmod.Reset("full", LayoutX64())
+	ps := [0]u32{}
+	fid := cmod.AddFunc("k", ps[:], TyI64)
+	cmod.EntryFunc = i32(fid)
+	bb := cmod.AddBlock(fid, HintNone)
+	c := cmod.EmitConstInt(bb, TyI64, 1)
+	cmod.EmitRet(bb, c)
+	for i := 0; i < int(MaxConsts); i++ {
+		_ = cmod.AddConst(i64(i) + 1000)
+	}
+	if _, ok := cmod.AddConstSlot(7); ok {
+		t.Error("AddConstSlot must report a full table")
+	}
+	if !cmod.ConstOverflow() || ValidateModule(&cmod).OK {
+		t.Error("a full constant table must fail validation")
+	}
+}

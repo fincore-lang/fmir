@@ -281,70 +281,6 @@ func TestComposableProofPathsIdIR(t *testing.T) {
 	}
 }
 
-func constHashEntries(m const *ir.Module) usize {
-	n := usize(0)
-	for i := usize(0); i < ir.ConstHashSize; i++ {
-		if m.ConstHash[i] != 0 {
-			n++
-		}
-	}
-	return n
-}
-
-func TestConstHashClearSparseBulkAndInconsistent(t *testing.T) {
-	ps := [1]u32{ir.TyI64}
-	// Sparse path: a small table is cleared entry by entry.
-	modA.Reset("const_hash", ir.LayoutX64())
-	f0 := modA.AddFuncDecl("f0", ps[:], ir.TyI64)
-	f1 := modA.AddFuncDecl("f1", ps[:], ir.TyI64)
-	modA.BeginStreamFunc(f0)
-	for i := i64(0); i < 3000; i++ {
-		id := modA.AddConst(i * 7919 - 100000)
-		if id != u32(i) {
-			t.Error("AddConst must assign dense ids to distinct values")
-		}
-	}
-	if constHashEntries(&modA) != 3000 {
-		t.Error("ConstHash must hold one entry per constant")
-	}
-	modA.EndStreamFunc(f0)
-	modA.BeginStreamFunc(f1)
-	if modA.ConstCount != 0 || constHashEntries(&modA) != 0 {
-		t.Error("BeginStreamFunc must leave an empty constant index (sparse path)")
-	}
-	a := modA.AddConst(42)
-	b := modA.AddConst(-1)
-	if a != 0 || b != 1 || modA.AddConst(42) != a || modA.AddConst(-1) != b {
-		t.Error("AddConst must deduplicate after a sparse clear")
-	}
-	modA.EndStreamFunc(f1)
-
-	// Bulk path: a table above the sparse limit is zeroed completely.
-	modA.BeginStreamFunc(f0)
-	for i := i64(0); i < 5000; i++ {
-		_ = modA.AddConst(i)
-	}
-	modA.EndStreamFunc(f0)
-	modA.BeginStreamFunc(f1)
-	if modA.ConstCount != 0 || constHashEntries(&modA) != 0 {
-		t.Error("BeginStreamFunc must leave an empty constant index (bulk path)")
-	}
-	modA.EndStreamFunc(f1)
-
-	// Inconsistent index: a value changed after insertion forces the bulk fallback.
-	modA.BeginStreamFunc(f0)
-	for i := i64(0); i < 100; i++ {
-		_ = modA.AddConst(i + 1000)
-	}
-	modA.Consts[3] = 123456789
-	modA.EndStreamFunc(f0)
-	modA.BeginStreamFunc(f1)
-	if modA.ConstCount != 0 || constHashEntries(&modA) != 0 {
-		t.Error("an inconsistent constant index must still be cleared completely")
-	}
-	modA.EndStreamFunc(f1)
-}
-
 func TestDecodeBinaryRebuildsConstHashFromDecodedValues(t *testing.T) {
 	modA.Reset("decode_consts", ir.LayoutX64())
 	ps := [1]u32{ir.TyI64}
@@ -454,18 +390,47 @@ func TestStaticGlobalInitAndRelocs(t *testing.T) {
 func TestAddConstSlotIsNotShared(t *testing.T) {
 	modA.Reset("slot", ir.LayoutX64())
 	shared := modA.AddConst(512)
-	slot := modA.AddConstSlot(512)
-	if slot == shared {
-		t.Error("AddConstSlot must not reuse the AddConst slot for the same value")
+	slot, ok := modA.AddConstSlot(512)
+	if !ok || slot == shared || !modA.IsConstPrivate(slot) || modA.IsConstPrivate(shared) {
+		t.Error("AddConstSlot must return a new private slot, not the shared AddConst slot")
 	}
 	if modA.AddConst(512) != shared {
 		t.Error("AddConst must keep returning the shared slot after AddConstSlot")
 	}
-	modA.Consts[slot] = 64
-	if modA.Consts[shared] != 512 {
-		t.Error("patching an AddConstSlot slot must not change the shared constant")
+	if !modA.SetConstSlot(slot, 64) || modA.Const(slot) != 64 || modA.Const(shared) != 512 {
+		t.Error("SetConstSlot must change only the private slot")
+	}
+	if modA.SetConstSlot(shared, 64) || modA.Const(shared) != 512 {
+		t.Error("SetConstSlot must refuse a shared AddConst slot")
 	}
 	if modA.AddConst(64) == slot {
-		t.Error("AddConst must not return a patched AddConstSlot slot")
+		t.Error("AddConst must not return a private slot")
+	}
+	if !modA.ConstTableConsistent() {
+		t.Error("private slots must keep the constant table consistent")
+	}
+}
+
+func TestPrivateConstSlotSurvivesBinaryRoundTrip(t *testing.T) {
+	modA.Reset("slot_bin", ir.LayoutX64())
+	ps := [0]u32{}
+	fid := modA.AddFunc("k", ps[:], ir.TyI64)
+	modA.EntryFunc = i32(fid)
+	bb := modA.AddBlock(fid, ir.HintNone)
+	// The private slot comes first, so a rebuild in id order would register it.
+	slot, _ := modA.AddConstSlot(512)
+	_ = modA.SetConstSlot(slot, 512)
+	c := modA.EmitConstInt(bb, ir.TyI64, 512)
+	modA.EmitRet(bb, c)
+	shared := modA.AddConst(512)
+	nBin, okEnc := ir.EncodeBinary(&modA, binBuf[:])
+	if !okEnc || !ir.DecodeBinary(binBuf[:nBin], &modB) {
+		t.Error("binary round trip failed")
+	}
+	if !modB.IsConstPrivate(slot) || modB.AddConst(512) != shared {
+		t.Error("a decoded private slot must stay private and AddConst must return the shared slot")
+	}
+	if !modB.ConstTableConsistent() {
+		t.Error("decoded constant table must be consistent")
 	}
 }

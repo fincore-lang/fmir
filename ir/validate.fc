@@ -33,6 +33,12 @@ func ValidateModule(m *Module) ValidateResult {
 	if usize(m.FuncCount) >= MaxFuncs || usize(m.BlockCount) >= MaxBlocks || usize(m.InstCount) >= MaxInsts || usize(m.ValCount) >= MaxVals || usize(m.ArgCount) >= MaxArgs {
 		valErr(m, &res, 0, 0, "fmir-validate: module arena capacity exceeded")
 	}
+	if m.ConstOverflow() {
+		valErr(m, &res, 0, 0, "fmir-validate: constant table full (AddConst/AddConstSlot failed)")
+	}
+	if !m.ConstTableConsistent() {
+		valErr(m, &res, 0, 0, "fmir-validate: interned constant changed after AddConst (use AddConstSlot + SetConstSlot)")
+	}
 
 	// 1. Validate Globals & static global relocations
 	for gi := u32(0); gi < m.GlobalCount; gi++ {

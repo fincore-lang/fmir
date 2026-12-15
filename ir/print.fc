@@ -153,7 +153,7 @@ func PrintModule(m const *Module, buf []byte) usize {
 					BufAppendStr(buf, &pos, OpName(ins.Op))
 					if ins.Op == OpConstInt && ins.A < m.ConstCount {
 						BufAppendByte(buf, &pos, ' ')
-						BufAppendI64(buf, &pos, m.Consts[ins.A])
+						BufAppendI64(buf, &pos, m.Const(ins.A))
 					} else if ins.Op == OpBr {
 						BufAppendStr(buf, &pos, " bb")
 						BufAppendU64(buf, &pos, u64(ins.A))

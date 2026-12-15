@@ -135,9 +135,14 @@ type Module struct {
 	ParamTypes [MaxParams]u32
 	ParamCount u32
 
-	Consts      [MaxConsts]i64
-	ConstHash   [ConstHashSize]u32 // 1-based ConstID+1 open-addressing index (O(1) AddConst)
-	ConstCount  u32
+	// The constant table interns values, so a slot must not change after AddConst
+	// wrote it. Outside fmir it is read with Const(id); only a private slot from
+	// AddConstSlot can be changed, with SetConstSlot.
+	consts        [MaxConsts]i64
+	constHash     [ConstHashSize]u32 // 1-based ConstID+1 open-addressing index (O(1) AddConst)
+	constPrivate  [MaxConsts / 64]u64 // bit set: slot from AddConstSlot, never in constHash
+	constOverflow bool               // AddConst or AddConstSlot found the table full
+	ConstCount    u32
 	FloatConsts [MaxFloatConsts]f64
 	FloatCount  u32
 
@@ -197,7 +202,9 @@ func (m *Module) Reset(name string, layout TargetLayout) {
 	m.ValDefInst[0] = 0
 	m.ParamCount = 0
 	m.clearConstHash()
+	m.clearConstPrivate()
 	m.ConstCount = 0
+	m.constOverflow = false
 	m.FloatCount = 0
 	m.AllocCount = 1 // 0 reserved
 	m.Allocs[0] = AllocSite{}
@@ -307,13 +314,16 @@ func (m *Module) clearConstHash() {
 		consistent := true
 		for k := m.ConstCount; k > 0 && consistent; k-- {
 			id := k - 1
-			slot := hashConstI64(m.Consts[id])
+			if m.IsConstPrivate(id) {
+				continue
+			}
+			slot := hashConstI64(m.consts[id])
 			found := false
 			for step := usize(0); step < ConstHashSize; step++ {
 				idx := (slot + step) & mask
-				e := m.ConstHash[idx]
+				e := m.constHash[idx]
 				if e == id+1 {
-					m.ConstHash[idx] = 0
+					m.constHash[idx] = 0
 					found = true
 					break
 				}
@@ -330,35 +340,120 @@ func (m *Module) clearConstHash() {
 		}
 	}
 	for i := usize(0); i < ConstHashSize; i++ {
-		m.ConstHash[i] = 0
+		m.constHash[i] = 0
 	}
 }
 
-// AddConstSlot appends a constant slot that AddConst never shares. A producer can
-// patch m.Consts[id] later (for example with a size known only after analysis)
-// without changing any other instruction that uses the same value.
-// It returns 0 when the constant table is full.
-func (m *Module) AddConstSlot(v i64) u32 {
+// AddConstSlot appends a private constant slot that AddConst never shares. A producer
+// can change it later with SetConstSlot (for example with a size known only after
+// analysis) without changing any other instruction that uses the same value.
+// ok is false when the constant table is full; the module then fails validation.
+func (m *Module) AddConstSlot(v i64) (u32, bool) {
 	if usize(m.ConstCount) >= MaxConsts {
-		return 0
+		m.constOverflow = true
+		return 0, false
 	}
 	id := m.ConstCount
 	m.ConstCount++
-	m.Consts[id] = v
-	return id
+	m.consts[id] = v
+	m.constPrivate[id/64] |= u64(1) << u64(id%64)
+	return id, true
+}
+
+// SetConstSlot changes a private slot from AddConstSlot. It refuses (false) any
+// other slot, because AddConst shares those with every use of the same value.
+func (m *Module) SetConstSlot(id u32, v i64) bool {
+	if id >= m.ConstCount || !m.IsConstPrivate(id) {
+		return false
+	}
+	m.consts[id] = v
+	return true
+}
+
+// Const returns the value of constant slot id (0 when id is out of range).
+func (m const *Module) Const(id u32) i64 {
+	if id >= m.ConstCount || usize(id) >= MaxConsts {
+		return 0
+	}
+	return m.consts[id]
+}
+
+// IsConstPrivate reports whether slot id came from AddConstSlot.
+func (m const *Module) IsConstPrivate(id u32) bool {
+	if usize(id) >= MaxConsts {
+		return false
+	}
+	return (m.constPrivate[id/64] & (u64(1) << u64(id%64))) != 0
+}
+
+// ConstOverflow reports whether AddConst or AddConstSlot found the table full.
+func (m const *Module) ConstOverflow() bool {
+	return m.constOverflow
+}
+
+// ConstTableConsistent checks the interning invariant: every slot that AddConst
+// registered in constHash still holds the value it was registered under, each
+// shared slot is registered exactly once, and no private slot is registered.
+func (m const *Module) ConstTableConsistent() bool {
+	mask := ConstHashSize - 1
+	var entries u32 = 0
+	for idx := usize(0); idx < ConstHashSize; idx++ {
+		e := m.constHash[idx]
+		if e == 0 {
+			continue
+		}
+		id := e - 1
+		if id >= m.ConstCount || m.IsConstPrivate(id) {
+			return false
+		}
+		entries++
+		// The probe for consts[id] must reach idx before an empty slot.
+		slot := hashConstI64(m.consts[id])
+		found := false
+		for step := usize(0); step < ConstHashSize; step++ {
+			j := (slot + step) & mask
+			if j == idx {
+				found = true
+				break
+			}
+			if m.constHash[j] == 0 {
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	var shared u32 = 0
+	for id := u32(0); id < m.ConstCount && usize(id) < MaxConsts; id++ {
+		if !m.IsConstPrivate(id) {
+			shared++
+		}
+	}
+	return entries == shared
+}
+
+func (m *Module) clearConstPrivate() {
+	words := (usize(m.ConstCount) + 63) / 64
+	for w := usize(0); w < words && w < MaxConsts/64; w++ {
+		m.constPrivate[w] = 0
+	}
 }
 
 func (m *Module) RebuildConstHash() {
 	for i := usize(0); i < ConstHashSize; i++ {
-		m.ConstHash[i] = 0
+		m.constHash[i] = 0
 	}
 	mask := ConstHashSize - 1
 	for id := u32(0); id < m.ConstCount && usize(id) < MaxConsts; id++ {
-		slot := hashConstI64(m.Consts[id])
+		if m.IsConstPrivate(id) {
+			continue
+		}
+		slot := hashConstI64(m.consts[id])
 		for step := usize(0); step < ConstHashSize; step++ {
 			idx := (slot + step) & mask
-			if m.ConstHash[idx] == 0 {
-				m.ConstHash[idx] = id + 1
+			if m.constHash[idx] == 0 {
+				m.constHash[idx] = id + 1
 				break
 			}
 		}
@@ -370,19 +465,20 @@ func (m *Module) AddConst(v i64) u32 {
 	slot := hashConstI64(v)
 	for step := usize(0); step < ConstHashSize; step++ {
 		idx := (slot + step) & mask
-		entry := m.ConstHash[idx]
+		entry := m.constHash[idx]
 		if entry == 0 {
 			if usize(m.ConstCount) >= MaxConsts {
+				m.constOverflow = true
 				return 0
 			}
 			id := m.ConstCount
 			m.ConstCount++
-			m.Consts[id] = v
-			m.ConstHash[idx] = id + 1
+			m.consts[id] = v
+			m.constHash[idx] = id + 1
 			return id
 		}
 		cid := entry - 1
-		if cid < m.ConstCount && m.Consts[cid] == v {
+		if cid < m.ConstCount && m.consts[cid] == v {
 			return cid
 		}
 	}
@@ -536,7 +632,9 @@ func (m *Module) BeginStreamFunc(fid u32) {
 	m.ValDefInst[0] = 0
 	m.ParamCount = 0
 	m.clearConstHash()
+	m.clearConstPrivate()
 	m.ConstCount = 0
+	m.constOverflow = false
 	m.FloatCount = 0
 	m.AllocCount = 1
 	m.Allocs[0] = AllocSite{}
@@ -731,7 +829,7 @@ func (m const *Module) Fingerprint() u64 {
 	h = HashMix64(h, u64(m.InstCount))
 	h = HashMix64(h, u64(m.ConstCount))
 	for ci := u32(0); ci < m.ConstCount; ci++ {
-		h = HashMix64(h, u64(m.Consts[ci]))
+		h = HashMix64(h, u64(m.consts[ci]))
 	}
 	for fi := u32(0); fi < m.FuncCount; fi++ {
 		fn := m.Funcs[fi]
