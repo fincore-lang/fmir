@@ -15,6 +15,7 @@ const (
 	VMMaxVals     usize = 4096
 	VMMaxRegions  usize = 32
 	VMMaxHeapObjs usize = 256
+	VMMaxSaved    usize = 65536
 
 	// Memory layout inside VMState.Mem:
 	//   [0x0000..0x00FF) : null guard page (deref = trap!)
@@ -43,6 +44,14 @@ type Frame struct {
 	StackMark  u32
 	RetDst     u32
 	ValBase    u32
+	SaveMark   u32 // VM.SaveTop before the call
+}
+
+// SavedVal keeps one value of an active function while a recursive call runs.
+type SavedVal struct {
+	Val u32
+	I   i64
+	F   f64
 }
 
 type Result struct {
@@ -70,10 +79,13 @@ type VM struct {
 	HeapObjs    [VMMaxHeapObjs]HeapObj
 	HeapCount   usize
 	GlobAddrs   [ir.MaxGlobals]u32
+	Saved       [VMMaxSaved]SavedVal
+	SaveTop     u32
 }
 
 func (vm *VM) Reset(m const *ir.Module) {
 	vm.FrameDepth = 0
+	vm.SaveTop = 0
 	vm.StackTop = VMStackBase
 	vm.RegionTop = VMRegionBase
 	vm.RegionDepth = 0
@@ -164,6 +176,45 @@ func (vm *VM) liveHeapCount() u32 {
 		}
 	}
 	return c
+}
+
+func (vm *VM) save(v u32) bool {
+	if usize(v) >= ir.MaxVals { return false }
+	if usize(vm.SaveTop) >= VMMaxSaved { return false }
+	vm.Saved[vm.SaveTop] = SavedVal{Val: v, I: vm.Vals[v], F: vm.FVal[v]}
+	vm.SaveTop++
+	return true
+}
+
+// saveActive keeps the values of `fid` when it already runs in an outer frame. ValueIDs are
+// unique in the module, not in a frame, so a recursive call would overwrite them.
+func (vm *VM) saveActive(m const *ir.Module, fid u32) bool {
+	active := false
+	for i := usize(0); i < vm.FrameDepth && i < VMMaxFrames; i++ {
+		if vm.Frames[i].FuncID == fid { active = true }
+	}
+	if !active { return true }
+	fn := m.Funcs[fid]
+	for k := u32(0); k < fn.ParamCount; k++ {
+		if !vm.save(m.ParamVals[fn.ParamStart+k]) { return false }
+	}
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			d := m.Insts[blk.InstStart+ii].Dst
+			if d != 0 && !vm.save(d) { return false }
+		}
+	}
+	return true
+}
+
+func (vm *VM) restoreTo(mark u32) {
+	for step := usize(0); step < VMMaxSaved && vm.SaveTop > mark; step++ {
+		vm.SaveTop--
+		sv := vm.Saved[vm.SaveTop]
+		vm.Vals[sv.Val] = sv.I
+		vm.FVal[sv.Val] = sv.F
+	}
 }
 
 // Run executes function `funcID` with integer `args` up to `maxSteps` fuel.
@@ -448,18 +499,31 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 				return Result{Trap: true, TrapCode: 5, Steps: step}
 			}
 			callee := m.Funcs[ins.A]
-			for k := u32(0); k < ins.C && k < callee.ParamCount; k++ {
-				pv := m.ParamVals[callee.ParamStart+k]
-				av := m.Args[ins.B+k]
-				vm.Vals[pv] = vm.Vals[av]
-				vm.FVal[pv] = vm.FVal[av]
+			mark := vm.SaveTop
+			if !vm.saveActive(m, ins.A) {
+				return Result{Trap: true, TrapCode: 5, Steps: step}
 			}
+			// Read all arguments before the first write: in a recursive call an argument
+			// can be a parameter of the same function.
+			argBase := vm.SaveTop
+			for k := u32(0); k < ins.C && k < callee.ParamCount; k++ {
+				if !vm.save(m.Args[ins.B+k]) {
+					return Result{Trap: true, TrapCode: 5, Steps: step}
+				}
+			}
+			for k := u32(0); k < ins.C && k < callee.ParamCount && argBase+k < vm.SaveTop; k++ {
+				pv := m.ParamVals[callee.ParamStart+k]
+				vm.Vals[pv] = vm.Saved[argBase+k].I
+				vm.FVal[pv] = vm.Saved[argBase+k].F
+			}
+			vm.SaveTop = argBase
 			vm.Frames[vm.FrameDepth] = Frame{
 				FuncID:    ins.A,
 				CurBlock:  callee.EntryBlock,
 				InstOff:   0,
 				StackMark: vm.StackTop,
 				RetDst:    ins.Dst,
+				SaveMark:  mark,
 			}
 			vm.FrameDepth++
 		} else if op == ir.OpReturn {
@@ -473,6 +537,7 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			}
 			retDst := fr.RetDst
 			vm.StackTop = fr.StackMark
+			vm.restoreTo(fr.SaveMark)
 			vm.FrameDepth--
 			if vm.FrameDepth == 0 {
 				return Result{

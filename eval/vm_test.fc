@@ -99,3 +99,25 @@ func TestEvalVMDetectsDoubleFreeAndUAF(t *testing.T) {
 		t.Error("expected EvalVM to trap on use-after-free load")
 	}
 }
+
+// f(a, b) = a == 0 ? b : f(a-1, a) + a. The value `a` is used after the recursive call, and
+// the arguments are parameters of the same function in another order.
+func TestEvalVMRecursionKeepsCallerValues(t *testing.T) {
+	m.Reset("rec", ir.LayoutX64())
+	ps := [2]u32{ir.TyI64, ir.TyI64}
+	f := m.AddFunc("f", ps[:], ir.TyI64)
+	b0 := m.AddBlock(f, ir.HintNone)
+	b1 := m.AddBlock(f, ir.HintNone)
+	b2 := m.AddBlock(f, ir.HintNone)
+	a := m.FuncParamVal(f, 0)
+	b := m.FuncParamVal(f, 1)
+	one := m.EmitConstInt(b0, ir.TyI64, 1)
+	m.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: a, B: b2, C: b1})
+	m.EmitRet(b1, b)
+	args := [2]u32{m.EmitBin(b2, ir.BinSub, ir.TyI64, a, one), a}
+	r := m.EmitCall(b2, f, args[:], ir.TyI64)
+	m.EmitRet(b2, m.EmitBin(b2, ir.BinAdd, ir.TyI64, r, a))
+	in := [2]i64{4, 100}
+	res := vm.Run(&m, f, in[:], 1000)
+	if !res.OK || res.IntVal != 4+3+2+1+1 { t.Error("recursion must keep the values of the caller") }
+}
