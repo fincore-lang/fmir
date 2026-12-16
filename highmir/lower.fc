@@ -37,6 +37,7 @@ type Lowering struct {
 	leaf  [maxLowLeaves]u32 // parts of structures and array values, see aggregate.fc
 	leafN u32
 	ret   u32 // where the current function writes a result with parts
+	argAt [MaxArgs]u32 // place in memory of a large argument, by its position in g.Args
 	Check Check // result of the validation; its messages explain a failure
 	Error string // failure after validation: a Low-MIR table is full
 	low   [MaxValues]u32
@@ -346,12 +347,14 @@ func (lw *Lowering) slots(g const *Graph, m *ir.Module, pl const *Plan, r u32, d
 		} else if n.Op == NAlloc {
 			arr := g.Types[g.TypeOf(n.Dst)]
 			ty := m.Types.InternArray(lowType(g, arr.Elem, lw.lay.Word), arr.Len)
-			site := m.AddAllocSite(lw.fid, ty, arr.Len)
-			if site == 0 || ty == ir.TyInvalid { lw.Error = "Low-MIR allocation or type table is full"; return false }
-			lw.slot[n.Dst] = lw.emit(m, ir.Inst{Op: ir.OpAlloca, TypeID: ty, A: site}, m.Types.InternPtr(ty, ir.AddrStack, true))
+			if ty == ir.TyInvalid { lw.Error = "Low-MIR allocation or type table is full"; return false }
+			lw.slot[n.Dst] = lw.emit(m, ir.Inst{Op: ir.OpAlloca, TypeID: ty}, m.Types.InternPtr(ty, ir.AddrStack, true))
 			lw.FrameObjects[lw.fid] += (arr.Len*SizeOf(arr.Elem, lw.lay.Word) + 7) & ^u32(7)
 		} else {
 			if n.Op == NCall && g.IsAggregate(g.TypeOf(n.Dst)) { lw.newSlot(g, m, n.Dst) }
+			for k := u32(0); k < n.ArgCount && n.Op == NCall; k++ {
+				if ty := g.TypeOf(g.Args[n.ArgStart+k]); g.IsAggregate(ty) && g.Leaves(ty) > byAddress { lw.argAt[n.ArgStart+k] = lw.area(g, m, ty) }
+			}
 			if !lw.objectSlots(m, pl, &n, id) { return false }
 		}
 		id = n.Next
@@ -524,15 +527,18 @@ func (lw *Lowering) call(g const *Graph, m *ir.Module, pl const *Plan, n const *
 		size := lw.num(m, i64(g.Types[g.TypeOf(g.Args[n.ArgStart+k])].Len))
 		lw.assertTrue(m, lw.cmp(m, ir.CmpULe, lw.wide(m, lw.low[g.Args[n.ArgStart+k+1]], TUsize), size), ir.AssertBounds, "more bytes than the array has")
 	}
-	start := m.ArgCount
-	var more u32 = 0
 	for k := u32(0); k < n.ArgCount; k++ {
 		x := g.Args[n.ArgStart+k]
-		ty := g.TypeOf(x)
-		if !g.IsAggregate(ty) { _ = m.AddArg(lw.low[x]); continue }
-		for j := u32(0); j < g.Leaves(ty); j++ { _ = m.AddArg(lw.leaf[lw.low[x]+j]) }
-		more += g.Leaves(ty) - 1
+		if ty := g.TypeOf(x); g.IsAggregate(ty) && g.Leaves(ty) > byAddress { lw.spill(g, m, ty, lw.low[x], lw.argAt[n.ArgStart+k]) }
 	}
+	var addr [64]u32
+	for k := u32(0); k < n.ArgCount && k < 64; k++ {
+		ty := g.TypeOf(g.Args[n.ArgStart+k])
+		if g.IsAggregate(ty) && g.Leaves(ty) > byAddress { addr[k] = lw.place(m, lw.argAt[n.ArgStart+k]) }
+	}
+	start := m.ArgCount
+	var more u32 = 0
+	for k := u32(0); k < n.ArgCount && k < 64; k++ { more += lw.argument(g, m, g.Args[n.ArgStart+k], addr[k]) - 1 }
 	if g.IsAggregate(g.TypeOf(n.Dst)) {
 		_ = m.AddArg(lw.place(m, lw.slot[n.Dst]))
 		_ = lw.emit(m, ir.Inst{Op: ir.OpCall, A: callee, B: start, C: n.ArgCount + more + 1}, ir.TyVoid)
@@ -774,7 +780,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 			if k < fn.ParamCount { ty = g.TypeOf(g.Param(f, k)) }
 			if g.IsAggregate(ty) {
 				if pl.Active { lw.Error = "a memory plan and structures in one graph have no translation yet"; return false }
-				if k == fn.ParamCount { words++ } else { words += g.Leaves(ty) }
+				if k == fn.ParamCount { words++ } else { words += g.words(ty) }
 				if words > 64 { lw.Error = "the parameters of a function have more than 64 parts"; return false }
 				continue
 			}
@@ -787,6 +793,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 		for k := u32(0); k < fn.ParamCount; k++ {
 			ty := g.TypeOf(g.Param(f, k))
 			if !g.IsAggregate(ty) { ptys[n] = lowType(g, ty, lw.lay.Word); n++; continue }
+			if g.words(ty) == 1 && g.Leaves(ty) > 1 { ptys[n] = ir.TyRawPtr; n++; continue }
 			for j := u32(0); j < g.Leaves(ty) && n < 64; j++ { ptys[n] = lowInt2(g.LeafType(ty, j), lw.lay.Word); n++ }
 		}
 		if g.IsAggregate(fn.Result) { ptys[n] = ir.TyRawPtr; n++ }
@@ -800,6 +807,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 			at, ok := lw.leaves(g.Leaves(ty))
 			if !ok { return false }
 			lw.low[p] = at
+			if g.words(ty) == 1 && g.Leaves(ty) > 1 { lw.leaf[at] = m.FuncParamVal(f, n); n++; continue } // the body loads the parts
 			for j := u32(0); j < g.Leaves(ty); j++ { lw.leaf[at+j] = m.FuncParamVal(f, n); n++ }
 		}
 	}
@@ -827,7 +835,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 		lw.ret = 0
 		if g.IsAggregate(fn.Result) {
 			var n u32 = 0
-			for k := u32(0); k < fn.ParamCount; k++ { n += g.Leaves(g.TypeOf(g.Param(f, k))) }
+			for k := u32(0); k < fn.ParamCount; k++ { n += g.words(g.TypeOf(g.Param(f, k))) }
 			lw.ret = m.FuncParamVal(f, n)
 		}
 		lw.token = 0
@@ -854,6 +862,11 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 		if !lw.slots(g, m, pl, fn.Body, MaxDepth) { return false }
 		for k := u32(0); k < fn.ParamCount; k++ {
 			p := g.Param(f, k)
+			if ty := g.TypeOf(p); g.IsAggregate(ty) && g.Leaves(ty) > byAddress {
+				x, ok := lw.fill(g, m, ty, lw.leaf[lw.low[p]])
+				if !ok { return false }
+				lw.low[p] = x
+			}
 			lw.enter(g, m, g.TypeOf(p), lw.low[p], "refined parameter")
 		}
 		if !lw.region(g, m, pl, f, fn.Body, 0, 0, MaxDepth) {

@@ -22,11 +22,11 @@ package highmir pure
 const (
 	MaxTypes    usize = 8192
 	MaxPreds    usize = 32768
-	MaxValues   usize = 131072
-	MaxNodes    usize = 131072
-	MaxRegions  usize = 65536
+	MaxValues   usize = 524288
+	MaxNodes    usize = 524288
+	MaxRegions  usize = 262144
 	MaxFuncs    usize = 2048
-	MaxArgs     usize = 131072
+	MaxArgs     usize = 524288
 	MaxNameBuf  usize = 131072
 	MaxArrayLen u32   = 1024
 	MaxDepth    u32   = 64 // nesting of regions and of predicates

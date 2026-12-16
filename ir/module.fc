@@ -5,12 +5,12 @@ package ir pure
 
 const (
 	MaxFuncs       usize = 4096
-	MaxBlocks      usize = 32768
-	MaxInsts       usize = 262144
-	MaxVals        usize = 262144
-	MaxArgs        usize = 262144
-	MaxConsts      usize = 32768
-	ConstHashSize  usize = 65536
+	MaxBlocks      usize = 131072
+	MaxInsts       usize = 1048576
+	MaxVals        usize = 1048576
+	MaxArgs        usize = 524288
+	MaxConsts      usize = 131072
+	ConstHashSize  usize = 262144
 	MaxFloatConsts usize = 4096
 	MaxGlobals     usize = 2048
 	MaxAllocs      usize = 1024

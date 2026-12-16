@@ -24,11 +24,12 @@ import (
 )
 
 const (
-	MaxLeaves   u32   = 256
-	MaxParts    u32   = 256 // of one structure
+	MaxLeaves   u32   = 4096
+	MaxParts    u32   = 4096 // of one structure
+	byAddress   u32   = 16 // an argument with more leaves goes through memory of the caller
 	maxNest     u32   = 16  // of types
-	InterpParts usize = 262144 // leaves of all values of one run
-	maxLowLeaves usize = 262144 // Low-MIR values in structures
+	InterpParts usize = 4194304 // leaves of all values of one run
+	maxLowLeaves usize = 4194304 // Low-MIR values in structures
 )
 
 // IsAggregate: the type is a structure or an array value.
@@ -136,8 +137,8 @@ func (g *Graph) WithElem(r u32, v u32, idx u32, x u32) u32 { return g.value(g.ad
 func (c *Check) wholeType(g const *Graph, ty u32, depth u32) bool decreases(depth) {
 	if depth == 0 { return c.fail(g, EType, 0, "a structure is nested too deep") }
 	t := g.Types[ty]
-	if t.Excl > MaxLeaves { return c.fail(g, EType, 0, "a structure or an array value has up to 256 scalar parts") }
-	if t.Kind == TKStruct && (t.Len > MaxParts || u64(t.Pred)+u64(t.Len) > u64(g.ArgCount)) { return c.fail(g, EType, 0, "a structure has up to 256 fields") }
+	if t.Excl > MaxLeaves { return c.fail(g, EType, 0, "a structure or an array value has up to 4096 scalar parts") }
+	if t.Kind == TKStruct && (t.Len > MaxParts || u64(t.Pred)+u64(t.Len) > u64(g.ArgCount)) { return c.fail(g, EType, 0, "a structure has up to 4096 fields") }
 	for k := u32(0); k < t.Len; k++ {
 		p := g.PartType(ty, k)
 		if g.IsAggregate(p) { if !c.wholeType(g, p, depth-1) { return false } } else if !isBoolOrInt(p) { return c.fail(g, EType, 0, "the parts of a structure are bool, integers, structures and arrays") }
@@ -281,10 +282,9 @@ func (lw *Lowering) area(g const *Graph, m *ir.Module, ty u32) u32 {
 	n := g.Leaves(ty)
 	if n == 0 { return 0 }
 	at := m.Types.InternArray(ir.TyI64, n)
-	site := m.AddAllocSite(lw.fid, at, n)
-	if site == 0 || at == ir.TyInvalid { lw.Error = "Low-MIR allocation or type table is full"; return 0 }
+	if at == ir.TyInvalid { lw.Error = "Low-MIR allocation or type table is full"; return 0 }
 	lw.FrameSlots[lw.fid] += n * 8
-	return lw.emit(m, ir.Inst{Op: ir.OpAlloca, TypeID: at, A: site}, m.Types.InternPtr(at, ir.AddrStack, true))
+	return lw.emit(m, ir.Inst{Op: ir.OpAlloca, TypeID: at}, m.Types.InternPtr(at, ir.AddrStack, true))
 }
 
 // place gives the address for a callee; a value without parts needs none.
@@ -307,6 +307,19 @@ func (lw *Lowering) fill(g const *Graph, m *ir.Module, ty u32, p u32) (u32, bool
 }
 
 func lowInt2(ty u32, word u32) u32 { if ty == TBool { return ir.TyBool }; return lowInt(ty, word) }
+
+// words is the number of Low-MIR parameters for a value of type `ty`.
+func (g const *Graph) words(ty u32) u32 { if g.IsAggregate(ty) && g.Leaves(ty) > byAddress { return 1 }; return g.Leaves(ty) }
+
+// argument adds the Low-MIR arguments for value `x`; `p` is its place in memory, if it needs one.
+func (lw *Lowering) argument(g const *Graph, m *ir.Module, x u32, p u32) u32 {
+	ty := g.TypeOf(x)
+	if !g.IsAggregate(ty) { _ = m.AddArg(lw.low[x]); return 1 }
+	n := g.Leaves(ty)
+	if n > byAddress { _ = m.AddArg(p); return 1 }
+	for j := u32(0); j < n; j++ { _ = m.AddArg(lw.leaf[lw.low[x]+j]) }
+	return n
+}
 
 // wholeNode translates one operation.
 func (lw *Lowering) wholeNode(g const *Graph, m *ir.Module, n const *Node) (u32, bool) {

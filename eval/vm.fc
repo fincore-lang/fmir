@@ -12,7 +12,7 @@ import (
 const (
 	VMMaxMem      usize = 2097152 // flat virtual memory
 	VMMaxFrames   usize = 256
-	VMTrace       usize = 262144
+	VMTrace       usize = 2097152
 	VMMaxVals     usize = 4096
 	VMMaxRegions  usize = 32
 	VMMaxHeapObjs usize = 256

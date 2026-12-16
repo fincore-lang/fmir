@@ -33,13 +33,13 @@ const (
 	sigBreak u8 = 3
 	sigStop  u8 = 4
 
-	InterpSlots usize = 65536
+	InterpSlots usize = 1048576
 	InterpMem   usize = 65536
 	InterpHeap  usize = 1048576 // bytes of all buffers of one run
 	InterpObjs  usize = 4096
 	InterpCells usize = 65536
 	FieldBytes  u64   = 8 // one field holds one reference
-	TraceWords  usize = 262144
+	TraceWords  usize = 2097152
 	InterpDepth u32   = 512 // calls and nested regions together
 )
 
