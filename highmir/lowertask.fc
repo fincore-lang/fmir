@@ -309,7 +309,7 @@ func (lw *Lowering) taskSlots(g const *Graph, m *ir.Module, n const *Node, id u3
 		if !g.isLocal(n.A, lw.fid) { lw.Error = "memory in a region of the caller has no translation yet"; return false }
 		if w.loopOf[n.A] != w.loop { lw.Error = "a buffer or a deferred call in a loop needs a region inside the loop"; return false }
 	}
-	if op == NRegionBuf { w.store[id] = lw.storage(m, ObjHeader+((n.Imm+7) & ^u32(7))) }
+	if op == NRegionBuf { w.store[id] = lw.storage(m, BufHeader+((n.Imm+7) & ^u32(7))) }
 	if op == NDefer {
 		if w.deferN >= 1024 { lw.Error = "too many deferred calls"; return false }
 		p := lw.control(m, 2)
@@ -446,9 +446,8 @@ func (lw *Lowering) taskNode(g const *Graph, m *ir.Module, f u32, n const *Node,
 	a := lw.low[n.A]
 	if op == NRegionBuf {
 		p := w.store[id]
-		_ = b.op(m, ir.Inst{Op: ir.OpZeroInit, A: b.ptr(m, p), B: ObjHeader + ((n.Imm + 7) & ^u32(7))}, ir.TyVoid)
-		b.set(m, p, 0, ir.TyU16, b.num(m, i64(n.Imm)))
-		b.set(m, p, 2, ir.TyU8, b.num(m, 1))
+		_ = b.op(m, ir.Inst{Op: ir.OpZeroInit, A: b.ptr(m, p), B: BufHeader + ((n.Imm + 7) & ^u32(7))}, ir.TyVoid)
+		b.set(m, p, 0, ir.TyI64, b.num(m, i64(n.Imm)))
 		return p, true
 	}
 	if op == NDefer {

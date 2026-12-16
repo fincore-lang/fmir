@@ -80,7 +80,7 @@ func TestExternFunctions(t *testing.T) {
 }
 
 func TestRejectsWrongExterns(t *testing.T) {
-	rejects(t, "extern @p(%0: ref) effects [Net]\n", highmir.EType, "only integers, bool")
+	rejects(t, "extern @p(%0: ptr(u8)) effects [Net]\n", highmir.EType, "only integers, bool")
 	rejects(t, "extern @p(%0: u8) effects [Net]\nfunc @f(%0: u8) -> u8 effects [Clock] {\n  call @p(%0)\n  ret %0\n}\n", highmir.EEffect, "Net")
 	rejects(t, "extern @p(%0: u8)\nfunc @f(%0: u8) -> u8 {\n  %1: u8 = call @p(%0)\n  ret %1\n}\n", highmir.EStructure, "not allowed")
 	rejects(t, "func @p(%0: u8) -> u8 {\n  ret %0\n}\nfunc @f(%0: u8) {\n  call @p(%0)\n  ret\n}\n", highmir.EStructure, "missing")

@@ -1,0 +1,442 @@
+// Lowering of objects, addresses, slices and texts (`highmir/lowermem.fc`), step 4 of the
+// memory model.
+//
+// An address is a number with the word of the target, and nothing else: an object has no
+// header. A slice is three values and a text two, see aggregate.fc. Every place in memory comes
+// from layout.fc, so a structure has the same bytes as in Go.
+//
+// An allocation gets its storage from the plan. Without a place in the plan it goes to the heap
+// of the program, if the target has one: one large global of zeros that only grows. The heap
+// ends with a check. Nothing in it is freed, so a program that runs for long needs a plan.
+package highmir pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+// DefaultHeap is a heap for a hosted target: memory that nothing touches costs nothing.
+const DefaultHeap u32 = 1073741824
+
+// far is an address that is a pointer of Low-MIR and a constant distance.
+type far struct {
+	p   u32
+	off u32
+	ty  u32
+}
+
+func (lw *Lowering) address(m *ir.Module, v u32) u32 { return lw.wide(m, v, TUsize) }
+func (lw *Lowering) pointer(m *ir.Module, v u32) u32 { return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastIntToPtr, A: lw.address(m, v)}, ir.TyRawPtr) }
+
+func (lw *Lowering) number(m *ir.Module, p u32) u32 { return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastPtrToInt, A: p}, ir.TyI64) }
+
+func (lw *Lowering) notNil(m *ir.Module, v u32) {
+	lw.assertTrue(m, lw.cmp(m, ir.CmpNe, lw.address(m, v), lw.num(m, 0)), ir.AssertNotNull, "use of nil")
+}
+
+func (lw *Lowering) bound(m *ir.Module, op u8, a u32, b u32, why string) { lw.assertTrue(m, lw.cmp(m, op, a, b), ir.AssertBounds, why) }
+
+func (lw *Lowering) idx(g const *Graph, m *ir.Module, v u32) u32 { return lw.wide(m, lw.low[v], g.Erase(g.TypeOf(v))) }
+
+// walk follows the path of node `n` from step `from` on. It checks every index.
+func (lw *Lowering) walk(g const *Graph, m *ir.Module, n const *Node, from u32, at far) far {
+	for k := from; k < n.ArgCount; k++ {
+		step := g.Args[n.ArgStart+k]
+		at.ty = g.Unfold(at.ty)
+		if i, known := g.indexOf(step); known && i < u64(g.Types[at.ty].Len) {
+			at.off += u32(g.PlaceOfPart(at.ty, u32(i), lw.lay))
+			at.ty = g.PartType(at.ty, u32(i))
+			continue
+		}
+		i := lw.idx(g, m, step)
+		lw.bound(m, ir.CmpULt, i, lw.num(m, i64(g.Types[at.ty].Len)), "array index out of bounds")
+		at.ty = g.Types[at.ty].Elem
+		at.p = lw.emit(m, ir.Inst{Op: ir.OpIndexAddr, A: at.p, B: i, C: u32(g.SizeIn(at.ty, lw.lay))}, ir.TyRawPtr)
+	}
+	at.ty = g.Unfold(at.ty)
+	return at
+}
+
+// loadFar and storeFar move a value of type at.ty.
+func (lw *Lowering) loadFar(g const *Graph, m *ir.Module, at far) (u32, bool) {
+	if !g.IsAggregate(at.ty) { return lw.emit(m, ir.Inst{Op: ir.OpLoad, A: at.p, B: at.off}, lowType(g, at.ty, lw.lay.Word)), true }
+	n := g.Leaves(at.ty)
+	to, ok := lw.leaves(n)
+	if !ok { return 0, false }
+	for k := u32(0); k < n; k++ { lw.leaf[to+k] = lw.emit(m, ir.Inst{Op: ir.OpLoad, A: at.p, B: at.off + u32(g.PlaceOfLeaf(at.ty, k, lw.lay))}, lowType(g, g.LeafType(at.ty, k), lw.lay.Word)) }
+	return to, true
+}
+
+func (lw *Lowering) storeFar(g const *Graph, m *ir.Module, pl const *Plan, at far, v u32) {
+	// The old addresses lose an owner, but only after the new ones are in their place.
+	old := m.ArgCount
+	count := u32(0)
+	if pl.PoolBytes > 0 && g.HasPointer(at.ty) {
+		var keep [MaxLeaves]u32
+		for k := u32(0); k < g.Leaves(at.ty) && count < MaxLeaves; k++ {
+			if g.isPtr(g.leafOf(at.ty, k)) { keep[count] = lw.address(m, lw.emit(m, ir.Inst{Op: ir.OpLoad, A: at.p, B: at.off + g.placeIn(at.ty, k, lw.lay)}, lowInt(TUsize, lw.lay.Word))); count++ }
+		}
+		for k := u32(0); k < count; k++ { _ = m.AddArg(keep[k]) } // only a place to keep them
+	}
+	for k := u32(0); k < g.Leaves(at.ty); k++ {
+		x := v
+		if g.IsAggregate(at.ty) { x = lw.leaf[v+k] }
+		_ = lw.emit(m, ir.Inst{Op: ir.OpStore, TypeID: lowType(g, g.leafOf(at.ty, k), lw.lay.Word), A: at.p, B: x, C: at.off + g.placeIn(at.ty, k, lw.lay)}, ir.TyVoid)
+	}
+	b := lw.at(m)
+	for k := u32(0); k < count; k++ { b.call(m, lw.fnDrop, m.Args[old+k]) }
+}
+
+// leafOf and placeIn also accept a scalar.
+func (g const *Graph) leafOf(ty u32, k u32) u32 { if g.IsAggregate(ty) { return g.LeafType(ty, k) }; return g.Erase(ty) }
+func (g const *Graph) placeIn(ty u32, k u32, lay Layout) u32 { if g.IsAggregate(ty) { return u32(g.PlaceOfLeaf(ty, k, lay)) }; return 0 }
+
+// Variables of the program: one area of the module, each with its own place.
+
+func (lw *Lowering) placeStatics(g const *Graph, m *ir.Module) bool {
+	var n u64 = 0
+	for v := u32(0); v < g.StaticCount; v++ {
+		n = roundUp(n, 8)
+		if n > 0x7FFFFFFF { lw.Error = "the variables of the program are too large"; return false }
+		lw.staticAt[v] = u32(n)
+		n += g.SizeIn(g.Statics[v].Type, lw.lay)
+	}
+	if g.StaticCount == 0 { return true }
+	lw.statics = lw.global(m, "fmir.statics", n)
+	return len(lw.Error) == 0
+}
+
+// global adds a global of zeros with `bytes` bytes.
+func (lw *Lowering) global(m *ir.Module, name string, bytes u64) u32 {
+	words := u32((bytes + 7) / 8)
+	if words == 0 { words = 1 }
+	ty := m.Types.InternArray(ir.TyI64, words)
+	if ty == ir.TyInvalid { lw.Error = "Low-MIR type table is full"; return 0 }
+	return m.AddGlobal(name, ty, ir.AddrGeneric, true, false)
+}
+
+func (lw *Lowering) staticFar(g const *Graph, m *ir.Module, n const *Node) far {
+	p := lw.emit(m, ir.Inst{Op: ir.OpAddrGlobal, A: lw.statics}, ir.TyRawPtr)
+	return lw.walk(g, m, n, 0, far{p: p, off: lw.staticAt[n.Imm], ty: g.Statics[n.Imm].Type})
+}
+
+func (lw *Lowering) static(g const *Graph, m *ir.Module, pl const *Plan, n const *Node) (u32, bool) {
+	at := lw.staticFar(g, m, n)
+	if n.Op == NVarSet { lw.storeFar(g, m, pl, at, lw.low[n.A]); return 0, true }
+	return lw.loadFar(g, m, at)
+}
+
+// Allocation
+
+// allocate returns the address of `bytes` bytes of zeros. `bytes` is an i64 that was checked
+// against the largest size.
+func (lw *Lowering) allocate(m *ir.Module, pl const *Plan, id u32, bytes u32) u32 {
+	b := lw.at(m)
+	var k u32 = 0
+	if pl.Active { k = pl.OfNode[id] }
+	if k == 0 || pl.Sites[k-1].Place == PlaceHeap {
+		if lw.HeapBytes == 0 || (pl.Active && k == 0) { return 0 }
+		if lw.fnHeap == 0 { return 0 }
+		start := m.ArgCount
+		_ = m.AddArg(bytes)
+		return b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: lw.fnHeap, B: start, C: 1}, ir.TyI64)
+	}
+	s := pl.Sites[k-1]
+	if s.Stride == 0 { return 0 }
+	b.must(m, m.EmitCmp(b.block, ir.CmpULe, bytes, b.num(m, i64(s.Stride))), ir.AssertNoOverflow, "the object is larger than its slot")
+	var p u32 = 0
+	if s.Place == PlaceFrame || s.Place == PlaceCaller {
+		p = lw.sites[k-1]
+		if s.Place == PlaceFrame && s.Slots > 1 {
+			i := b.take(m, lw.count[k-1])
+			b.must(m, m.EmitCmp(b.block, ir.CmpULt, i, b.num(m, i64(s.Slots))), ir.AssertBounds, "more objects than slots")
+			b.put(m, lw.count[k-1], b.bin(m, ir.BinAdd, i, b.num(m, 1)))
+			p = b.bin(m, ir.BinAdd, p, b.bin(m, ir.BinMul, i, b.num(m, i64(s.Stride))))
+		}
+	} else if s.Place == PlaceArena {
+		// In a callee the token is 0: the region belongs to a caller.
+		token := lw.token
+		if token == 0 { token = b.num(m, 0) }
+		whole := b.bin(m, ir.BinAnd, b.bin(m, ir.BinAdd, bytes, b.num(m, 7)), b.num(m, -8))
+		q := b.op(m, ir.Inst{Op: ir.OpRegionAlloc, A: token, B: whole}, ir.TyRawPtr)
+		return b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastPtrToInt, A: q}, ir.TyI64)
+	} else {
+		// The first owner. A pool for unique objects has a mark that no counter reaches.
+		first := i64(1)
+		if s.Place == PlaceUnique { first = uniqueMark + 1 }
+		start := m.ArgCount
+		_ = m.AddArg(b.num(m, i64(s.Pool)))
+		_ = m.AddArg(b.num(m, i64(s.Stride)))
+		_ = m.AddArg(b.num(m, i64(s.Slots)))
+		_ = m.AddArg(b.num(m, first))
+		p = b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: lw.fnTake, B: start, C: 4}, ir.TyI64)
+	}
+	_ = b.op(m, ir.Inst{Op: ir.OpZeroInit, A: b.ptr(m, p), B: s.Stride}, ir.TyVoid)
+	return p
+}
+
+// emitHeap adds heap(bytes) -> address.
+func (lw *Lowering) emitHeap(m *ir.Module) bool {
+	heap := lw.global(m, "fmir.heap", u64(lw.HeapBytes))
+	if len(lw.Error) > 0 { return false }
+	tys := [1]u32{ir.TyI64}
+	f := m.AddFunc("fmir.heap.take", tys[:], ir.TyI64)
+	var b build
+	b.fid = f
+	b.block = m.AddBlock(f, ir.HintNone)
+	room := b.num(m, i64(lw.HeapBytes & ^u32(7)) - 16)
+	want := m.FuncParamVal(f, 0)
+	b.must(m, m.EmitCmp(b.block, ir.CmpULe, want, room), ir.AssertNoOverflow, "the heap is full")
+	// Two objects never have one address, also when they are empty.
+	size := b.bin(m, ir.BinAnd, b.bin(m, ir.BinAdd, want, b.num(m, 15)), b.num(m, -8))
+	at := b.pools(m, heap)
+	used := b.get(m, at, 0, ir.TyI64)
+	b.must(m, m.EmitCmp(b.block, ir.CmpULe, size, b.bin(m, ir.BinSub, b.bin(m, ir.BinAdd, room, b.num(m, 8)), used)), ir.AssertNoOverflow, "the heap is full")
+	b.set(m, at, 0, ir.TyI64, b.bin(m, ir.BinAdd, used, size))
+	m.EmitRet(b.block, b.bin(m, ir.BinAdd, b.bin(m, ir.BinAdd, at, b.num(m, 8)), used))
+	lw.fnHeap = f
+	return m.FuncCount > f
+}
+
+// emitMove adds move(to, from, bytes) for areas that can overlap.
+func (lw *Lowering) emitMove(m *ir.Module) {
+	tys := [3]u32{ir.TyI64, ir.TyI64, ir.TyI64}
+	f := m.AddFunc("fmir.move", tys[:], ir.TyVoid)
+	var b build
+	b.fid = f
+	b.block = m.AddBlock(f, ir.HintNone)
+	to := m.FuncParamVal(f, 0)
+	from := m.FuncParamVal(f, 1)
+	n := m.FuncParamVal(f, 2)
+	pty := m.Types.InternPtr(ir.TyI64, ir.AddrStack, true)
+	i := b.op(m, ir.Inst{Op: ir.OpAlloca, TypeID: ir.TyI64}, pty)
+	// Words, if everything is a multiple of 8.
+	rest := b.bin(m, ir.BinAnd, b.bin(m, ir.BinOr, b.bin(m, ir.BinOr, to, from), n), b.num(m, 7))
+	up := m.AddBlock(f, ir.HintNone)
+	down := m.AddBlock(f, ir.HintNone)
+	out := m.AddBlock(f, ir.HintNone)
+	b.fork(m, m.EmitCmp(b.block, ir.CmpULe, to, from), up, down)
+	for side := u32(0); side < 2; side++ {
+		words := m.AddBlock(f, ir.HintNone)
+		bytes := m.AddBlock(f, ir.HintNone)
+		b.block = up
+		if side == 1 { b.block = down }
+		if side == 0 { b.put(m, i, b.num(m, 0)) } else { b.put(m, i, n) }
+		b.fork(m, b.isZero(m, rest), words, bytes)
+		for wide := u32(0); wide < 2; wide++ {
+			step := i64(1)
+			ty := ir.TyU8
+			b.block = bytes
+			if wide == 1 { step = 8; ty = ir.TyI64; b.block = words }
+			head := m.AddBlock(f, ir.HintLoopHeader)
+			body := m.AddBlock(f, ir.HintNone)
+			b.jump(m, head)
+			b.block = head
+			k := b.take(m, i)
+			if side == 0 { b.fork(m, m.EmitCmp(b.block, ir.CmpULt, k, n), body, out) } else { b.fork(m, b.isZero(m, k), out, body) }
+			b.block = body
+			at := k
+			if side == 1 { at = b.bin(m, ir.BinSub, k, b.num(m, step)) }
+			x := b.op(m, ir.Inst{Op: ir.OpLoad, A: b.ptr(m, b.bin(m, ir.BinAdd, from, at))}, ty)
+			_ = b.op(m, ir.Inst{Op: ir.OpStore, TypeID: ty, A: b.ptr(m, b.bin(m, ir.BinAdd, to, at)), B: x}, ir.TyVoid)
+			if side == 0 { b.put(m, i, b.bin(m, ir.BinAdd, k, b.num(m, step))) } else { b.put(m, i, at) }
+			b.jump(m, head)
+		}
+	}
+	b.block = out
+	b.done(m)
+	lw.fnMove = f
+}
+
+func (lw *Lowering) move(m *ir.Module, to u32, from u32, n u32) {
+	start := m.ArgCount
+	_ = m.AddArg(to)
+	_ = m.AddArg(from)
+	_ = m.AddArg(n)
+	_ = lw.emit(m, ir.Inst{Op: ir.OpCall, A: lw.fnMove, B: start, C: 3}, ir.TyVoid)
+}
+
+// prepareMemory adds the functions that the graph needs.
+func (lw *Lowering) prepareMemory(g const *Graph, m *ir.Module, pl const *Plan) bool {
+	lw.fnHeap = 0
+	lw.fnMove = 0
+	heap := false
+	move := false
+	for id := u32(1); id < g.NodeCount; id++ {
+		op := g.Nodes[id].Op
+		if op == NCopy || op == NConcat || op == NStrOf || op == NBytesOf { move = true }
+		if allocates(op) && (!pl.Active || pl.SiteOf(id).Place == PlaceHeap) { heap = true }
+	}
+	if move { lw.emitMove(m) }
+	return !heap || lw.HeapBytes == 0 || lw.emitHeap(m)
+}
+
+func allocates(op u8) bool { return op == NNew || op == NNewSlice || op == NConcat || op == NStrOf || op == NBytesOf }
+
+// Allocates is for other packages: the operation makes a new object.
+func Allocates(op u8) bool { return allocates(op) }
+
+// pack makes the leaves of a slice or a text from numbers of 64 bits.
+func (lw *Lowering) pack(m *ir.Module, p u32, n u32, room u32, parts u32) (u32, bool) {
+	at, ok := lw.leaves(parts)
+	if !ok { return 0, false }
+	lw.leaf[at] = lw.narrow(m, p, TUsize)
+	lw.leaf[at+1] = lw.narrow(m, n, TUsize)
+	if parts == 3 { lw.leaf[at+2] = lw.narrow(m, room, TUsize) }
+	return at, true
+}
+
+const noPlace = "an allocation has no place: this target has no heap, and the plan does not have it"
+
+// memory translates the operations of memory.fc.
+func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const *Node, id u32) (u32, bool) {
+	op := n.Op
+	a := lw.low[n.A]
+	dst := g.TypeOf(n.Dst)
+	most := lw.num(m, i64(Greatest(TIsize, lw.lay.Word)))
+	if op == NNil { return m.EmitConstInt(lw.block, lowInt(TUsize, lw.lay.Word), 0), true }
+	if op == NNew {
+		p := lw.allocate(m, pl, id, lw.num(m, i64(g.SizeIn(g.Types[dst].Elem, lw.lay))))
+		if p == 0 { lw.Error = noPlace; return 0, false }
+		return lw.narrow(m, p, TUsize), true
+	}
+	if op == NNewSlice {
+		each := g.SizeIn(g.Types[dst].Elem, lw.lay)
+		count := lw.address(m, a)
+		room := lw.address(m, lw.low[n.B])
+		lw.bound(m, ir.CmpULe, count, room, "the length is above the capacity")
+		if each > 0 { lw.assertTrue(m, lw.cmp(m, ir.CmpULe, room, lw.num(m, i64(Greatest(TIsize, lw.lay.Word)/each))), ir.AssertNoOverflow, "size of a slice") }
+		p := lw.allocate(m, pl, id, lw.bin(m, ir.BinMul, room, lw.num(m, i64(each))))
+		if p == 0 { lw.Error = noPlace; return 0, false }
+		return lw.pack(m, p, count, room, 3)
+	}
+	if op == NLoad || op == NStore {
+		lw.notNil(m, a)
+		at := far{p: lw.pointer(m, a), ty: g.Unfold(g.Types[g.TypeOf(n.A)].Elem)}
+		if op == NLoad { return lw.loadFar(g, m, at) }
+		lw.storeFar(g, m, pl, at, lw.low[n.B])
+		return 0, true
+	}
+	if op == NAddr || op == NVarAddr {
+		var at far
+		if op == NVarAddr { at = lw.staticFar(g, m, n) } else {
+			ty := g.TypeOf(n.A)
+			elem := g.Types[ty].Elem
+			if g.KindOf(ty) == TKPtr {
+				lw.notNil(m, a)
+				at = lw.walk(g, m, n, 0, far{p: lw.pointer(m, a), ty: elem})
+			} else {
+				i := lw.idx(g, m, g.Args[n.ArgStart])
+				lw.bound(m, ir.CmpULt, i, lw.address(m, lw.leaf[a+1]), "slice index out of bounds")
+				p := lw.emit(m, ir.Inst{Op: ir.OpIndexAddr, A: lw.pointer(m, lw.leaf[a]), B: i, C: u32(g.SizeIn(elem, lw.lay))}, ir.TyRawPtr)
+				at = lw.walk(g, m, n, 1, far{p: p, ty: elem})
+			}
+		}
+		if at.off > 0 { at.p = lw.emit(m, ir.Inst{Op: ir.OpFieldAddr, A: at.p, B: at.off}, ir.TyRawPtr) }
+		return lw.narrow(m, lw.number(m, at.p), TUsize), true
+	}
+	if op == NSlice { return lw.cut(g, m, n) }
+	if op == NText {
+		if n.High == 0 { return lw.pack(m, lw.num(m, 0), lw.num(m, 0), 0, 2) }
+		s := lw.emit(m, ir.Inst{Op: ir.OpConstBytes, A: m.Strings.InternStr(string(g.TextOf(n)))}, ir.TyStr)
+		p := lw.emit(m, ir.Inst{Op: ir.OpFatData, A: s}, ir.TyRawPtr)
+		return lw.pack(m, lw.number(m, p), lw.num(m, i64(n.High)), 0, 2)
+	}
+	if op == NCopy {
+		elem := g.Unfold(g.Types[g.TypeOf(n.A)].Elem)
+		if pl.PoolBytes > 0 && g.HasPointer(elem) { lw.Error = "a copy of addresses has no translation with pools"; return 0, false }
+		x := lw.low[n.B]
+		to := lw.address(m, lw.leaf[a+1])
+		from := lw.address(m, lw.leaf[x+1])
+		count := lw.choose(m, lw.cmp(m, ir.CmpULt, to, from), to, from)
+		lw.move(m, lw.address(m, lw.leaf[a]), lw.address(m, lw.leaf[x]), lw.bin(m, ir.BinMul, count, lw.num(m, i64(g.SizeIn(elem, lw.lay)))))
+		return lw.narrow(m, count, TUsize), true
+	}
+	if op == NConcat || op == NStrOf || op == NBytesOf {
+		var all u32 = lw.num(m, 0)
+		if op == NConcat {
+			for k := u32(0); k < n.ArgCount; k++ {
+				all = lw.bin(m, ir.BinAdd, all, lw.address(m, lw.leaf[lw.low[g.Args[n.ArgStart+k]]+1]))
+				lw.assertTrue(m, lw.cmp(m, ir.CmpULe, all, most), ir.AssertNoOverflow, "size of a text")
+			}
+		} else { all = lw.address(m, lw.leaf[a+1]) }
+		p := lw.allocate(m, pl, id, all)
+		if p == 0 { lw.Error = noPlace; return 0, false }
+		if op != NConcat { lw.move(m, p, lw.address(m, lw.leaf[a]), all) } else {
+			to := p
+			for k := u32(0); k < n.ArgCount; k++ {
+				x := lw.low[g.Args[n.ArgStart+k]]
+				size := lw.address(m, lw.leaf[x+1])
+				lw.move(m, to, lw.address(m, lw.leaf[x]), size)
+				to = lw.bin(m, ir.BinAdd, to, size)
+			}
+		}
+		return lw.pack(m, p, all, all, g.Leaves(dst))
+	}
+	// Package unsafe
+	if op == NCast || op == NPtrInt || op == NIntPtr { return a, true }
+	if op == NStrData { return lw.leaf[a], true }
+	b := lw.address(m, lw.low[n.B])
+	if op == NPtrAdd { return lw.narrow(m, lw.bin(m, ir.BinAdd, lw.address(m, a), b), TUsize), true }
+	none := lw.cmp(m, ir.CmpEq, b, lw.num(m, 0))
+	lw.assertTrue(m, lw.both(m, ir.BinOr, none, lw.cmp(m, ir.CmpNe, lw.address(m, a), lw.num(m, 0))), ir.AssertNotNull, "use of nil")
+	return lw.pack(m, lw.address(m, a), b, b, g.Leaves(dst))
+}
+
+func (lw *Lowering) cut(g const *Graph, m *ir.Module, n const *Node) (u32, bool) {
+	a := lw.low[n.A]
+	ty := g.TypeOf(n.A)
+	lo := lw.idx(g, m, g.Args[n.ArgStart])
+	hi := lw.idx(g, m, g.Args[n.ArgStart+1])
+	max := hi
+	var p u32 = 0
+	var end u32 = 0
+	var elem u32 = TU8
+	if g.KindOf(ty) == TKPtr {
+		lw.notNil(m, a)
+		whole := g.Unfold(g.Types[ty].Elem)
+		elem = g.Types[whole].Elem
+		p = lw.address(m, a)
+		end = lw.num(m, i64(g.Types[whole].Len))
+	} else {
+		elem = g.Types[ty].Elem
+		p = lw.address(m, lw.leaf[a])
+		end = lw.address(m, lw.leaf[a+g.Leaves(ty)-1])
+	}
+	if n.ArgCount == 3 { max = lw.idx(g, m, g.Args[n.ArgStart+2]) }
+	lw.bound(m, ir.CmpULe, lo, hi, "slice bounds out of order")
+	if n.ArgCount == 3 { lw.bound(m, ir.CmpULe, hi, max, "slice bounds out of order") }
+	lw.bound(m, ir.CmpULe, max, end, "slice out of bounds")
+	room := lw.bin(m, ir.BinSub, max, lo)
+	moved := lw.bin(m, ir.BinAdd, p, lw.bin(m, ir.BinMul, lo, lw.num(m, i64(g.SizeIn(elem, lw.lay)))))
+	q := lw.choose(m, lw.cmp(m, ir.CmpNe, room, lw.num(m, 0)), moved, p) // an empty rest stays inside the object
+	return lw.pack(m, q, lw.bin(m, ir.BinSub, hi, lo), room, g.Leaves(g.TypeOf(n.Dst)))
+}
+
+// regionBuf translates read and write of a buffer of a region. Its first word is its length.
+func (lw *Lowering) regionBuf(g const *Graph, m *ir.Module, n const *Node) u32 {
+	b := lw.at(m)
+	p := lw.low[n.A]
+	i := lw.idx(g, m, n.B)
+	b.must(m, m.EmitCmp(b.block, ir.CmpULt, i, b.get(m, p, 0, ir.TyI64)), ir.AssertBounds, "buffer index out of bounds")
+	elem := b.ptr(m, b.bin(m, ir.BinAdd, p, i))
+	if n.Op == NRead { return b.op(m, ir.Inst{Op: ir.OpLoad, A: elem, B: BufHeader}, ir.TyU8) }
+	_ = b.op(m, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: elem, B: lw.low[n.C], C: BufHeader}, ir.TyVoid)
+	return 0
+}
+
+// events emits the retain and drop calls of one list, one for each address in the value.
+func (lw *Lowering) events(g const *Graph, m *ir.Module, head u32) {
+	for k := usize(0); k < maxEvents && head != 0; k++ {
+		e := lw.own.Events[head]
+		ty := g.TypeOf(e.Val)
+		for i := u32(0); i < g.Leaves(ty); i++ {
+			if !g.isPtr(g.leafOf(ty, i)) { continue }
+			x := lw.low[e.Val]
+			if g.IsAggregate(ty) { x = lw.leaf[x+i] }
+			x = lw.address(m, x)
+			b := lw.at(m)
+			if e.Retain { b.call(m, lw.fnRetain, x) } else { b.call(m, lw.fnDrop, x) }
+		}
+		head = e.Next
+	}
+}

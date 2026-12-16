@@ -27,7 +27,8 @@ const (
 	MaxRegions  usize = 262144
 	MaxFuncs    usize = 2048
 	MaxArgs     usize = 524288
-	MaxNameBuf  usize = 131072
+	MaxNameBuf  usize = 262144
+	MaxTextBuf  usize = 4194304
 	MaxArrayLen u32   = 1024
 	MaxDepth    u32   = 64 // nesting of regions and of predicates
 
@@ -35,7 +36,7 @@ const (
 	TNone u32 = 0
 	TU8   u32 = 1
 	TBool u32 = 2
-	TRef  u32 = 3 // reference to an object, or nil
+	TStr  u32 = 3 // text: the bytes never change; see memory.fc
 	TI8   u32 = 4
 	TU16  u32 = 5
 	TI16  u32 = 6
@@ -48,14 +49,15 @@ const (
 	TIsize u32 = 13
 	TF32   u32 = 14 // numbers with a fraction, see float.fc
 	TF64   u32 = 15
-	firstType u32 = 16 // of the types that a graph adds
+	TPtrU8 u32 = 16 // ptr(u8)
+	firstType u32 = 17 // of the types that a graph adds
 
 	TKNone    u8 = 0
 	TKU8      u8 = 1
 	TKBool    u8 = 2
 	TKArray   u8 = 3 // [Len]Elem
 	TKRefined u8 = 4 // {v: Elem | Pred(v)}
-	TKRef     u8 = 5
+	TKStr     u8 = 5
 	TKFn      u8 = 6 // function value: result Elem, Len parameter types at Args[Pred..]
 	TKRel     u8 = 7 // finite relation with Len columns
 
@@ -77,6 +79,10 @@ const (
 	TKVec     u8 = 27 // Len values of type Elem
 	TKF32     u8 = 28
 	TKF64     u8 = 29
+	// Memory, see memory.fc. Elem = type of the object behind the address.
+	TKPtr     u8 = 30
+	TKSlice   u8 = 31 // Pred = type of its address
+	TKNamed   u8 = 32 // Elem = the type; Pred and Len = its name
 	tkSuspOf    u8 = 65 // only in canonical bytes: TKSusp with other types than u8
 	tkFnWithout u8 = 64 // only in canonical bytes: TKFn with excluded effects
 
@@ -118,17 +124,16 @@ const (
 	NYield  u8 = 18 // result A of the enclosing branch (0 = no result)
 	NRet    u8 = 19 // result A of the function
 
-	// Objects. A buffer holds bytes and is used with NRead and NWrite. An object holds
-	// references in numbered fields. Both are zeroed. The graph does not say where an object
-	// lives or when its memory is free; that is the result of an analysis.
-	NNil         u8 = 20
-	NNewBuf      u8 = 21 // Dst = new buffer of A * Imm bytes; a size over 32 bits traps
-	NNewObj      u8 = 22 // Dst = new object with Imm fields
-	NSlice       u8 = 23 // Dst = reference into buffer A at offset B; it keeps all of A alive
-	NLoad        u8 = 24 // Dst = field Imm of object A
-	NStore       u8 = 25 // field Imm of object A = B
-	NGlobalLoad  u8 = 26 // Dst = global cell Imm
-	NGlobalStore u8 = 27 // global cell Imm = A
+	// Memory, see memory.fc. The graph does not say where an object lives or when its memory is
+	// free; that is the result of an analysis.
+	NNil      u8 = 20
+	NNew      u8 = 21 // Dst = address of a new object with zeros
+	NNewSlice u8 = 22 // Dst = slice of B new elements with length A
+	NSlice    u8 = 23 // Dst = A[lo:hi:max], Args = lo, hi and, for a slice, max
+	NLoad     u8 = 24 // Dst = the object at A
+	NStore    u8 = 25 // the object at A = B
+	NAddr     u8 = 26 // Dst = address of the part Args of the object at A, or of element Args[0]
+	NVarAddr  u8 = 27 // Dst = address of the part Args of variable Imm
 	NFuncRef     u8 = 28 // Dst = the function Callee
 	NCallInd     u8 = 29 // Dst = A(Args...)
 	NRem         u8 = 30 // Dst = A % B; B == 0 traps
@@ -197,14 +202,27 @@ const (
 	NVarGet u8 = 75
 	NVarSet u8 = 76 // the part = A
 
+	NText    u8 = 77 // Dst = text of High bytes at Imm in Graph.Texts
+	NCopy    u8 = 78 // copy from B to A, Dst = number of elements
+	NConcat  u8 = 79 // Dst = new text with the bytes of Args
+	NStrOf   u8 = 80 // Dst = new text with the bytes of slice A
+	NBytesOf u8 = 81 // Dst = new slice with the bytes of text A
+
+	// The operations of package unsafe. Nothing is proven about what they reach.
+	NCast    u8 = 82 // Dst = address A with another type
+	NPtrInt  u8 = 83 // Dst = address A as a number
+	NIntPtr  u8 = 84 // Dst = number A as an address without a type
+	NPtrAdd  u8 = 85 // Dst = address A + B bytes
+	NRawSlice u8 = 86 // Dst = slice of B elements at address A
+	NRawStr  u8 = 87 // Dst = text of B bytes at address A
+	NStrData u8 = 88 // Dst = address of the bytes of text A
+
 	MaxTasks     u32   = 255
 	MaxRules     usize = 1024
 	MaxAtoms     usize = 4096
 	MaxArity     u32   = 4
 	MaxRuleVars  u32   = 12
 	MaxDerived   u32   = 8
-	MaxGlobals   u32   = 64
-	MaxFields    u32   = 64
 
 	// Terms of a Datalog atom
 	DVar  u8 = 1 // variable Val of the rule
@@ -319,6 +337,8 @@ type Graph struct {
 	AtomCount   u32
 	Statics     [MaxStatics]Static
 	StaticCount u32
+	Texts       [MaxTextBuf]byte // the bytes of all NText
+	TextLen     u32
 	Names       [MaxNameBuf]byte
 	NameLen     u32
 	Full        bool // a table is full; the graph is not complete
@@ -328,7 +348,8 @@ func (g *Graph) Reset() {
 	g.Types[0] = Type{}
 	g.Types[TU8] = Type{Kind: TKU8}
 	g.Types[TBool] = Type{Kind: TKBool}
-	g.Types[TRef] = Type{Kind: TKRef}
+	g.Types[TStr] = Type{Kind: TKStr, Elem: TU8, Len: 2, Excl: 2, Pred: TPtrU8}
+	g.Types[TPtrU8] = Type{Kind: TKPtr, Elem: TU8}
 	for t := TI8; t <= TUsize; t++ { g.Types[t] = Type{Kind: kindOfInt(t)} }
 	g.Types[TBytes] = Type{Kind: TKBytes}
 	g.Types[TIsize] = Type{Kind: TKIsize}
@@ -346,6 +367,7 @@ func (g *Graph) Reset() {
 	g.ParamCount = 0
 	g.NameLen = 0
 	g.StaticCount = 0
+	g.TextLen = 0
 	g.Full = false
 }
 
@@ -410,6 +432,10 @@ func (g const *Graph) SameRep(a u32, b u32) bool {
 	if x.Kind != y.Kind || x.Len != y.Len { return false }
 	if x.Kind == TKRel { return true }
 	if isToken(x.Kind) { return x.Pred == y.Pred && x.Elem == y.Elem }
+	if x.Kind == TKPtr || x.Kind == TKSlice || x.Kind == TKStruct || x.Kind == TKVec {
+		var open samePairs
+		return g.sameMemory(a, b, &open, 64)
+	}
 	if x.Kind != TKFn || x.Elem != y.Elem { return false }
 	for i := u32(0); i < x.Len; i++ {
 		if g.Args[x.Pred+i] != g.Args[y.Pred+i] { return false }
@@ -678,14 +704,6 @@ func (g *Graph) AddRule(atoms const []Atom) {
 }
 
 func (g *Graph) Rem(r u32, a u32, b u32) u32 { return g.Bitwise(r, NRem, a, b) }
-func (g *Graph) Nil(r u32) u32 { return g.value(g.add(r, Node{Op: NNil}, TRef)) }
-func (g *Graph) NewBuf(r u32, count u32, elemBytes u32) u32 { return g.value(g.add(r, Node{Op: NNewBuf, A: count, Imm: elemBytes}, TRef)) }
-func (g *Graph) NewObj(r u32, fields u32) u32 { return g.value(g.add(r, Node{Op: NNewObj, Imm: fields}, TRef)) }
-func (g *Graph) Slice(r u32, buf u32, off u32) u32 { return g.value(g.add(r, Node{Op: NSlice, A: buf, B: off}, TRef)) }
-func (g *Graph) Load(r u32, obj u32, field u32) u32 { return g.value(g.add(r, Node{Op: NLoad, A: obj, Imm: field}, TRef)) }
-func (g *Graph) Store(r u32, obj u32, field u32, v u32) { _ = g.add(r, Node{Op: NStore, A: obj, Imm: field, B: v}, TNone) }
-func (g *Graph) GlobalLoad(r u32, cell u32) u32 { return g.value(g.add(r, Node{Op: NGlobalLoad, Imm: cell}, TRef)) }
-func (g *Graph) GlobalStore(r u32, cell u32, v u32) { _ = g.add(r, Node{Op: NGlobalStore, Imm: cell, A: v}, TNone) }
 func (g *Graph) Break(r u32, v u32) { _ = g.add(r, Node{Op: NBreak, A: v}, TNone) }
 
 func (g *Graph) Next(r u32, vals const []u32) {

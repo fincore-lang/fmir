@@ -69,13 +69,25 @@ func OpName(op u8) string {
 	if op == NYield { return "yield" }
 	if op == NRet { return "ret" }
 	if op == NNil { return "nil" }
-	if op == NNewBuf { return "new_buf" }
-	if op == NNewObj { return "new_obj" }
+	if op == NNew { return "new" }
+	if op == NNewSlice { return "new_slice" }
 	if op == NSlice { return "slice" }
 	if op == NLoad { return "load" }
 	if op == NStore { return "store" }
-	if op == NGlobalLoad { return "global_load" }
-	if op == NGlobalStore { return "global_store" }
+	if op == NAddr { return "addr" }
+	if op == NVarAddr { return "var_addr" }
+	if op == NText { return "text" }
+	if op == NCopy { return "copy" }
+	if op == NConcat { return "concat" }
+	if op == NStrOf { return "str_of" }
+	if op == NBytesOf { return "bytes_of" }
+	if op == NCast { return "unsafe_cast" }
+	if op == NPtrInt { return "unsafe_addr" }
+	if op == NIntPtr { return "unsafe_ptr" }
+	if op == NPtrAdd { return "unsafe_add" }
+	if op == NRawSlice { return "unsafe_slice" }
+	if op == NRawStr { return "unsafe_str" }
+	if op == NStrData { return "unsafe_data" }
 	if op == NFuncRef { return "func_ref" }
 	if op == NCallInd { return "call_indirect" }
 	if op == NRem { return "rem" }
@@ -245,7 +257,7 @@ func (p *Printer) list(g const *Graph, out []byte, start u32, n u32) {
 }
 
 func (p *Printer) base(out []byte, t u32) {
-	if t == TBool { p.str(out, "bool") } else if t == TRef { p.str(out, "ref") } else if t == TBytes { p.str(out, "bytes") } else { p.str(out, IntName(t)) }
+	if t == TBool { p.str(out, "bool") } else if t == TBytes { p.str(out, "bytes") } else { p.str(out, IntName(t)) }
 }
 
 func (p *Printer) datalog(g const *Graph, out []byte, n const *Node, level u32) {
@@ -282,9 +294,17 @@ func (p *Printer) datalog(g const *Graph, out []byte, n const *Node, level u32) 
 }
 
 func (p *Printer) parts(g const *Graph, out []byte, t u32, depth u32) decreases(depth) {
-	if !g.IsAggregate(t) { p.base(out, t); return }
 	if depth == 0 { p.full = true; return }
 	q := g.Types[t]
+	if q.Kind == TKNamed { p.str(out, "@"); p.name(out, g.TypeName(t)); return }
+	if q.Kind == TKStr { p.str(out, "str"); return }
+	if q.Kind == TKPtr || q.Kind == TKSlice {
+		if q.Kind == TKPtr { p.str(out, "ptr(") } else { p.str(out, "slice(") }
+		if q.Elem != TNone { p.parts(g, out, q.Elem, depth-1) }
+		p.str(out, ")")
+		return
+	}
+	if !g.IsAggregate(t) { p.base(out, t); return }
 	if q.Kind == TKVec {
 		p.str(out, "array(")
 		p.num(out, q.Len)
@@ -301,19 +321,18 @@ func (p *Printer) parts(g const *Graph, out []byte, t u32, depth u32) decreases(
 }
 
 func (p *Printer) ty(g const *Graph, out []byte, t u32) {
-	if g.IsAggregate(t) { p.parts(g, out, t, maxNest); return }
+	if g.IsAggregate(t) || g.isPtr(t) { p.parts(g, out, t, maxNest*2); return }
 	k := g.KindOf(t)
-	if k == TKRef { p.str(out, "ref"); return }
 	if k == TKBytes { p.str(out, "bytes"); return }
 	if k == TKRel { p.str(out, "rel("); p.num(out, g.Types[t].Len); p.str(out, ")"); return }
 	if k == TKFn {
 		p.str(out, "fn(")
 		for i := u32(0); i < g.Types[t].Len; i++ {
 			if i > 0 { p.str(out, ", ") }
-			p.base(out, g.Args[g.Types[t].Pred+i])
+			p.parts(g, out, g.Args[g.Types[t].Pred+i], maxNest*2)
 		}
 		p.str(out, ") -> ")
-		p.base(out, g.Types[t].Elem)
+		p.parts(g, out, g.Types[t].Elem, maxNest*2)
 		if g.Types[t].Excl != 0 { p.str(out, " without "); p.effects(out, g.Types[t].Excl) }
 		return
 	}
@@ -466,25 +485,8 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			p.val(out, n.B)
 			p.str(out, "]")
 			if op == NWrite || op == NWithElem { p.str(out, ", "); p.val(out, n.C) }
-		} else if op == NNewBuf {
-			p.str(out, " ")
-			p.val(out, n.A)
-			p.str(out, " x ")
-			p.num(out, n.Imm)
-		} else if op == NNewObj || op == NGlobalLoad {
-			p.str(out, " ")
-			p.num(out, n.Imm)
-		} else if op == NGlobalStore {
-			p.str(out, " ")
-			p.num(out, n.Imm)
-			p.str(out, ", ")
-			p.val(out, n.A)
-		} else if op == NLoad || op == NStore {
-			p.str(out, " ")
-			p.val(out, n.A)
-			p.str(out, ", ")
-			p.num(out, n.Imm)
-			if op == NStore { p.str(out, ", "); p.val(out, n.B) }
+		} else if isMemory(op) {
+			p.memory(g, out, &n)
 		} else if op == NNext {
 			if n.ArgCount > 0 { p.str(out, " ") }
 			p.list(g, out, n.ArgStart, n.ArgCount)
@@ -541,10 +543,36 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 	}
 }
 
+// typeNames writes the types with a name in the order of the names.
+func (p *Printer) typeNames(g const *Graph, out []byte) {
+	var last u32 = TNone
+	for round := u32(0); round < g.TypeCount; round++ {
+		var best u32 = TNone
+		for i := firstType; i < g.TypeCount; i++ {
+			if g.Types[i].Kind != TKNamed || (last != TNone && !nameLess(g.TypeName(last), g.TypeName(i))) { continue }
+			if best == TNone || nameLess(g.TypeName(i), g.TypeName(best)) { best = i }
+		}
+		if best == TNone { break }
+		last = best
+		p.str(out, "type @")
+		p.name(out, g.TypeName(best))
+		p.str(out, " = ")
+		p.parts(g, out, g.Types[best].Elem, maxNest*2)
+		p.str(out, "\n")
+	}
+	if last != TNone && g.StaticCount+g.FuncCount > 0 { p.str(out, "\n") }
+}
+
+func nameLess(a const []byte, b const []byte) bool {
+	for i := usize(0); i < len(a) && i < len(b); i++ { if a[i] != b[i] { return a[i] < b[i] } }
+	return len(a) < len(b)
+}
+
 // Print writes a validated graph as canonical text. Returns false when `out` is too small.
 func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	p.pos = 0
 	p.full = false
+	p.typeNames(g, out)
 	for v := u32(0); v < g.StaticCount; v++ {
 		p.str(out, "var @")
 		p.name(out, g.StaticName(v))
@@ -608,21 +636,24 @@ func (c *Comparer) sameType(a const *Graph, b const *Graph, x u32, y u32) bool {
 	if k == TKArray { return a.Types[x].Len == b.Types[y].Len && a.Types[x].Elem == b.Types[y].Elem }
 	if k == TKRel { return a.Types[x].Len == b.Types[y].Len }
 	if k == TKFn {
-		if a.Types[x].Len != b.Types[y].Len || a.Types[x].Elem != b.Types[y].Elem || a.Types[x].Excl != b.Types[y].Excl { return false }
+		if a.Types[x].Len != b.Types[y].Len || !samePartsOf(a, b, a.Types[x].Elem, b.Types[y].Elem, maxNest*2) || a.Types[x].Excl != b.Types[y].Excl { return false }
 		for i := u32(0); i < a.Types[x].Len; i++ {
-			if a.Args[a.Types[x].Pred+i] != b.Args[b.Types[y].Pred+i] { return false }
+			if !samePartsOf(a, b, a.Args[a.Types[x].Pred+i], b.Args[b.Types[y].Pred+i], maxNest*2) { return false }
 		}
 		return true
 	}
 	if isToken(k) && k != TKRegion { return a.Types[x].Len == b.Types[y].Len && a.Types[x].Elem == b.Types[y].Elem && a.Types[x].Excl == b.Types[y].Excl && c.sameVal(a.Types[x].Pred, b.Types[y].Pred) }
-	if a.IsAggregate(x) { return samePartsOf(a, b, x, y, maxNest) }
+	if a.IsAggregate(x) || a.isPtr(x) { return samePartsOf(a, b, x, y, maxNest*2) }
 	if k == TKRefined { return a.Types[x].Elem == b.Types[y].Elem && c.samePred(a, b, a.Types[x].Pred, b.Types[y].Pred, MaxDepth) }
 	return true
 }
 
 func samePartsOf(a const *Graph, b const *Graph, x u32, y u32, depth u32) bool decreases(depth) {
 	if depth == 0 || a.KindOf(x) != b.KindOf(y) { return false }
-	if !a.IsAggregate(x) { return x == y } // the scalar types have fixed numbers
+	k := a.KindOf(x)
+	if k == TKNamed { return sameBytes(a.TypeName(x), b.TypeName(y)) } // Equal compares what they stand for
+	if k == TKPtr || k == TKSlice { return samePartsOf(a, b, a.Types[x].Elem, b.Types[y].Elem, depth-1) }
+	if !a.isBuilt(x) { return x == y } // the scalar types have fixed numbers
 	if a.Types[x].Len != b.Types[y].Len { return false }
 	if a.KindOf(x) == TKVec { return samePartsOf(a, b, a.Types[x].Elem, b.Types[y].Elem, depth-1) }
 	for i := u32(0); i < a.Types[x].Len; i++ { if !samePartsOf(a, b, a.Args[a.Types[x].Pred+i], b.Args[b.Types[y].Pred+i], depth-1) { return false } }
@@ -663,7 +694,7 @@ func (c *Comparer) sameRegion(a const *Graph, b const *Graph, r u32, s u32, dept
 	for at := u32(0); at < a.NodeCount && x != 0 && y != 0; at++ {
 		n := a.Nodes[x]
 		o := b.Nodes[y]
-		if n.Op != o.Op || n.Mode != o.Mode || (n.Imm != o.Imm && !isStatic(n.Op)) || n.High != o.High || n.Callee != o.Callee || n.ArgCount != o.ArgCount { return false }
+		if n.Op != o.Op || n.Mode != o.Mode || (n.Imm != o.Imm && !isStatic(n.Op) && n.Op != NVarAddr && n.Op != NText) || n.High != o.High || n.Callee != o.Callee || n.ArgCount != o.ArgCount { return false }
 		if !c.sameVal(n.Dst, o.Dst) || !c.sameVal(n.A, o.A) || !c.sameVal(n.B, o.B) || !c.sameVal(n.C, o.C) { return false }
 		if !c.sameType(a, b, a.TypeOf(n.Dst), b.TypeOf(o.Dst)) { return false }
 		for k := u32(0); k < n.ArgCount; k++ {
@@ -681,7 +712,8 @@ func (c *Comparer) sameRegion(a const *Graph, b const *Graph, r u32, s u32, dept
 			if !c.sameVal(n.Token, o.Token) || !c.sameType(a, b, a.TypeOf(n.Token), b.TypeOf(o.Token)) || !c.sameRegion(a, b, n.Then, o.Then, depth-1) { return false }
 			if n.Op == NCase && (!c.sameVal(a.Args[n.ArgStart], b.Args[o.ArgStart]) || !c.sameVal(a.Args[n.ArgStart+1], b.Args[o.ArgStart+1]) || !c.sameRegion(a, b, n.Else, o.Else, depth-1)) { return false }
 		}
-		if isStatic(n.Op) && !sameStatic(a, b, &n, &o) { return false }
+		if n.Op == NText && !sameBytes(a.TextOf(&n), b.TextOf(&o)) { return false }
+		if (isStatic(n.Op) || n.Op == NVarAddr) && !sameStatic(a, b, &n, &o) { return false }
 		if n.Op == NDatalog && !sameRules(a, b, &n, &o) { return false }
 		if n.Op == NIf && (!c.sameRegion(a, b, n.Then, o.Then, depth-1) || !c.sameRegion(a, b, n.Else, o.Else, depth-1)) { return false }
 		x = n.Next
@@ -694,6 +726,12 @@ func (c *Comparer) sameRegion(a const *Graph, b const *Graph, r u32, s u32, dept
 // values by position, every field of every node.
 func Equal(a const *Graph, b const *Graph, c *Comparer) bool {
 	if a.FuncCount != b.FuncCount { return false }
+	for x := firstType; x < a.TypeCount; x++ {
+		if a.Types[x].Kind != TKNamed { continue }
+		for y := firstType; y < b.TypeCount; y++ {
+			if b.Types[y].Kind == TKNamed && sameBytes(a.TypeName(x), b.TypeName(y)) && !samePartsOf(a, b, a.Types[x].Elem, b.Types[y].Elem, maxNest*2) { return false }
+		}
+	}
 	for f := u32(0); f < a.FuncCount; f++ {
 		if !sameBytes(a.Name(f), b.Name(f)) || a.Funcs[f].ParamCount != b.Funcs[f].ParamCount { return false }
 		c.a.function(a, f)

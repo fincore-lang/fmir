@@ -28,8 +28,9 @@ const (
 	EffRegionAlloc u32 = 256
 	EffRegionState u32 = 512
 	EffExit      u32 = 1024
-	EffAll       u32 = 2047
-	EffCount     u32 = 11
+	EffUnsafe    u32 = 2048 // an operation of package unsafe, or a call of a function with one
+	EffAll       u32 = 4095
+	EffCount     u32 = 12
 	effHost      u32 = 31
 )
 
@@ -44,7 +45,8 @@ func EffectName(i u32) string {
 	if i == 7 { return "State" }
 	if i == 8 { return "RegionAlloc" }
 	if i == 9 { return "RegionState" }
-	return "Exit"
+	if i == 10 { return "Exit" }
+	return "Unsafe"
 }
 
 // isLocal reports whether the region or buffer token `t` belongs to a region of this function.
@@ -53,8 +55,10 @@ func (g const *Graph) isLocal(t u32, f u32) bool { return t != 0 && g.Values[t].
 // effectOf is the effect of one node, with the stated effects of callees.
 func (g const *Graph) effectOf(n const *Node, f u32) u32 {
 	op := n.Op
-	if op == NNewBuf || op == NNewObj { return EffAlloc }
-	if op == NLoad || op == NStore || op == NSlice || op == NGlobalLoad || op == NGlobalStore || isStatic(op) { return EffState }
+	if op == NNew || op == NNewSlice || op == NConcat || op == NBytesOf { return EffAlloc } // a text never changes
+	if op == NStrOf { return EffAlloc | EffState }
+	if op == NLoad || op == NStore || op == NCopy || isStatic(op) { return EffState }
+	if isUnsafe(op) { return EffUnsafe }
 	if op == NRead || op == NWrite {
 		ty := g.TypeOf(n.A)
 		if g.KindOf(ty) == TKArray { return 0 }

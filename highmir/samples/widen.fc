@@ -20,13 +20,13 @@ func letter(c byte) bool { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9
 func Widen(code const []byte, ty u32, out []byte) (usize, bool) {
 	name := const []byte(highmir.IntName(ty))
 	n := usize(0)
-	never := [9]string{"ref", "buf", "view", "region_buf", "live", "count", "host", "new_buf", "new_obj"}
+	never := [8]string{"str", "bytes_of", "buf", "view", "region_buf", "live", "count", "host"}
 	inSusp := false
 	var put [64]byte
 	for at := usize(0); at < len(code); at++ {
 		first := at == 0 || !letter(code[at-1])
 		if first && (code[at] >= 'a' && code[at] <= 'z') {
-			for k := usize(0); k < 9; k++ {
+			for k := usize(0); k < 8; k++ {
 				w := const []byte(never[k])
 				if wordAt(code, at, w) && (at+len(w) == len(code) || !letter(code[at+len(w)])) { return 0, false }
 			}

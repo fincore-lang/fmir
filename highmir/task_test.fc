@@ -164,14 +164,14 @@ func TestLoansEndWithTheTask(t *testing.T) {
 
 func TestRegionsKeepTheirMemory(t *testing.T) {
 	refuses(t, "func @f() -> u8 {\n  %0: u8 = const 0\n  %1: buf(%0) = region %2 {\n    %3: buf(%2) = region_buf %2 x 4\n    yield %3\n  }\n  ret %0\n}\n", highmir.EEscape, "cannot leave their place")
-	refuses(t, "func @f() -> u8 {\n  %0: u8 = const 0\n  region %1 {\n    %2: buf(%1) = region_buf %1 x 4\n    global_store 0, %2\n    yield\n  }\n  ret %0\n}\n", highmir.EOperand, "must have type ref")
+	refuses(t, "var @x: u8\n\nfunc @f() -> u8 {\n  %0: u8 = const 0\n  region %1 {\n    %2: buf(%1) = region_buf %1 x 4\n    var_set @x, %2\n    yield\n  }\n  ret %0\n}\n", highmir.EOperand, "must have type u8")
 	// A task gets only buffers of the region of its prompt: an inner region could end first.
 	refuses(t, "func @f() -> u8 {\n  %0: u8 = const 0\n  region %1 {\n    prompt %1 x 1 as %2 {\n      %3: step(%2) = region %4 {\n        %5: buf(%4) = region_buf %4 x 4\n        %6: step(%2) = start %2, @w(%5)\n        yield %6\n      }\n      case %3 done %7 {\n        yield\n      } else %8, %9 {\n        dispose %2, %9\n        yield\n      }\n      yield\n    }\n    yield\n  }\n  ret %0\n}\n\nfunc @w(%0: region, %1: susp(%0), %2: buf(%0)) -> u8 effects [Yield] {\n  %3: u8 = const 0\n  %4: u8 = suspend %1, %3\n  ret %4\n}\n", highmir.EPrompt, "value %5 is in another region")
 	// The right to suspend belongs to one task.
 	refuses(t, edited(t, 1, "start %8, @child(%4)", "start %8, @child(%1)"), highmir.EOperand, "must have type u8")
 }
 
-const quiet = "func @apply(%0: fn(u8) -> u8 without [Alloc, Yield], %1: u8) -> u8 effects [FileRead, FileWrite, Net, Clock, MMIO, State, RegionAlloc, RegionState, Exit] {\n  %2: u8 = call_indirect %0(%1)\n  ret %2\n}\n\nfunc @f(%0: u8) -> u8 effects [FileRead, FileWrite, Net, Clock, MMIO, State, RegionAlloc, RegionState, Exit] {\n  %1: fn(u8) -> u8 without [Alloc, Yield] = func_ref @step\n  %2: u8 = call @apply(%1, %0)\n  ret %2\n}\n\n"
+const quiet = "func @apply(%0: fn(u8) -> u8 without [Alloc, Yield], %1: u8) -> u8 effects [FileRead, FileWrite, Net, Clock, MMIO, State, RegionAlloc, RegionState, Exit, Unsafe] {\n  %2: u8 = call_indirect %0(%1)\n  ret %2\n}\n\nfunc @f(%0: u8) -> u8 effects [FileRead, FileWrite, Net, Clock, MMIO, State, RegionAlloc, RegionState, Exit, Unsafe] {\n  %1: fn(u8) -> u8 without [Alloc, Yield] = func_ref @step\n  %2: u8 = call @apply(%1, %0)\n  ret %2\n}\n\n"
 
 func withQuiet(b []byte, step string) string {
 	n := replace(b, quiet, "\x01", "")
@@ -182,7 +182,7 @@ func TestExcludedEffects(t *testing.T) {
 	var b [4096]byte
 	load(t, withQuiet(b[:], "func @step(%0: u8) -> u8 {\n  ret %0\n}\n"))
 	load(t, withQuiet(b[:], "func @step(%0: u8) -> u8 effects [Clock] {\n  %1: u8 = host Clock 0, %0\n  ret %1\n}\n"))
-	refuses(t, withQuiet(b[:], "func @step(%0: u8) -> u8 {\n  %1: ref = new_buf %0 x 1\n  ret %0\n}\n"), highmir.EEffect, "the function has an effect that the type excludes")
+	refuses(t, withQuiet(b[:], "func @step(%0: u8) -> u8 {\n  %1: ptr(u8) = new\n  ret %0\n}\n"), highmir.EEffect, "the function has an effect that the type excludes")
 	// The contract counts, not the body: this body does not suspend.
 	refuses(t, withQuiet(b[:], "func @step(%0: u8) -> u8 effects [Yield] {\n  ret %0\n}\n"), highmir.EEffect, "the function has an effect that the type excludes")
 	// A value with fewer promises cannot take the place of one with more.
@@ -202,7 +202,7 @@ func TestPureSpecWithLocalRegion(t *testing.T) {
 	load(t, tasks.Text(0))
 	if g.Funcs[0].Effects != 0 || g.Funcs[1].Effects != highmir.EffYield { t.Error("tasks that end inside") }
 	// An object without a region is visible, and each effect gives another spec.
-	differs(t, plain, "func @f(%0: u8) -> u8 {\n  %1: ref = new_buf %0 x 1\n  ret %0\n}\n", 7)
+	differs(t, plain, "func @f(%0: u8) -> u8 {\n  %1: ptr(u8) = new\n  ret %0\n}\n", 7)
 	names := [7]string{"[FileRead]", "[FileWrite]", "[Net]", "[Clock]", "[MMIO]", "[Alloc]", "[Yield]"}
 	for i := usize(0); i < 7; i++ {
 		var b [256]byte

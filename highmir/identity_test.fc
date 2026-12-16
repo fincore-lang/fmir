@@ -17,8 +17,8 @@ var dec highmir.Decoder
 // The expected IDs were computed outside this code: the bytes were written by hand from the
 // description in codec.fc and hashed with the Python package `blake3`.
 const goldSpec = "f8921ea979d1600393fd766123b2dad17cdbe654670cce42c20e6ac6a50cd614"
-const goldBody = "4bf398429ab957c5a7301a07730e1949b452c423964aeb99d4a770a2aa0b906a"
-const goldInst = "a48aa2c28c5480e744e2e3f1bb0bb92b8b7943fc496cf8ebe632dd041ee28955"
+const goldBody = "d98a34f102a38f55a6e7dc2da73abdf8175eb336ca81514979320d0b4cfa9a1d"
+const goldInst = "839b727534d015176927d44d351f53e2072338066bf1d8285bc29846ea408264"
 
 func idIs(id const *[32]byte, hex string) bool {
 	h := const []byte(hex)

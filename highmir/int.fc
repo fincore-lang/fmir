@@ -124,7 +124,7 @@ func IntName(ty u32) string {
 	return "u8"
 }
 
-// kindOfInt and intOfKind: the types after TRef have the kinds from TKI8 on.
+// kindOfInt and intOfKind: the types after TStr have the kinds from TKI8 on.
 func kindOfInt(ty u32) u8 {
 	if ty == TU8 { return TKU8 }
 	if ty == TIsize { return TKIsize }

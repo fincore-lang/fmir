@@ -35,10 +35,8 @@ const (
 
 	InterpSlots usize = 1048576
 	InterpMem   usize = 65536
-	InterpHeap  usize = 1048576 // bytes of all buffers of one run
-	InterpObjs  usize = 4096
-	InterpCells usize = 65536
-	FieldBytes  u64   = 8 // one field holds one reference
+	InterpObjs  usize = 262144
+	InterpCells usize = 4194304 // scalars of all objects of one run
 	TraceWords  usize = 2097152
 	InterpDepth u32   = 512 // calls and nested regions together
 )
@@ -51,16 +49,6 @@ type Outcome struct {
 	Site   u32 // for TrapParam: the call node in the caller, 0 for the arguments of Run
 	Value  u64
 	Steps  u32
-}
-
-// object is a buffer or an object with fields. `last` is the last step that used it.
-type object struct {
-	isBuf bool
-	off   u32
-	size  u32 // bytes or fields
-	birth u32
-	last  u32
-	node  u32
 }
 
 // Trace has the calls of extern functions in their order: function, number of words that
@@ -80,14 +68,15 @@ func (t *Trace) add(v u64) bool {
 type Interp struct {
 	lay     Layout
 	Out     Trace
-	heap    [InterpHeap]byte
-	heapTop u32
 	cells   [InterpCells]u64
 	cellTop u32
 	objs    [InterpObjs]object
 	objTop  u32
-	globals [MaxGlobals]u64
-	statics [MaxStatics]u32 // place in parts, see static.fc
+	objFirst u32 // the objects before it exist before the program starts
+	baseTop u64
+	texts   u32 // object with the constant texts
+	statics [MaxStatics]u64 // address of each variable
+	inParts u64 // arguments of the current extern call that are slices or texts, one bit each
 	parts   [InterpParts]u64 // leaves of structures and array values
 	partTop u32
 	effects u32 // writes, allocations and stores so far
@@ -213,73 +202,6 @@ func (in *Interp) array(g const *Graph, n const *Node, a u64, b u64, c u64, f u3
 	at := a + b*u64(SizeOf(t.Elem, in.lay.Word))
 	if n.Op == NRead { return in.element(t.Elem, at), true }
 	in.setElement(t.Elem, at, c)
-	return 0, true
-}
-
-func refTo(obj u32, off u32) u64 { return u64(obj+1)<<32 | u64(off) }
-
-// target resolves a reference for an operation at `node`.
-func (in *Interp) target(ref u64, isBuf bool, f u32, node u32) (u32, bool) {
-	if ref == 0 { return 0, in.stop(RunTrap, TrapNil, f, node) }
-	o := u32(ref>>32) - 1
-	if o >= in.objTop { return 0, in.stop(RunInvalid, TrapNone, f, node) }
-	in.objs[o].last = in.steps
-	if in.objs[o].isBuf != isBuf { return 0, in.stop(RunTrap, TrapBounds, f, node) }
-	return o, true
-}
-
-func (in *Interp) newObject(isBuf bool, size u32, f u32, node u32) (u64, bool) {
-	if usize(in.objTop) >= InterpObjs { return 0, in.stop(RunLimit, TrapNone, f, node) }
-	ob := object{isBuf: isBuf, size: size, birth: in.steps, last: in.steps, node: node}
-	if isBuf {
-		if usize(in.heapTop)+usize(size) > InterpHeap { return 0, in.stop(RunLimit, TrapNone, f, node) }
-		ob.off = in.heapTop
-		for k := u32(0); k < size; k++ { in.heap[in.heapTop+k] = 0 }
-		in.heapTop += size
-	} else {
-		if usize(in.cellTop)+usize(size) > InterpCells { return 0, in.stop(RunLimit, TrapNone, f, node) }
-		ob.off = in.cellTop
-		for k := u32(0); k < size; k++ { in.cells[in.cellTop+k] = 0 }
-		in.cellTop += size
-	}
-	in.objs[in.objTop] = ob
-	in.objTop++
-	in.effects++
-	return refTo(in.objTop-1, 0), true
-}
-
-// memory runs the operations on objects and globals.
-func (in *Interp) memory(n const *Node, a u64, b u64, c u64, f u32, id u32) (u64, bool) {
-	op := n.Op
-	if op == NNil { return 0, true }
-	if op == NNewBuf {
-		size := a * u64(n.Imm)
-		if n.Imm != 0 && a > 0xFFFFFFFF/u64(n.Imm) { return 0, in.stop(RunTrap, TrapSize, f, id) }
-		return in.newObject(true, u32(size), f, id)
-	}
-	if op == NNewObj { return in.newObject(false, n.Imm, f, id) }
-	if op == NGlobalLoad { return in.globals[n.Imm], true }
-	if op == NGlobalStore { in.globals[n.Imm] = a; in.effects++; return 0, true }
-	o, ok := in.target(a, op == NSlice || op == NRead || op == NWrite, f, id)
-	if !ok { return 0, false }
-	ob := in.objs[o]
-	if op == NLoad || op == NStore {
-		if n.Imm >= ob.size { return 0, in.stop(RunTrap, TrapBounds, f, id) }
-		if op == NLoad { return in.cells[ob.off+n.Imm], true }
-		in.cells[ob.off+n.Imm] = b
-		in.effects++
-		return 0, true
-	}
-	at := (a & 0xFFFFFFFF) + b
-	if b > u64(ob.size) { return 0, in.stop(RunTrap, TrapBounds, f, id) } // the sum can wrap
-	if op == NSlice {
-		if at > u64(ob.size) { return 0, in.stop(RunTrap, TrapBounds, f, id) }
-		return refTo(o, u32(at)), true
-	}
-	if at >= u64(ob.size) { return 0, in.stop(RunTrap, TrapBounds, f, id) }
-	if op == NRead { return u64(in.heap[usize(ob.off)+usize(at)]), true }
-	in.heap[usize(ob.off)+usize(at)] = byte(c)
-	in.effects++
 	return 0, true
 }
 
@@ -411,9 +333,7 @@ func (in *Interp) region(g const *Graph, f u32, base u32, r u32, depth u32) (u64
 		} else if op == NDatalog {
 			v, ok = in.solve(g, base, &n, f, id)
 		} else if isTask(op) { ok = in.stop(RunInvalid, TrapNone, f, id) } else { // Machine runs tasks
-			var c u64 = 0
-			if n.C != 0 { c = in.slots[base+g.Values[n.C].Local] }
-			v, ok = in.memory(&n, a, b, c, f, id)
+			v, ok = in.memory(g, base, &n, a, b, f, id)
 		}
 		if !ok { return 0, sigStop }
 		if n.Dst != 0 { in.slots[base+g.Values[n.Dst].Local] = v }
@@ -432,8 +352,7 @@ func (in *Interp) solve(g const *Graph, base u32, n const *Node, f u32, id u32) 
 }
 
 // Usage of objects in the last run. The live time of an object goes from its allocation to
-// its last use. An object that the result or a global cell can reach lives to the end. A field
-// counts as FieldBytes. Local arrays are stack memory and are not included.
+// its last use. An object that the result or a variable can reach lives to the end. Local arrays are stack memory and are not included.
 type Usage struct {
 	Objects   u32
 	Requested u64 // bytes of all objects
@@ -442,47 +361,50 @@ type Usage struct {
 	Retained  u64 // bytes that live after the end
 }
 
-// mark keeps everything alive that `ref` reaches.
-func (in *Interp) mark(ref u64, depth u32) decreases(depth) {
-	if depth == 0 || ref == 0 { return }
-	o := u32(ref>>32) - 1
-	if o >= in.objTop || in.objs[o].last == 0xFFFFFFFF { return }
+// mark keeps everything alive that address `p` reaches.
+func (in *Interp) mark(g const *Graph, p u64, depth u32) decreases(depth) {
+	o := u32(p>>32) - 1
+	if depth == 0 || p == 0 || o >= in.objTop || in.objs[o].last == 0xFFFFFFFF { return }
 	in.objs[o].last = 0xFFFFFFFF
-	if in.objs[o].isBuf { return }
-	for k := u32(0); k < in.objs[o].size; k++ { in.mark(in.cells[in.objs[o].off+k], depth-1) }
+	in.markCells(g, o, depth-1)
 }
 
-// Objects returns the number of objects of the last run.
-func (in const *Interp) Objects() u32 { return in.objTop }
-
-// Object returns the allocation node of an object, and whether the result or a global cell
-// can reach it at the end.
-func (in *Interp) Object(o u32, resultIsRef bool) (u32, bool) {
-	if o >= in.objTop { return 0, false }
-	if o == 0 { _ = in.Usage(resultIsRef) }
-	return in.objs[o].node, in.objs[o].last == 0xFFFFFFFF
+func (in *Interp) markCells(g const *Graph, o u32, depth u32) decreases(depth) {
+	ob := in.objs[o]
+	if depth == 0 || ob.text || !g.HasPointer(ob.ty) { return }
+	n := g.Leaves(ob.ty)
+	for i := u32(0); i < ob.count; i++ { for k := u32(0); k < n; k++ { if g.isPtr(g.LeafType(ob.ty, k)) { in.mark(g, in.cells[ob.off+i*n+k], depth-1) } } }
 }
 
-func (in const *Interp) bytesOf(o u32) u64 {
-	if in.objs[o].isBuf { return u64(in.objs[o].size) }
-	return u64(in.objs[o].size) * FieldBytes
+// Objects returns the number of objects that the last run made.
+func (in const *Interp) Objects() u32 { return in.objTop - in.objFirst }
+
+// Object returns the allocation node of an object, and whether the result or a variable can
+// reach it at the end.
+func (in *Interp) Object(g const *Graph, o u32, resultTy u32) (u32, bool) {
+	if o >= in.Objects() { return 0, false }
+	if o == 0 { _ = in.Usage(g, resultTy) }
+	ob := &in.objs[in.objFirst+o]
+	return ob.node, ob.last == 0xFFFFFFFF
 }
 
-// Usage returns the memory use of the last run that ended with RunOk. `resultIsRef` says
-// that the function returned a reference.
-func (in *Interp) Usage(resultIsRef bool) Usage {
-	if resultIsRef { in.mark(in.result, 4096) }
-	for k := u32(0); k < MaxGlobals; k++ { in.mark(in.globals[k], 4096) }
+// Usage returns the memory use of the last run that ended with RunOk. `resultTy` is the type
+// of the result.
+func (in *Interp) Usage(g const *Graph, resultTy u32) Usage {
+	if g.isPtr(resultTy) { in.mark(g, in.result, 4096) } else if g.IsAggregate(resultTy) {
+		for k := u32(0); k < g.Leaves(resultTy); k++ { if g.isPtr(g.LeafType(resultTy, k)) { in.mark(g, in.parts[u32(in.result)+k], 4096) } }
+	}
+	for k := u32(0); k < in.objFirst; k++ { in.markCells(g, k, 4096) }
 	var u Usage
-	u.Objects = in.objTop
-	for i := u32(0); i < in.objTop; i++ {
-		u.Requested += in.bytesOf(i)
-		if in.objs[i].last == 0xFFFFFFFF { u.Retained += in.bytesOf(i) }
+	u.Objects = in.Objects()
+	for i := in.objFirst; i < in.objTop; i++ {
+		u.Requested += u64(in.objs[i].size)
+		if in.objs[i].last == 0xFFFFFFFF { u.Retained += u64(in.objs[i].size) }
 		// The live sum can grow only at an allocation.
 		var sum u64 = 0
 		var cnt u32 = 0
-		for j := u32(0); j <= i; j++ {
-			if in.objs[j].last >= in.objs[i].birth { sum += in.bytesOf(j); cnt++ }
+		for j := in.objFirst; j <= i; j++ {
+			if in.objs[j].last >= in.objs[i].birth { sum += u64(in.objs[j].size); cnt++ }
 		}
 		if sum > u.Peak { u.Peak = sum }
 		if cnt > u.PeakCount { u.PeakCount = cnt }
@@ -492,9 +414,13 @@ func (in *Interp) Usage(resultIsRef bool) Usage {
 
 // lent checks the number of bytes against the array of each argument of type TBytes.
 func (in *Interp) lent(g const *Graph, n const *Node, top u32, f u32, id u32) bool {
+	in.inParts = 0
 	for k := u32(0); k+1 < n.ArgCount; k++ {
 		if g.TypeOf(g.Param(n.Callee, k)) != TBytes { continue }
-		if in.slots[top+k+1] > u64(g.Types[g.TypeOf(g.Args[n.ArgStart+k])].Len) { return in.stop(RunTrap, TrapBounds, f, id) }
+		var room u64 = 0
+		x := g.TypeOf(g.Args[n.ArgStart+k])
+		if g.KindOf(x) == TKArray { room = u64(g.Types[x].Len) } else { room = in.parts[u32(in.slots[top+k])+1]; in.inParts |= u64(1) << u64(k) }
+		if in.slots[top+k+1] > room { return in.stop(RunTrap, TrapBounds, f, id) }
 	}
 	return true
 }
@@ -510,7 +436,14 @@ func (in *Interp) outside(g const *Graph, f u32, base u32) (u64, bool) {
 		size := in.slots[base+k+1]
 		k++
 		ok = in.Out.add(size)
-		for i := u64(0); i < size && i < u64(InterpMem) && ok; i++ { ok = in.Out.add(u64(in.mem[usize(v+i)])) }
+		// A local array, or a slice or a text.
+		lent := (in.inParts >> u64(k-1)) & 1
+		for i := u64(0); i < size && ok; i++ {
+			if lent == 0 { ok = in.Out.add(u64(in.mem[usize(v+i)])); continue }
+			b, okB := in.loadAt(g, in.parts[u32(v)]+i, TU8, f, 0)
+			if !okB { return 0, false }
+			ok = in.Out.add(b)
+		}
 	}
 	if !ok { return 0, in.stop(RunLimit, TrapNone, f, 0) }
 	in.Out.W[at] = u64(in.Out.N - at - 1)
@@ -554,11 +487,7 @@ func (in *Interp) Run(g const *Graph, lay Layout, f u32, args const []u64, maxSt
 	in.Out.N = 0
 	in.memTop = 0
 	in.partTop = 0
-	in.heapTop = 0
-	in.cellTop = 0
-	in.objTop = 0
 	in.effects = 0
-	for k := u32(0); k < MaxGlobals; k++ { in.globals[k] = 0 }
 	in.steps = 0
 	in.max = maxSteps
 	in.status = RunOk
@@ -575,7 +504,7 @@ func (in *Interp) Run(g const *Graph, lay Layout, f u32, args const []u64, maxSt
 		if kind == TKBool { lim = 1 }
 		if IsInt(ty) && !Fits(ty, args[k], in.lay.Word) { return Outcome{Status: RunInvalid} }
 		// A caller outside the graph can pass nil, a function of the graph or a relation.
-		if kind == TKRef { lim = 0 }
+		if kind == TKPtr { lim = 0 }
 		if kind == TKFn {
 			lim = u64(g.FuncCount)
 			if args[k] == 0 || args[k] > lim || !in.fits(g, g.TypeOf(g.Param(f, u32(k))), u32(args[k]-1)) { return Outcome{Status: RunInvalid} }
@@ -587,7 +516,7 @@ func (in *Interp) Run(g const *Graph, lay Layout, f u32, args const []u64, maxSt
 		if args[k] > lim { return Outcome{Status: RunInvalid} }
 		in.slots[k] = args[k]
 	}
-	if !in.clearStatics(g) { return Outcome{Status: RunLimit} }
+	if !in.prepare(g) { return Outcome{Status: RunLimit} }
 	in.slotTop = g.Funcs[f].ValCount
 	v, _ := in.call(g, f, 0, InterpDepth)
 	if in.status == RunExit { return Outcome{Status: RunExit, Value: in.result, Steps: in.steps} }

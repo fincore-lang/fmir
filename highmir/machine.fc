@@ -458,7 +458,7 @@ func (w *Machine) step(g const *Graph) {
 			v = a
 		} else { v = u64(w.Input[w.inputN%256]); w.inputN++ }
 	} else if op == NRegionBuf {
-		v, ok = in.newObject(true, n.Imm, f, id)
+		v, ok = in.newObject(g, TU8, u64(n.Imm), f, id)
 		if ok {
 			o := in.objTop - 1
 			w.dead[o] = false
@@ -471,10 +471,12 @@ func (w *Machine) step(g const *Graph) {
 	} else if op == NFuncRef { v = u64(n.Callee) + 1 } else if op == NAlloc || ((op == NRead || op == NWrite) && g.KindOf(g.TypeOf(n.A)) == TKArray) {
 		v, ok = in.array(g, &n, a, b, w.get(g, base, n.C), f, id)
 	} else if isWhole(op) { v, ok = in.wholeNode(g, base, &n, f, id) } else if isStatic(op) { v, ok = in.static(g, base, &n, f, id) } else if op == NDatalog { v, ok = in.solve(g, base, &n, f, id) } else {
-		if op == NNewBuf || op == NNewObj {
-			if usize(in.objTop) < InterpObjs { w.dead[in.objTop] = false; w.loan[in.objTop] = 0; w.home[in.objTop] = 0 }
-		} else if op == NRead || op == NWrite || op == NSlice || op == NLoad || op == NStore { if !w.usable(a, f, id) { return } }
-		v, ok = in.memory(&n, a, b, w.get(g, base, n.C), f, id)
+		old := in.objTop
+		if op == NRead || op == NWrite {
+			if !w.usable(a, f, id) { return }
+			v, ok = in.regionBuf(g, &n, a, b, w.get(g, base, n.C), f, id)
+		} else { v, ok = in.memory(g, base, &n, a, b, f, id) }
+		for o := old; o < in.objTop; o++ { w.dead[o] = false; w.loan[o] = 0; w.home[o] = 0 }
 	}
 	if ok { w.set(g, base, n.Dst, v) }
 }
@@ -486,11 +488,7 @@ func (w *Machine) Run(g const *Graph, lay Layout, f u32, args const []u64, maxSt
 	in.Out.N = 0
 	in.memTop = 0
 	in.partTop = 0
-	in.heapTop = 0
-	in.cellTop = 0
-	in.objTop = 0
 	in.effects = 0
-	for k := u32(0); k < MaxGlobals; k++ { in.globals[k] = 0 }
 	in.steps = 0
 	in.max = maxSteps
 	in.status = RunOk
@@ -517,11 +515,11 @@ func (w *Machine) Run(g const *Graph, lay Layout, f u32, args const []u64, maxSt
 	t.caller = 0
 	t.prompt = 0
 	w.prompts[0] = promptState{live: 1}
-	if !in.clearStatics(g) { return Outcome{Status: RunLimit} }
+	if !in.prepare(g) { return Outcome{Status: RunLimit} }
 	b, ok := w.enterCall(g, 0, f, 0)
 	for k := usize(0); k < len(args) && ok; k++ {
 		ty := g.Erase(g.TypeOf(g.Param(f, u32(k))))
-		if ((!IsInt(ty) && !IsFloat(ty)) || !Fits(ty, args[k], in.lay.Word)) && (ty != TBool || args[k] > 1) && (ty != TRef || args[k] != 0) { return Outcome{Status: RunInvalid} }
+		if ((!IsInt(ty) && !IsFloat(ty)) || !Fits(ty, args[k], in.lay.Word)) && (ty != TBool || args[k] > 1) && (!g.isPtr(ty) || args[k] != 0) { return Outcome{Status: RunInvalid} }
 		in.slots[b+u32(k)] = args[k]
 	}
 	if ok && w.checkParams(g, f, b, 0) && w.push(g, control{kind: ctlCall, f: f, base: b, at: g.Regions[g.Funcs[f].Body].First}) {

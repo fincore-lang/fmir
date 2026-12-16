@@ -97,5 +97,5 @@ func TestRefusals(t *testing.T) {
 	refuses(t, "func @f(%0: struct(i8)) -> struct(u8) {\n  ret %0\n}\n", "same structure")
 	refuses(t, "func @f() -> array(4097, u8) {\n  %0: array(4097, u8) = zero\n  ret %0\n}\n", "4096 scalar parts")
 	refuses(t, "func @f() -> array(5000, array(5000, u8)) {\n  %0: array(5000, array(5000, u8)) = zero\n  ret %0\n}\n", "4096 scalar parts")
-	if highmir.Parse(const []byte("func @f(%0: struct(ref)) -> u8 {\n  %1: u8 = const 1\n  ret %1\n}\n"), &g, &pa) { t.Error("a ref has no place in a structure yet") }
+	refuses(t, "func @f(%0: slice(u8)) -> slice(u8) {\n  %1: usize = const 1\n  %2: slice(u8) = with %0, 1, %1\n  ret %2\n}\n", "must be a structure")
 }

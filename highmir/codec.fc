@@ -4,7 +4,7 @@
 // of different kinds never have equal bytes, and the ID of an object is BLAKE3 of its bytes.
 //
 //   spec      fmir.spec.2   types of parameters and result with their public predicates
-//   body      fmir.body.1   spec ID, dependency positions with their spec IDs, nodes
+//   body      fmir.body.2   spec ID, dependency positions with their spec IDs, nodes
 //   instance  fmir.inst.1   body ID and the chosen instance for each dependency position
 //   proof     fmir.proof.1  logic version, subject, claim, assumptions, certificate
 //
@@ -15,7 +15,11 @@
 // Version 2 of the spec states the effects. Version 1 did not: its bytes for a function that
 // allocates are equal to the bytes of a pure one. So version 1 is refused as a whole; a store
 // with such objects must be filled again from the source. Bodies contain spec IDs, so all IDs
-// changed together, although the forms of body, instance and proof stay version 1.
+// changed together.
+//
+// Version 2 of the body has the memory model with ptr, slice and str. It replaced the type ref.
+// A type with a name has its number in the object, and at its first place also the name and what
+// it stands for.
 //
 // A dependency position is one callee of the body, numbered by its first call. The body
 // records the contract of the position (a spec ID), not the function behind it.
@@ -26,11 +30,12 @@ const (
 	IdLen   usize = 32
 
 	SpecHeader  = "fmir.spec.2\x00"
-	BodyHeader  = "fmir.body.1\x00"
+	BodyHeader  = "fmir.body.2\x00"
 	InstHeader  = "fmir.inst.1\x00"
 	ProofHeader = "fmir.proof.1\x00"
 
 	clauseEffects u8 = 1
+	maxTypeNames  usize = 1024
 	externBody    u8 = 255 // in the place of the first operation; then the name of the primitive
 )
 
@@ -72,6 +77,8 @@ type Encoder struct {
 	nb       Numbering
 	deps     [MaxFuncs]u32 // callees of the current body in the order of their first call
 	depCount u32
+	names    [maxTypeNames]u32 // types with a name in the current object
+	nameN    u32
 }
 
 func (e const *Encoder) num(v u32) u32 {
@@ -91,8 +98,9 @@ func (e const *Encoder) pred(g const *Graph, b *Blob, p u32, depth u32) decrease
 	if n.Op != PNot { e.pred(g, b, n.B, depth-1) }
 }
 
-func (e const *Encoder) ty(g const *Graph, b *Blob, t u32) {
+func (e *Encoder) ty(g const *Graph, b *Blob, t u32) {
 	k := g.KindOf(t)
+	if g.IsAggregate(t) || k == TKPtr { e.inner(g, b, t, maxNest*2); return }
 	if k == TKSusp && !g.Types[t].plainTasks() { b.u8(tkSuspOf) } else if k == TKFn && g.Types[t].Excl != 0 { b.u8(tkFnWithout); b.u32(g.Types[t].Excl); b.u8(TKNone) } else { b.u8(k) }
 	if isToken(k) && k != TKRegion {
 		b.u32(e.nb.Num[g.Types[t].Pred])
@@ -107,25 +115,32 @@ func (e const *Encoder) ty(g const *Graph, b *Blob, t u32) {
 		e.pred(g, b, g.Types[t].Pred, MaxDepth)
 	} else if k == TKRel {
 		b.u32(g.Types[t].Len)
-	} else if g.IsAggregate(t) { e.parts(g, b, t, maxNest) } else if k == TKFn {
-		b.u8(g.KindOf(g.Types[t].Elem))
+	} else if k == TKFn {
+		e.inner(g, b, g.Types[t].Elem, maxNest*2)
 		b.u32(g.Types[t].Len)
-		for i := u32(0); i < g.Types[t].Len; i++ { b.u8(g.KindOf(g.Args[g.Types[t].Pred+i])) }
+		for i := u32(0); i < g.Types[t].Len; i++ { e.inner(g, b, g.Args[g.Types[t].Pred+i], maxNest*2) }
 	}
 }
 
-// parts writes the fields of a structure, or the length and the element of an array value.
-func (e const *Encoder) parts(g const *Graph, b *Blob, t u32, depth u32) decreases(depth) {
+// inner writes a type that can be a part of another one.
+func (e *Encoder) inner(g const *Graph, b *Blob, t u32, depth u32) decreases(depth) {
 	if depth == 0 { b.Full = true; return }
-	b.u32(g.Types[t].Len)
-	n := g.Types[t].Len
-	if g.KindOf(t) == TKVec { n = 1 }
-	for i := u32(0); i < n; i++ {
-		p := g.Types[t].Elem
-		if g.KindOf(t) == TKStruct { p = g.Args[g.Types[t].Pred+i] }
-		b.u8(g.KindOf(p))
-		if g.IsAggregate(p) { e.parts(g, b, p, depth-1) }
+	k := g.KindOf(t)
+	b.u8(k)
+	if k == TKPtr || k == TKSlice { e.inner(g, b, g.Types[t].Elem, depth-1) }
+	if k == TKNamed {
+		for i := u32(0); i < e.nameN; i++ { if e.names[i] == t { b.u32(i); return } }
+		b.u32(e.nameN)
+		if usize(e.nameN) >= maxTypeNames { b.Full = true; return }
+		e.names[e.nameN] = t
+		e.nameN++
+		b.bytes(g.TypeName(t))
+		e.inner(g, b, g.Types[t].Elem, depth-1)
 	}
+	if k != TKStruct && k != TKVec { return }
+	b.u32(g.Types[t].Len)
+	if k == TKVec { e.inner(g, b, g.Types[t].Elem, depth-1); return }
+	for i := u32(0); i < g.Types[t].Len; i++ { e.inner(g, b, g.Args[g.Types[t].Pred+i], depth-1) }
 }
 
 func (e const *Encoder) rules(g const *Graph, b *Blob, n const *Node) {
@@ -151,6 +166,7 @@ func (e const *Encoder) rules(g const *Graph, b *Blob, n const *Node) {
 // Spec writes the canonical spec of function `f`.
 func (e *Encoder) Spec(g const *Graph, f u32, b *Blob) {
 	b.Reset()
+	e.nameN = 0
 	e.nb.function(g, f)
 	b.raw(const []byte(SpecHeader))
 	fn := g.Funcs[f]
@@ -192,7 +208,7 @@ func (e *Encoder) collect(g const *Graph, r u32, depth u32) decreases(depth) {
 	}
 }
 
-func (e const *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decreases(depth) {
+func (e *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decreases(depth) {
 	if depth == 0 { b.Full = true; return }
 	id := g.Regions[r].First
 	for at := u32(0); at < g.NodeCount && id != 0; at++ {
@@ -209,7 +225,10 @@ func (e const *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decrea
 		b.u32(e.num(n.A))
 		b.u32(e.num(n.B))
 		b.u32(e.num(n.C))
-		if isStatic(n.Op) {
+		if n.Op == NText {
+			b.u32(0)
+			b.bytes(g.TextOf(&n))
+		} else if isStatic(n.Op) || n.Op == NVarAddr {
 			b.u32(0)
 			b.bytes(g.StaticName(n.Imm))
 			e.ty(g, b, g.Statics[n.Imm].Type)
@@ -240,7 +259,7 @@ func (e const *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decrea
 
 func hasCallee(op u8) bool { return op == NCall || op == NFuncRef || op == NStart || op == NDefer }
 
-func hasArgs(op u8) bool { return op == NStart || op == NCall || op == NCallInd || op == NLoop || op == NNext || op == NDatalog || op == NMake || isStatic(op) }
+func hasArgs(op u8) bool { return op == NStart || op == NCall || op == NCallInd || op == NLoop || op == NNext || op == NDatalog || op == NMake || isStatic(op) || op == NAddr || op == NVarAddr || op == NSlice || op == NConcat }
 
 // Body writes the canonical body of `f`. `specs` holds the spec ID of every function. After
 // the call e.deps lists the functions behind the dependency positions.
@@ -248,6 +267,7 @@ func (e *Encoder) Body(g const *Graph, f u32, specs const [][32]byte, b *Blob) {
 	b.Reset()
 	e.nb.function(g, f)
 	e.depCount = 0
+	e.nameN = 0
 	e.collect(g, g.Funcs[f].Body, MaxDepth)
 	b.raw(const []byte(BodyHeader))
 	b.raw(specs[f][:])
@@ -320,6 +340,8 @@ type Decoder struct {
 	pos    usize
 	locals [MaxValues]u32
 	count  u32
+	names  [maxTypeNames]u32
+	nameN  u32
 }
 
 func (d *Decoder) u8(b const []byte) u8 {
@@ -404,10 +426,9 @@ func (d *Decoder) ty(g *Graph, b const []byte) u32 {
 		e := d.scalar(b)
 		return g.Refine(e, d.pred(g, b, MaxDepth))
 	}
-	if k == TKRef { return TRef }
 	if k == TKBytes { return TBytes }
 	if k == TKRel { return g.Rel(d.u32(b)) }
-	if k == TKStruct || k == TKVec { return d.parts(g, b, k, maxNest) }
+	if k == TKStruct || k == TKVec || (k >= TKPtr && k <= TKSlice) || k == TKStr { return d.inner(g, b, k, maxNest*2) }
 	if k == TKRegion { return g.Of(TKRegion, 0, 0) }
 	if k >= TKBuf && k <= TKQueue {
 		token := d.local(d.u32(b))
@@ -429,43 +450,49 @@ func (d *Decoder) ty(g *Graph, b const []byte) u32 {
 			excl = d.u32(b)
 			if excl == 0 || d.u8(b) != TKNone { d.ok = false }
 		}
-		r := d.plain(b)
+		r := d.inner(g, b, d.u8(b), maxNest*2)
 		n := d.u32(b)
 		var ps [64]u32
 		if n > 64 { d.ok = false; return TNone }
-		for i := u32(0); i < n; i++ { ps[i] = d.plain(b) }
+		for i := u32(0); i < n; i++ { ps[i] = d.inner(g, b, d.u8(b), maxNest*2) }
 		return g.FnWithout(ps[:n], r, excl)
 	}
 	d.ok = false
 	return TNone
 }
 
-// parts reads a structure or an array value behind its kind.
-func (d *Decoder) parts(g *Graph, b const []byte, k u8, depth u32) u32 decreases(depth) {
-	if depth == 0 { d.ok = false; return TNone }
-	n := d.u32(b)
-	if n > MaxParts { d.ok = false; return TNone }
-	var ps [MaxParts]u32
-	many := n
-	if k == TKVec { many = 1 }
-	for i := u32(0); i < many && i < MaxParts && d.ok; i++ {
-		x := d.u8(b)
-		if x == TKStruct || x == TKVec { ps[i] = d.parts(g, b, x, depth-1) } else if x == TKBool { ps[i] = TBool } else {
-			ps[i] = intOfKind(x)
-			if ps[i] == TNone { d.ok = false }
-		}
-	}
-	if k == TKVec { return g.Vec(n, ps[0]) }
-	return g.Struct(ps[:n])
-}
-
-func (d *Decoder) plain(b const []byte) u32 {
-	k := d.u8(b)
+// inner reads a type that can be a part of another one, behind its kind.
+func (d *Decoder) inner(g *Graph, b const []byte, k u8, depth u32) u32 decreases(depth) {
+	if depth == 0 || !d.ok { d.ok = false; return TNone }
 	if x := intOfKind(k); x != TNone { return x }
 	if k == TKBool { return TBool }
-	if k == TKRef { return TRef }
-	d.ok = false
-	return TNone
+	if k == TKStr { return TStr }
+	if k == TKPtr {
+		x := d.u8(b)
+		if x == TKNone { return g.Ptr(TNone) }
+		return g.Ptr(d.inner(g, b, x, depth-1))
+	}
+	if k == TKSlice { return g.SliceOf(d.inner(g, b, d.u8(b), depth-1)) }
+	if k == TKNamed {
+		i := d.u32(b)
+		if i < d.nameN { return d.names[i] }
+		size := usize(d.u32(b))
+		if !d.ok || i != d.nameN || usize(i) >= maxTypeNames || size > len(b)-d.pos { d.ok = false; return TNone }
+		ty := g.Named(b[d.pos:d.pos+size])
+		d.pos += size
+		d.names[i] = ty
+		d.nameN++
+		is := d.inner(g, b, d.u8(b), depth-1)
+		if g.Types[ty].Elem == TNone { g.SetNamed(ty, is) } else if g.Types[ty].Elem != is { d.ok = false } // two types with one name
+		return ty
+	}
+	if k != TKStruct && k != TKVec { d.ok = false; return TNone }
+	n := d.u32(b)
+	if k == TKVec { return g.Vec(n, d.inner(g, b, d.u8(b), depth-1)) }
+	if n > MaxParts { d.ok = false; return TNone }
+	var ps [MaxParts]u32
+	for i := u32(0); i < n && i < MaxParts && d.ok; i++ { ps[i] = d.inner(g, b, d.u8(b), depth-1) }
+	return g.Struct(ps[:n])
 }
 
 func (d *Decoder) rules(g *Graph, b const []byte, n *Node) {
@@ -513,7 +540,14 @@ func (d *Decoder) region(g *Graph, b const []byte, r u32, targets const []u32, d
 		n.B = d.operand(b)
 		n.C = d.operand(b)
 		n.Imm = d.u32(b)
-		if isStatic(op) { d.static(g, b, &n); if !d.ok { return false } }
+		if isStatic(op) || op == NVarAddr { d.static(g, b, &n); if !d.ok { return false } }
+		if op == NText {
+			size := usize(d.u32(b))
+			if !d.ok || n.Imm != 0 || size > len(b)-d.pos { d.ok = false; return false }
+			n.Imm = g.keepText(b[d.pos:d.pos+size])
+			n.High = u32(size)
+			d.pos += size
+		}
 		if op == NConst { if Bits(ty, MaxWord) > 32 { n.High = d.u32(b) } else { n.High = u32(Extend(ty, u64(n.Imm), MaxWord) >> 32) } }
 		if op == NIf {
 			node := g.If(r, n.A, ty)
@@ -600,6 +634,7 @@ func (d *Decoder) region(g *Graph, b const []byte, r u32, targets const []u32, d
 func (d *Decoder) Function(g *Graph, name const []byte, spec const []byte, body const []byte, targets const []u32) bool {
 	d.ok = true
 	d.count = 0
+	d.nameN = 0
 	f := g.NewFunc(name)
 	d.header(spec, SpecHeader)
 	np := d.u32(spec)
@@ -616,6 +651,7 @@ func (d *Decoder) Function(g *Graph, name const []byte, spec const []byte, body 
 	g.SetEffects(f, effects)
 	if clauses > 1 || d.pos != len(spec) || !d.ok { return false }
 	d.header(body, BodyHeader)
+	d.nameN = 0
 	_ = d.id(body)
 	nd := d.u32(body)
 	if usize(nd) != len(targets) { return false }

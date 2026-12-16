@@ -3,19 +3,16 @@
 // A plan gives each allocation node a place. Lowering follows it and does not decide anything;
 // fverify/highverify/planner.fc makes plans and proves that they are valid.
 //
-// A reference is one 64-bit word: the address of the object in bits 0..47 and an offset into
-// its payload in bits 48..63. nil is 0. So the payload has at most 65535 bytes, and the address
-// space has at most 48 bits.
-//
-// Every object has a header of 16 bytes in front of its payload:
-//   +0 u16 bytes of a buffer, or number of fields
-//   +2 u8  kind: 1 buffer, 2 object with fields
-//   +3 u8  class: 0 the storage ends with a frame or an arena, 1 one owner, 2 counted
-//   +4 u16 owners of a pool object, 0 = free slot
-//   +6 u16 offset of its pool in the global of all pools, divided by 8
-//   +8 u64 link of the free list, or of the list of dead objects
-// A pool has a header of 32 bytes: free list, slots that were never used, used slots, and the
-// largest number of used slots.
+// An object has no header. A pool is one part of the global of all pools:
+//   +0  i64 number + 1 of the first free slot, 0 = none
+//   +8  i64 slots that were never used
+//   +16 i64 used slots
+//   +24 i64 largest number of used slots
+//   +32 i64 for each slot: its owners. 0 and below = the slot is free, or its object waits for
+//       the end of `drop`; then the number is the next one in the list, with a minus
+//   then the slots
+// The address of an object, or of a part of it, leads to the pool and to the number of its slot.
+// Every other address is in no pool and has no owners to count.
 package highmir pure
 
 import (
@@ -29,16 +26,15 @@ const (
 	PlaceArena  u8 = 3 // region of function Scope; it ends when Scope returns
 	PlaceUnique u8 = 4 // static pool; the only owner returns the slot
 	PlaceRC     u8 = 5 // static pool; the last owner returns the slot
+	PlaceHeap   u8 = 6 // heap of the program; nothing is freed
 
-	ObjHeader  u32 = 16
 	PoolHeader u32 = 32
-	MaxPayload u32 = 65535
+	SlotHeader u32 = 8 // in the pool, for each slot
+	BufHeader  u32 = 8 // in front of a buffer of a region: its length
+	MaxPayload u32 = 65535 // of a buffer of a region
 	MaxPlanned usize = 1024
 
-	classNone   u32 = 0
-	classUnique u32 = 1
-	classRC     u32 = 2
-	refShift    i64 = 48
+	uniqueMark i64 = 4294967296
 )
 
 type Placed struct {
@@ -46,7 +42,7 @@ type Placed struct {
 	Func   u32
 	Place  u8
 	Slots  u32 // storage for this number of objects; PlaceArena: not used
-	Stride u32 // header and largest payload, a multiple of 8
+	Stride u32 // the largest object, a multiple of 8 and not 0
 	Scope  u32
 	Pool   u32 // offset of the pool
 }
@@ -119,6 +115,7 @@ func (b *build) ptr(m *ir.Module, x u32) u32 { return b.op(m, ir.Inst{Op: ir.OpC
 func (b *build) get(m *ir.Module, x u32, off u32, ty u32) u32 {
 	v := b.op(m, ir.Inst{Op: ir.OpLoad, A: b.ptr(m, x), B: off}, ty)
 	if ty == ir.TyI64 { return v }
+	if ty == ir.TyU64 { return b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastBitcast, A: v}, ir.TyI64) }
 	return b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, A: v}, ir.TyI64)
 }
 
@@ -135,16 +132,21 @@ func (b *build) jump(m *ir.Module, to u32) { _ = b.op(m, ir.Inst{Op: ir.OpBr, A:
 func (b *build) fork(m *ir.Module, cond u32, yes u32, no u32) { _ = b.op(m, ir.Inst{Op: ir.OpCondBr, A: cond, B: yes, C: no}, ir.TyVoid) }
 func (b *build) isZero(m *ir.Module, x u32) u32 { return m.EmitCmp(b.block, ir.CmpEq, x, b.num(m, 0)) }
 func (b *build) done(m *ir.Module) { _ = b.op(m, ir.Inst{Op: ir.OpReturn}, ir.TyVoid) }
-func (b *build) address(m *ir.Module, ref u32) u32 { return b.bin(m, ir.BinAnd, ref, b.num(m, (i64(1)<<refShift)-1)) }
 
 func (b *build) pools(m *ir.Module, global u32) u32 {
 	p := b.op(m, ir.Inst{Op: ir.OpAddrGlobal, A: global}, ir.TyRawPtr)
 	return b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastPtrToInt, A: p}, ir.TyI64)
 }
 
-// emitTake adds take(pool offset, stride, slots) -> address. A full pool stops the program.
+func (b *build) slot(m *ir.Module, first u32) u32 {
+	v := b.op(m, ir.Inst{Op: ir.OpAlloca, TypeID: ir.TyI64}, m.Types.InternPtr(ir.TyI64, ir.AddrStack, true))
+	b.put(m, v, first)
+	return v
+}
+
+// emitTake adds take(pool offset, stride, slots, owners) -> address. A full pool stops the program.
 func emitTake(m *ir.Module, global u32) u32 {
-	tys := [3]u32{ir.TyI64, ir.TyI64, ir.TyI64}
+	tys := [4]u32{ir.TyI64, ir.TyI64, ir.TyI64, ir.TyI64}
 	f := m.AddFunc("fmir.take", tys[:], ir.TyI64)
 	var b build
 	b.fid = f
@@ -154,11 +156,10 @@ func emitTake(m *ir.Module, global u32) u32 {
 	grow := m.AddBlock(f, ir.HintNone)
 	same := m.AddBlock(f, ir.HintNone)
 	out := m.AddBlock(f, ir.HintNone)
-	offset := m.FuncParamVal(f, 0)
 	stride := m.FuncParamVal(f, 1)
 	slots := m.FuncParamVal(f, 2)
-	slot := b.op(m, ir.Inst{Op: ir.OpAlloca, TypeID: ir.TyI64}, m.Types.InternPtr(ir.TyI64, ir.AddrStack, true))
-	pool := b.bin(m, ir.BinAdd, b.pools(m, global), offset)
+	at := b.slot(m, b.num(m, 0))
+	pool := b.bin(m, ir.BinAdd, b.pools(m, global), m.FuncParamVal(f, 0))
 	used := b.get(m, pool, 16, ir.TyI64)
 	b.must(m, m.EmitCmp(b.block, ir.CmpULt, used, slots), ir.AssertLinear, "the pool is full")
 	now := b.bin(m, ir.BinAdd, used, b.num(m, 1))
@@ -171,138 +172,193 @@ func emitTake(m *ir.Module, global u32) u32 {
 	head := b.get(m, pool, 0, ir.TyI64)
 	b.fork(m, b.isZero(m, head), fresh, reuse)
 	b.block = reuse
-	b.set(m, pool, 0, ir.TyI64, b.get(m, head, 8, ir.TyI64))
-	_ = b.op(m, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: head}, ir.TyVoid)
+	old := b.bin(m, ir.BinSub, head, b.num(m, 1))
+	b.put(m, at, old)
+	rec := b.bin(m, ir.BinAdd, pool, b.bin(m, ir.BinMul, old, b.num(m, i64(SlotHeader))))
+	b.set(m, pool, 0, ir.TyI64, b.bin(m, ir.BinSub, b.num(m, 0), b.get(m, rec, PoolHeader, ir.TyI64)))
 	b.jump(m, out)
 	b.block = fresh
 	k := b.get(m, pool, 8, ir.TyI64)
 	b.set(m, pool, 8, ir.TyI64, b.bin(m, ir.BinAdd, k, b.num(m, 1)))
-	at := b.bin(m, ir.BinAdd, b.bin(m, ir.BinAdd, pool, b.num(m, i64(PoolHeader))), b.bin(m, ir.BinMul, k, stride))
-	_ = b.op(m, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: at}, ir.TyVoid)
+	b.put(m, at, k)
 	b.jump(m, out)
 	b.block = out
-	m.EmitRet(b.block, b.op(m, ir.Inst{Op: ir.OpLoad, A: slot}, ir.TyI64))
+	i := b.take(m, at)
+	b.set(m, b.bin(m, ir.BinAdd, pool, b.bin(m, ir.BinMul, i, b.num(m, i64(SlotHeader)))), PoolHeader, ir.TyI64, m.FuncParamVal(f, 3))
+	first := b.bin(m, ir.BinAdd, b.bin(m, ir.BinAdd, pool, b.num(m, i64(PoolHeader))), b.bin(m, ir.BinMul, slots, b.num(m, i64(SlotHeader))))
+	m.EmitRet(b.block, b.bin(m, ir.BinAdd, first, b.bin(m, ir.BinMul, i, stride)))
 	return f
 }
 
-// emitRetain adds retain(reference). Only counted objects can get one more owner.
-func emitRetain(m *ir.Module, countMax u32) u32 {
+func pooled(place u8) bool { return place == PlaceUnique || place == PlaceRC }
+
+// PoolSize is the part of the global that a pool needs.
+func PoolSize(slots u32, stride u32) u64 { return u64(PoolHeader) + u64(slots)*(u64(SlotHeader)+u64(stride)) }
+
+// emitFind adds find(address) -> address of the owners of its slot, or 0.
+func emitFind(m *ir.Module, pl const *Plan, global u32) u32 {
+	tys := [1]u32{ir.TyI64}
+	f := m.AddFunc("fmir.find", tys[:], ir.TyI64)
+	var b build
+	b.fid = f
+	b.block = m.AddBlock(f, ir.HintNone)
+	base := b.pools(m, global)
+	d := b.bin(m, ir.BinSub, m.FuncParamVal(f, 0), base)
+	near := m.AddBlock(f, ir.HintNone)
+	none := m.AddBlock(f, ir.HintNone)
+	b.fork(m, m.EmitCmp(b.block, ir.CmpULt, d, b.num(m, i64(pl.PoolBytes))), near, none)
+	b.block = near
+	for i := u32(0); i < pl.SiteCnt; i++ {
+		s := pl.Sites[i]
+		if !pooled(s.Place) { continue }
+		yes := m.AddBlock(f, ir.HintNone)
+		no := m.AddBlock(f, ir.HintNone)
+		x := b.bin(m, ir.BinSub, d, b.num(m, i64(s.Pool)+i64(PoolHeader)+i64(s.Slots)*i64(SlotHeader)))
+		b.fork(m, m.EmitCmp(b.block, ir.CmpULt, x, b.num(m, i64(s.Slots)*i64(s.Stride))), yes, no)
+		b.block = yes
+		k := b.bin(m, ir.BinUDiv, x, b.num(m, i64(s.Stride)))
+		m.EmitRet(b.block, b.bin(m, ir.BinAdd, b.bin(m, ir.BinAdd, base, b.num(m, i64(s.Pool)+i64(PoolHeader))), b.bin(m, ir.BinMul, k, b.num(m, i64(SlotHeader)))))
+		b.block = no
+	}
+	b.jump(m, none)
+	b.block = none
+	m.EmitRet(b.block, b.num(m, 0))
+	return f
+}
+
+func (b *build) ask(m *ir.Module, f u32, x u32, y u32) u32 {
+	start := m.ArgCount
+	_ = m.AddArg(x)
+	n := u32(1)
+	if y != 0 { _ = m.AddArg(y); n = 2 }
+	return b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: f, B: start, C: n}, ir.TyI64)
+}
+
+// emitRetain adds retain(address). Only counted objects can get one more owner.
+func emitRetain(m *ir.Module, find u32, countMax u32) u32 {
 	tys := [1]u32{ir.TyI64}
 	f := m.AddFunc("fmir.retain", tys[:], ir.TyVoid)
 	var b build
 	b.fid = f
 	b.block = m.AddBlock(f, ir.HintNone)
-	look := m.AddBlock(f, ir.HintNone)
 	add := m.AddBlock(f, ir.HintNone)
 	out := m.AddBlock(f, ir.HintNone)
-	p := b.address(m, m.FuncParamVal(f, 0))
-	b.fork(m, b.isZero(m, p), out, look)
-	b.block = look
-	class := b.get(m, p, 3, ir.TyU8)
-	b.fork(m, b.isZero(m, class), out, add)
+	r := b.ask(m, find, m.FuncParamVal(f, 0), 0)
+	b.fork(m, b.isZero(m, r), out, add)
 	b.block = add
-	b.must(m, m.EmitCmp(b.block, ir.CmpEq, class, b.num(m, i64(classRC))), ir.AssertLinear, "a second owner of a unique object")
-	n := b.get(m, p, 4, ir.TyU16)
-	b.must(m, m.EmitCmp(b.block, ir.CmpNe, n, b.num(m, 0)), ir.AssertLinear, "use of a free slot")
+	n := b.get(m, r, 0, ir.TyI64)
+	b.must(m, m.EmitCmp(b.block, ir.CmpSLt, b.num(m, 0), n), ir.AssertLinear, "use of a free slot")
+	b.must(m, m.EmitCmp(b.block, ir.CmpULt, n, b.num(m, uniqueMark)), ir.AssertLinear, "a second owner of a unique object")
 	b.must(m, m.EmitCmp(b.block, ir.CmpULt, n, b.num(m, i64(countMax))), ir.AssertNoOverflow, "too many owners")
-	b.set(m, p, 4, ir.TyU16, b.bin(m, ir.BinAdd, n, b.num(m, 1)))
+	b.set(m, r, 0, ir.TyI64, b.bin(m, ir.BinAdd, n, b.num(m, 1)))
 	b.jump(m, out)
 	b.block = out
 	b.done(m)
 	return f
 }
 
-// emitFree adds free(address): the slot goes to the free list of its pool.
-func emitFree(m *ir.Module, global u32) u32 {
-	tys := [1]u32{ir.TyI64}
-	f := m.AddFunc("fmir.free", tys[:], ir.TyVoid)
+// emitRelease adds release(address, list) -> list: one owner less. A dead object goes into the
+// list of `drop`.
+func emitRelease(m *ir.Module, find u32) u32 {
+	tys := [2]u32{ir.TyI64, ir.TyI64}
+	f := m.AddFunc("fmir.release", tys[:], ir.TyI64)
 	var b build
 	b.fid = f
 	b.block = m.AddBlock(f, ir.HintNone)
-	p := m.FuncParamVal(f, 0)
-	pool := b.bin(m, ir.BinAdd, b.pools(m, global), b.bin(m, ir.BinMul, b.get(m, p, 6, ir.TyU16), b.num(m, 8)))
-	b.set(m, p, 8, ir.TyI64, b.get(m, pool, 0, ir.TyI64))
-	b.set(m, pool, 0, ir.TyI64, p)
-	b.set(m, pool, 16, ir.TyI64, b.bin(m, ir.BinSub, b.get(m, pool, 16, ir.TyI64), b.num(m, 1)))
-	b.done(m)
+	less := m.AddBlock(f, ir.HintNone)
+	dead := m.AddBlock(f, ir.HintNone)
+	out := m.AddBlock(f, ir.HintNone)
+	list := m.FuncParamVal(f, 1)
+	r := b.ask(m, find, m.FuncParamVal(f, 0), 0)
+	b.fork(m, b.isZero(m, r), out, less)
+	b.block = less
+	n := b.get(m, r, 0, ir.TyI64)
+	b.must(m, m.EmitCmp(b.block, ir.CmpSLt, b.num(m, 0), n), ir.AssertLinear, "the slot was already returned")
+	left := b.bin(m, ir.BinSub, n, b.num(m, 1))
+	b.set(m, r, 0, ir.TyI64, left)
+	b.fork(m, b.isZero(m, b.bin(m, ir.BinAnd, left, b.num(m, uniqueMark-1))), dead, out)
+	b.block = dead
+	b.set(m, r, 0, ir.TyI64, b.bin(m, ir.BinSub, b.num(m, 0), list))
+	m.EmitRet(b.block, r)
+	b.block = out
+	m.EmitRet(b.block, list)
 	return f
 }
 
-// emitDrop adds drop(reference): one owner less. An object without owners drops its fields
-// and is freed. Dead objects wait in a list, so a long chain needs no stack.
-func emitDrop(m *ir.Module, free u32) u32 {
+// emitDrop adds drop(address). A dead object drops the addresses in it, and then its slot is
+// free. Dead objects wait in a list, so a long chain needs no stack.
+func emitDrop(g const *Graph, lay Layout, m *ir.Module, pl const *Plan, global u32, release u32) u32 {
 	tys := [1]u32{ir.TyI64}
 	f := m.AddFunc("fmir.drop", tys[:], ir.TyVoid)
 	var b build
 	b.fid = f
-	entry := m.AddBlock(f, ir.HintNone)
-	head := m.AddBlock(f, ir.HintLoopHeader) // next reference in `cur`
-	look := m.AddBlock(f, ir.HintNone)
-	owned := m.AddBlock(f, ir.HintNone)
-	dead := m.AddBlock(f, ir.HintNone)
-	plain := m.AddBlock(f, ir.HintNone)
-	queue := m.AddBlock(f, ir.HintNone)
-	more := m.AddBlock(f, ir.HintNone) // the reference is finished: next field of `obj`
-	field := m.AddBlock(f, ir.HintNone)
-	load := m.AddBlock(f, ir.HintNone)
-	last := m.AddBlock(f, ir.HintNone)
-	pop := m.AddBlock(f, ir.HintNone)
-	start := m.AddBlock(f, ir.HintNone)
+	b.block = m.AddBlock(f, ir.HintNone)
+	list := b.slot(m, b.num(m, 0))
+	next := b.slot(m, b.num(m, 0)) // distance of the next element in the object
+	base := b.pools(m, global)
+	b.put(m, list, b.ask(m, release, m.FuncParamVal(f, 0), b.num(m, 0)))
+	head := m.AddBlock(f, ir.HintLoopHeader)
+	some := m.AddBlock(f, ir.HintNone)
 	out := m.AddBlock(f, ir.HintLoopExit)
-	pty := m.Types.InternPtr(ir.TyI64, ir.AddrStack, true)
-	b.block = entry
-	var v [4]u32 // cur, obj, next field of obj, list
-	for i := usize(0); i < 4; i++ {
-		v[i] = b.op(m, ir.Inst{Op: ir.OpAlloca, TypeID: ir.TyI64}, pty)
-		_ = b.op(m, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: v[i], B: b.num(m, 0)}, ir.TyVoid)
-	}
-	b.put(m, v[0], m.FuncParamVal(f, 0))
 	b.jump(m, head)
 	b.block = head
-	p := b.address(m, b.take(m, v[0]))
-	b.fork(m, b.isZero(m, p), more, look)
-	b.block = look
-	b.fork(m, b.isZero(m, b.get(m, p, 3, ir.TyU8)), more, owned)
-	b.block = owned
-	n := b.get(m, p, 4, ir.TyU16)
-	b.must(m, m.EmitCmp(b.block, ir.CmpNe, n, b.num(m, 0)), ir.AssertLinear, "the slot was already returned")
-	left := b.bin(m, ir.BinSub, n, b.num(m, 1))
-	b.set(m, p, 4, ir.TyU16, left)
-	b.fork(m, b.isZero(m, left), dead, more)
-	b.block = dead
-	b.fork(m, m.EmitCmp(b.block, ir.CmpEq, b.get(m, p, 2, ir.TyU8), b.num(m, 1)), plain, queue)
-	b.block = plain
-	b.call(m, free, p)
-	b.jump(m, more)
-	b.block = queue
-	b.set(m, p, 8, ir.TyI64, b.take(m, v[3]))
-	b.put(m, v[3], p)
-	b.jump(m, more)
-	b.block = more
-	obj := b.take(m, v[1])
-	b.fork(m, b.isZero(m, obj), pop, field)
-	b.block = field
-	k := b.take(m, v[2])
-	b.fork(m, m.EmitCmp(b.block, ir.CmpULt, k, b.get(m, obj, 0, ir.TyU16)), load, last)
-	b.block = load
-	b.put(m, v[0], b.get(m, b.bin(m, ir.BinAdd, obj, b.bin(m, ir.BinMul, k, b.num(m, 8))), ObjHeader, ir.TyI64))
-	b.put(m, v[2], b.bin(m, ir.BinAdd, k, b.num(m, 1)))
-	b.jump(m, head)
-	b.block = last
-	b.call(m, free, obj)
-	b.jump(m, pop)
-	b.block = pop
-	q := b.take(m, v[3])
-	b.fork(m, b.isZero(m, q), out, start)
-	b.block = start
-	b.put(m, v[3], b.get(m, q, 8, ir.TyI64))
-	b.put(m, v[1], q)
-	b.put(m, v[2], b.num(m, 0))
-	b.jump(m, more)
+	r := b.take(m, list)
+	b.fork(m, b.isZero(m, r), out, some)
+	b.block = some
+	b.put(m, list, b.bin(m, ir.BinSub, b.num(m, 0), b.get(m, r, 0, ir.TyI64)))
+	for i := u32(0); i < pl.SiteCnt; i++ {
+		s := pl.Sites[i]
+		if !pooled(s.Place) { continue }
+		yes := m.AddBlock(f, ir.HintNone)
+		no := m.AddBlock(f, ir.HintNone)
+		pool := b.bin(m, ir.BinAdd, base, b.num(m, i64(s.Pool)))
+		x := b.bin(m, ir.BinSub, r, b.bin(m, ir.BinAdd, pool, b.num(m, i64(PoolHeader))))
+		b.fork(m, m.EmitCmp(b.block, ir.CmpULt, x, b.num(m, i64(s.Slots)*i64(SlotHeader))), yes, no)
+		b.block = yes
+		k := b.bin(m, ir.BinUDiv, x, b.num(m, i64(SlotHeader)))
+		elem := g.elemOfSite(s.Node)
+		if g.HasPointer(elem) {
+			obj := b.bin(m, ir.BinAdd, b.bin(m, ir.BinAdd, pool, b.num(m, i64(PoolHeader)+i64(s.Slots)*i64(SlotHeader))), b.bin(m, ir.BinMul, k, b.num(m, i64(s.Stride))))
+			each := i64(g.SizeIn(elem, lay))
+			top := m.AddBlock(f, ir.HintLoopHeader)
+			body := m.AddBlock(f, ir.HintNone)
+			free := m.AddBlock(f, ir.HintNone)
+			b.put(m, next, b.num(m, 0))
+			b.jump(m, top)
+			b.block = top
+			off := b.take(m, next)
+			b.fork(m, m.EmitCmp(b.block, ir.CmpULe, b.bin(m, ir.BinAdd, off, b.num(m, each)), b.num(m, i64(s.Stride))), body, free)
+			b.block = body
+			b.put(m, next, b.bin(m, ir.BinAdd, off, b.num(m, each)))
+			at := b.bin(m, ir.BinAdd, obj, off)
+			for leaf := u32(0); leaf < g.Leaves(elem); leaf++ {
+				if !g.isPtr(g.leafOf(elem, leaf)) { continue }
+				p := b.get(m, at, g.placeIn(elem, leaf, lay), lowInt(TUsize, lay.Word))
+				b.put(m, list, b.ask(m, release, p, b.take(m, list)))
+			}
+			b.jump(m, top)
+			b.block = free
+		}
+		b.set(m, r, 0, ir.TyI64, b.bin(m, ir.BinSub, b.num(m, 0), b.get(m, pool, 0, ir.TyI64)))
+		b.set(m, pool, 0, ir.TyI64, b.bin(m, ir.BinAdd, k, b.num(m, 1)))
+		b.set(m, pool, 16, ir.TyI64, b.bin(m, ir.BinSub, b.get(m, pool, 16, ir.TyI64), b.num(m, 1)))
+		b.jump(m, head)
+		b.block = no
+	}
+	_ = b.op(m, ir.Inst{Op: ir.OpUnreachable}, ir.TyVoid)
 	b.block = out
 	b.done(m)
 	return f
 }
+
+// elemOfSite is the type of the elements that an allocation makes.
+func (g const *Graph) elemOfSite(node u32) u32 {
+	ty := g.TypeOf(g.Nodes[node].Dst)
+	return g.Unfold(g.Types[ty].Elem)
+}
+
+// ElemOfSite is for other packages.
+func (g const *Graph) ElemOfSite(node u32) u32 { return g.elemOfSite(node) }
 
 func (b *build) put(m *ir.Module, slot u32, v u32) { _ = b.op(m, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: v}, ir.TyVoid) }
 func (b *build) take(m *ir.Module, slot u32) u32 { return b.op(m, ir.Inst{Op: ir.OpLoad, A: slot}, ir.TyI64) }

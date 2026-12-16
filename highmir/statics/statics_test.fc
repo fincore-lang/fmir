@@ -88,7 +88,7 @@ func refuses(t *testing.T, text string, why string) {
 
 func TestRefusals(t *testing.T) {
 	refuses(t, "var @x: u8\nvar @x: u8\n\nfunc @f() {\n  ret\n}\n", "not unique")
-	refuses(t, "var @x: ref\n\nfunc @f() {\n  ret\n}\n", "a variable has a number type")
+	refuses(t, "var @x: rel(2)\n\nfunc @f() {\n  ret\n}\n", "a variable has a number type")
 	refuses(t, "var @x: u8\n\nfunc @f() -> u16 {\n  %0: u16 = var_get @x\n  ret %0\n}\n", "wrong type")
 	refuses(t, "var @x: u8\n\nfunc @f(%0: u16) {\n  var_set @x, %0\n  ret\n}\n", "must have type u8")
 	refuses(t, "var @x: struct(u8, u8)\n\nfunc @f(%0: u8) -> u8 {\n  %1: u8 = var_get @x[%0]\n  ret %1\n}\n", "constant number of a field")

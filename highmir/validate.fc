@@ -200,7 +200,7 @@ func isBoolOrInt(ty u32) bool { return ty == TBool || IsInt(ty) }
 // scalarType checks a type used for a parameter, a result or a scalar value, at the current point.
 func (c *Check) scalarType(g const *Graph, ty u32) bool {
 	k := g.KindOf(ty)
-	if isPlain(ty) || k == TKRef { return true }
+	if isPlain(ty) || k == TKPtr { return true }
 	if g.IsAggregate(ty) { return c.wholeType(g, ty, maxNest) }
 	if k == TKStep || k == TKCont {
 		t := g.Types[ty].Pred
@@ -214,12 +214,12 @@ func (c *Check) scalarType(g const *Graph, ty u32) bool {
 	}
 	if k == TKFn {
 		t := g.Types[ty]
-		ok := isPlain(t.Elem) || t.Elem == TRef
+		ok := isPlain(t.Elem) || g.isPtr(t.Elem)
 		for i := u32(0); i < t.Len; i++ {
 			p := g.Args[t.Pred+i]
-			if !isPlain(p) && p != TRef { ok = false }
+			if !isPlain(p) && !g.isPtr(p) { ok = false }
 		}
-		if !ok { return c.fail(g, EType, 0, "a function value can use only integers, bool and ref") }
+		if !ok { return c.fail(g, EType, 0, "a function value can use only integers, bool and addresses") }
 		return true
 	}
 	if k == TKArray { return c.fail(g, EEscape, 0, "an array type is not allowed here; a local array cannot leave its function or branch") }
@@ -255,7 +255,7 @@ func (c *Check) useAs(g const *Graph, v u32, want u32) bool {
 	if (k == TKStep || k == TKCont) && g.KindOf(ty) == k { return c.fail(g, EPrompt, v, "belongs to another prompt") }
 	if IsInt(want) || IsFloat(want) { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
 	if k == TKBool { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
-	if k == TKRef { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
+	if k == TKPtr || k == TKSlice || k == TKStr { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
 	if g.IsAggregate(want) { return c.fail2(g, v, "must be the same structure or array value", TNone, ", it has type ", ty) }
 	if k == TKRel { return c.fail2(g, v, "must be a relation with the right number of columns", TNone, ", it has type ", ty) }
 	return c.fail2(g, v, "must have the same function type", TNone, ", it has type ", ty)
@@ -265,7 +265,9 @@ func typeWord(g const *Graph, ty u32) string {
 	k := g.KindOf(ty)
 	if IsInt(ty) || IsFloat(ty) { return IntName(ty) }
 	if k == TKBool { return "bool" }
-	if k == TKRef { return "ref" }
+	if k == TKPtr { return "ptr" }
+	if k == TKSlice { return "slice" }
+	if k == TKStr { return "str" }
 	if k == TKFn { return "fn" }
 	if k == TKStruct { return "struct" }
 	if k == TKVec { return "array" }
@@ -282,16 +284,17 @@ func (c *Check) fail2(g const *Graph, v u32, what string, want u32, mid string, 
 	return c.fail(g, EOperand, v, string(b[:n]))
 }
 
-// useMemory accepts a local array or a reference to a buffer.
+// useArray accepts a local array or a buffer of a region.
 func (c *Check) useArray(g const *Graph, v u32) bool {
 	if !c.use(g, v) { return false }
 	k := g.KindOf(g.TypeOf(v))
-	if k != TKArray && k != TKRef && k != TKBuf { return c.fail(g, EOperand, v, "must be a local array, a buffer or a ref") }
+	if k != TKArray && k != TKBuf { return c.fail(g, EOperand, v, "must be a local array or a buffer") }
 	return true
 }
 
 func (c *Check) dstIs(g const *Graph, want u32) bool {
-	if g.TypeOf(g.Nodes[c.node].Dst) == want { return true }
+	have := g.TypeOf(g.Nodes[c.node].Dst)
+	if have == want || ((g.isPtr(want) || g.IsAggregate(want)) && g.SameRep(have, want)) { return true }
 	return c.fail(g, EType, 0, "result has the wrong type")
 }
 
@@ -318,7 +321,7 @@ func (c *Check) args(g const *Graph, n const *Node, callee u32, fnTy u32) bool {
 		if ty == TBytes {
 			v := g.Args[n.ArgStart+k]
 			if !c.use(g, v) { return false }
-			if q := g.Types[g.TypeOf(v)]; q.Kind != TKArray || q.Elem != TU8 { return c.fail(g, EOperand, v, "must be a local array of u8") }
+			if q := g.Types[g.TypeOf(v)]; (q.Kind != TKArray && q.Kind != TKSlice && q.Kind != TKStr) || q.Elem != TU8 { return c.fail(g, EOperand, v, "must be a local array of u8, a slice of u8 or a text") }
 			continue
 		}
 		if g.KindOf(ty) == TKArray { ty = TU8 } // the callee reports its own signature
@@ -555,7 +558,7 @@ func (c *Check) region(g const *Graph, r u32, at place, depth u32) u8 decreases(
 			return endNone
 		}
 		op := n.Op
-		noDst := (op == NCall && n.Callee < g.FuncCount && g.Funcs[n.Callee].Result == TNone) || op == NDefer || op == NDispose || op == NPut || op == NWrite || op == NStore || op == NGlobalStore || op == NVarSet || op == NYield || op == NRet || op == NNext || op == NBreak
+		noDst := (op == NCall && n.Callee < g.FuncCount && g.Funcs[n.Callee].Result == TNone) || op == NDefer || op == NDispose || op == NPut || op == NWrite || op == NStore || op == NVarSet || op == NYield || op == NRet || op == NNext || op == NBreak
 		if op != NIf && op != NLoop && !hasBody(op) && noDst != (n.Dst == 0) { _ = c.fail(g, EStructure, 0, "result is missing or not allowed"); return endNone }
 		if op == NIf {
 			ty := g.TypeOf(n.Dst)
@@ -667,7 +670,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 	if op == NEq || op == NNe {
 		if !c.use(g, n.A) || !c.use(g, n.B) { return false }
 		want := g.Erase(g.TypeOf(n.A))
-		if want != TBool && want != TRef && !IsInt(want) { want = TU8 }
+		if want != TBool && !g.isPtr(want) && !IsInt(want) { want = TU8 }
 		return c.useAs(g, n.A, want) && c.useAs(g, n.B, want) && c.dstIs(g, TBool)
 	}
 	if op == NAdd || op == NSub || op == NMul {
@@ -730,26 +733,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 	}
 	if op == NRead { return c.useArray(g, n.A) && c.useIndex(g, n.B) && c.dstIs(g, elemOf(g, n.A)) }
 	if op == NWrite { return c.useArray(g, n.A) && c.useIndex(g, n.B) && c.useAs(g, n.C, elemOf(g, n.A)) }
-	if op == NNil { return c.dstIs(g, TRef) }
-	if op == NNewBuf {
-		if n.Imm == 0 { return c.fail(g, ENode, 0, "element size must not be 0") }
-		return c.useIndex(g, n.A) && c.dstIs(g, TRef)
-	}
-	if op == NNewObj {
-		if n.Imm > MaxFields { return c.fail(g, ENode, 0, "an object has up to 64 fields") }
-		return c.dstIs(g, TRef)
-	}
-	if op == NSlice { return c.useAs(g, n.A, TRef) && c.useIndex(g, n.B) && c.dstIs(g, TRef) }
-	if op == NLoad || op == NStore {
-		if n.Imm >= MaxFields { return c.fail(g, ENode, 0, "field number must be below 64") }
-		if op == NLoad { return c.useAs(g, n.A, TRef) && c.dstIs(g, TRef) }
-		return c.useAs(g, n.A, TRef) && c.useAs(g, n.B, TRef)
-	}
-	if op == NGlobalLoad || op == NGlobalStore {
-		if n.Imm >= MaxGlobals { return c.fail(g, ENode, 0, "global number must be below 64") }
-		if op == NGlobalLoad { return c.dstIs(g, TRef) }
-		return c.useAs(g, n.A, TRef)
-	}
+	if isMemory(op) { return c.memory(g, n) }
 	if op == NDatalog { return c.datalog(g, n) }
 	if isWhole(op) { return c.whole(g, n) }
 	if isFloatOp(op) { return c.float(g, n) }
@@ -832,6 +816,7 @@ func ValidateFor(g const *Graph, lay Layout, c *Check) bool {
 	if g.Full { return c.fail(g, EFull, 0, "a graph table is full, the graph is not complete") }
 	for v := u32(0); v < g.ValueCount; v++ { c.vis[v] = visNone }
 	for r := u32(0); r < g.RegionCount; r++ { c.regionSeen[r] = false }
+	c.memoryTypes(g)
 	c.statics(g)
 	for f := u32(0); f < g.FuncCount; f++ { _ = c.function(g, f) }
 	return c.OK

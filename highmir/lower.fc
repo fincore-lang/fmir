@@ -10,14 +10,15 @@
 //   local array       -> OpAlloca and OpZeroInit; OpAssert/AssertBounds before each access
 // All slots are allocated in the entry block, so a loop does not grow the stack.
 //
-// Objects, global cells and function values need a memory plan: see LowerPlanned and plan.fc.
+// Objects and variables are in lowermem.fc. Where an object lives is a memory plan, see plan.fc:
 //   frame object      -> OpAlloca; a counter chooses the slot if the plan has several
 //   caller's frame    -> hidden parameters with the addresses, after the other parameters
 //   arena object      -> OpRegionAlloc; OpRegionEnter/Exit in the function of its scope
 //   pool object       -> calls of fmir.take, fmir.retain and fmir.drop, where owner.fc says
+//   heap, or no plan  -> fmir.heap.take
 //   function value    -> its number + 1; an indirect call compares it with each candidate
-// Every check of the interpreter stays: nil, kind, bounds, size. Lower without a plan reports
-// such a node in lw.Error. Datalog nodes are not translated.
+// Every check of the interpreter stays: nil, bounds, size. Lower without a plan and without a
+// heap reports an allocation in lw.Error. Datalog nodes are not translated.
 //
 // Function `f` of the graph becomes FuncID `f` of the module. An extern function has no blocks.
 package highmir pure
@@ -55,11 +56,14 @@ type Lowering struct {
 	fnTake u32
 	fnRetain u32
 	fnDrop u32
-	fnFree u32
-	pools u32 // globals
-	cells u32
+	fnFind u32
+	fnRelease u32
+	fnHeap u32
+	fnMove u32
+	HeapBytes u32 // size of the heap for objects without another place, 0 = none
+	pools u32 // global
 	statics u32 // global with the variables of the program, see static.fc
-	staticAt [MaxStatics]u32 // first leaf of each
+	staticAt [MaxStatics]u32 // first byte of each
 	// Bytes of OpAlloca for each function: objects and local arrays, and other slots.
 	FrameObjects [MaxFuncs]u32
 	FrameSlots   [MaxFuncs]u32
@@ -77,7 +81,8 @@ type frameSlot struct {
 func lowType(g const *Graph, ty u32, word u32) u32 {
 	if g.Erase(ty) == TBool { return ir.TyBool }
 	if ty == TBytes { return ir.TyRawPtr }
-	if g.KindOf(ty) == TKRef || g.KindOf(ty) == TKFn || isToken(g.KindOf(ty)) { return ir.TyI64 }
+	if g.isPtr(ty) { return lowInt(TUsize, word) }
+	if g.KindOf(ty) == TKFn || isToken(g.KindOf(ty)) { return ir.TyI64 }
 	return lowInt(g.Erase(ty), word)
 }
 
@@ -296,9 +301,9 @@ func (lw *Lowering) storage(m *ir.Module, bytes u32) u32 {
 }
 
 func (lw *Lowering) objectSlots(m *ir.Module, pl const *Plan, n const *Node, id u32) bool {
-	if n.Op == NNewBuf || n.Op == NNewObj {
+	if allocates(n.Op) {
+		if !pl.Active || pl.OfNode[id] == 0 { return true } // allocate() reports it
 		k := pl.OfNode[id]
-		if k == 0 { return true } // region() reports it
 		s := pl.Sites[k-1]
 		if s.Place == PlaceFrame {
 			if s.Slots == 0 || s.Slots > 65536 || s.Stride == 0 { lw.Error = "bad plan"; return false }
@@ -311,7 +316,7 @@ func (lw *Lowering) objectSlots(m *ir.Module, pl const *Plan, n const *Node, id 
 				lw.count[k-1] = p
 			}
 		}
-	} else if n.Op == NCall {
+	} else if n.Op == NCall && pl.Active {
 		for i := u32(0); i < pl.SiteCnt; i++ {
 			s := pl.Sites[i]
 			if s.Func != n.Callee || s.Place != PlaceCaller { continue }
@@ -381,154 +386,25 @@ func (lw *Lowering) jump(m *ir.Module, to u32) { _ = lw.emit(m, ir.Inst{Op: ir.O
 // endsWithYield reports whether control reaches the code after a validated region.
 func endsWithYield(g const *Graph, r u32) bool { return g.Nodes[g.Regions[r].Last].Op == NYield }
 
-// Pools is the global of all pools, and Drop the function that returns an owner.
+// Pools is the global of all pools. Counting lists the functions that work with owners; `drop`
+// calls `release`, and both `release` and `retain` call `find`.
 func (lw const *Lowering) Pools() u32 { return lw.pools }
 func (lw const *Lowering) Drop() u32 { return lw.fnDrop }
 func (lw const *Lowering) Take() u32 { return lw.fnTake }
 func (lw const *Lowering) Retain() u32 { return lw.fnRetain }
-func (lw const *Lowering) Free() u32 { return lw.fnFree }
+func (lw const *Lowering) Release() u32 { return lw.fnRelease }
+func (lw const *Lowering) Find() u32 { return lw.fnFind }
 
 func (lw *Lowering) num(m *ir.Module, k i64) u32 { return m.EmitConstInt(lw.block, ir.TyI64, k) }
 
 func (lw *Lowering) at(m *ir.Module) build { return build{fid: lw.fid, block: lw.block, bits: lw.lay.Word} }
 
-// object checks a reference and returns the address of its object and the offset.
-func (lw *Lowering) object(m *ir.Module, ref u32, kind u32) (u32, u32) {
-	b := lw.at(m)
-	b.must(m, m.EmitCmp(b.block, ir.CmpNe, ref, b.num(m, 0)), ir.AssertNotNull, "use of nil")
-	p := b.address(m, ref)
-	b.must(m, m.EmitCmp(b.block, ir.CmpEq, b.get(m, p, 2, ir.TyU8), b.num(m, i64(kind))), ir.AssertBounds, "wrong kind of object")
-	return p, b.bin(m, ir.BinLShr, ref, b.num(m, refShift))
-}
-
-// allocate returns the address of a new object with a header and a payload of zeros.
-func (lw *Lowering) allocate(g const *Graph, m *ir.Module, pl const *Plan, n const *Node, id u32) u32 {
-	k := pl.OfNode[id]
-	if k == 0 { return 0 }
-	s := pl.Sites[k-1]
-	b := lw.at(m)
-	size := b.num(m, i64(n.Imm))
-	bytes := b.num(m, i64(n.Imm)*8)
-	var kind i64 = 2
-	if n.Op == NNewBuf {
-		kind = 1
-		count := lw.wide(m, lw.low[n.A], g.Erase(g.TypeOf(n.A)))
-		// The product must not wrap.
-		if Bits(g.Erase(g.TypeOf(n.A)), lw.lay.Word) == 64 && n.Imm != 0 { b.must(m, m.EmitCmp(b.block, ir.CmpULe, count, b.num(m, i64(0xFFFFFFFF/n.Imm))), ir.AssertNoOverflow, "size of a buffer") }
-		size = b.bin(m, ir.BinMul, count, size)
-		bytes = size
-	}
-	if s.Stride < ObjHeader { return 0 }
-	b.must(m, m.EmitCmp(b.block, ir.CmpULe, bytes, b.num(m, i64(s.Stride-ObjHeader))), ir.AssertNoOverflow, "the object is larger than its slot")
-	var p u32 = 0
-	var class i64 = 0
-	if s.Place == PlaceFrame || s.Place == PlaceCaller {
-		p = lw.sites[k-1]
-		if s.Place == PlaceFrame && s.Slots > 1 {
-			i := b.take(m, lw.count[k-1])
-			b.must(m, m.EmitCmp(b.block, ir.CmpULt, i, b.num(m, i64(s.Slots))), ir.AssertBounds, "more objects than slots")
-			b.put(m, lw.count[k-1], b.bin(m, ir.BinAdd, i, b.num(m, 1)))
-			p = b.bin(m, ir.BinAdd, p, b.bin(m, ir.BinMul, i, b.num(m, i64(s.Stride))))
-		}
-	} else if s.Place == PlaceArena {
-		// In a callee the token is 0: the region belongs to a caller.
-		token := lw.token
-		if token == 0 { token = b.num(m, 0) }
-		whole := b.bin(m, ir.BinAnd, b.bin(m, ir.BinAdd, bytes, b.num(m, i64(ObjHeader)+7)), b.num(m, -8))
-		q := b.op(m, ir.Inst{Op: ir.OpRegionAlloc, A: token, B: whole}, ir.TyRawPtr)
-		p = b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastPtrToInt, A: q}, ir.TyI64)
-	} else {
-		class = i64(classUnique)
-		if s.Place == PlaceRC { class = i64(classRC) }
-		start := m.ArgCount
-		_ = m.AddArg(b.num(m, i64(s.Pool)))
-		_ = m.AddArg(b.num(m, i64(s.Stride)))
-		_ = m.AddArg(b.num(m, i64(s.Slots)))
-		p = b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: lw.fnTake, B: start, C: 3}, ir.TyI64)
-	}
-	if s.Place != PlaceArena { _ = b.op(m, ir.Inst{Op: ir.OpZeroInit, A: b.ptr(m, p), B: s.Stride}, ir.TyVoid) }
-	b.set(m, p, 0, ir.TyU16, size)
-	b.set(m, p, 2, ir.TyU8, b.num(m, kind))
-	b.set(m, p, 3, ir.TyU8, b.num(m, class))
-	b.set(m, p, 4, ir.TyU16, b.num(m, 1))
-	b.set(m, p, 6, ir.TyU16, b.num(m, i64(s.Pool/8)))
-	return p
-}
-
-// swap stores a reference and gives the old one back.
-func (lw *Lowering) swap(m *ir.Module, pl const *Plan, p u32, off u32, v u32) {
-	b := lw.at(m)
-	if pl.PoolBytes == 0 { b.set(m, p, off, ir.TyI64, v); return }
-	old := b.get(m, p, off, ir.TyI64)
-	b.set(m, p, off, ir.TyI64, v)
-	b.call(m, lw.fnDrop, old)
-}
-
-func (lw *Lowering) cell(m *ir.Module, k u32) u32 {
-	p := lw.emit(m, ir.Inst{Op: ir.OpAddrGlobal, A: lw.cells}, ir.TyRawPtr)
-	return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastPtrToInt, A: p}, ir.TyI64)
-}
-
-// events emits the retain and drop calls of one list.
-func (lw *Lowering) events(m *ir.Module, head u32) {
-	b := lw.at(m)
-	for k := usize(0); k < maxEvents && head != 0; k++ {
-		e := lw.own.Events[head]
-		if e.Retain { b.call(m, lw.fnRetain, lw.low[e.Val]) } else { b.call(m, lw.fnDrop, lw.low[e.Val]) }
-		head = e.Next
-	}
-}
-
-// memory translates operations on objects, cells and function values.
-func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const *Node, id u32) (u32, bool) {
-	op := n.Op
-	// A buffer of a region needs no plan.
-	if !pl.Active && g.KindOf(g.TypeOf(n.A)) != TKBuf { return 0, false }
-	a := lw.low[n.A]
-	b := lw.at(m)
-	if op == NNil { return b.num(m, 0), true }
-	if op == NFuncRef { return b.num(m, i64(n.Callee)+1), true }
-	if op == NEq { return b.eq(m, ir.CmpEq, a, lw.low[n.B]), true }
-	if op == NNe { return b.eq(m, ir.CmpNe, a, lw.low[n.B]), true }
-	if op == NNewBuf || op == NNewObj {
-		p := lw.allocate(g, m, pl, n, id)
-		if p == 0 { lw.Error = "an allocation has no place in the plan" }
-		return p, p != 0
-	}
-	if op == NGlobalLoad { return b.get(m, lw.cell(m, n.Imm), n.Imm*8, ir.TyI64), true }
-	if op == NGlobalStore { lw.swap(m, pl, lw.cell(m, n.Imm), n.Imm*8, a); return 0, true }
-	if op == NLoad || op == NStore {
-		p, _ := lw.object(m, a, 2)
-		b.must(m, m.EmitCmp(b.block, ir.CmpULt, b.num(m, i64(n.Imm)), b.get(m, p, 0, ir.TyU16)), ir.AssertBounds, "field out of bounds")
-		if op == NLoad { return b.get(m, p, ObjHeader+n.Imm*8, ir.TyI64), true }
-		lw.swap(m, pl, p, ObjHeader+n.Imm*8, lw.low[n.B])
-		return 0, true
-	}
-	if op == NSlice || op == NRead || op == NWrite {
-		p, off := lw.object(m, a, 1)
-		idx := lw.wide(m, lw.low[n.B], g.Erase(g.TypeOf(n.B)))
-		at := b.bin(m, ir.BinAdd, off, idx)
-		size := b.get(m, p, 0, ir.TyU16)
-		if Bits(g.Erase(g.TypeOf(n.B)), lw.lay.Word) == 64 { b.must(m, m.EmitCmp(b.block, ir.CmpULe, idx, size), ir.AssertBounds, "index out of bounds") } // the sum can wrap
-		if op == NSlice {
-			b.must(m, m.EmitCmp(b.block, ir.CmpULe, at, size), ir.AssertBounds, "slice out of bounds")
-			return b.bin(m, ir.BinAdd, a, b.bin(m, ir.BinShl, idx, b.num(m, refShift))), true
-		}
-		b.must(m, m.EmitCmp(b.block, ir.CmpULt, at, size), ir.AssertBounds, "buffer index out of bounds")
-		elem := b.ptr(m, b.bin(m, ir.BinAdd, p, at))
-		if op == NRead { return b.op(m, ir.Inst{Op: ir.OpLoad, A: elem, B: ObjHeader}, ir.TyU8), true }
-		_ = b.op(m, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: elem, B: lw.low[n.C], C: ObjHeader}, ir.TyVoid)
-		return 0, true
-	}
-	return 0, false
-}
-
-func (b *build) eq(m *ir.Module, op u8, x u32, y u32) u32 { return m.EmitCmp(b.block, op, x, y) }
-
 func (lw *Lowering) call(g const *Graph, m *ir.Module, pl const *Plan, n const *Node, id u32, callee u32) u32 {
 	for k := u32(0); k+1 < n.ArgCount; k++ {
 		if g.TypeOf(g.Param(callee, k)) != TBytes { continue }
-		size := lw.num(m, i64(g.Types[g.TypeOf(g.Args[n.ArgStart+k])].Len))
+		from := g.TypeOf(g.Args[n.ArgStart+k])
+		var size u32 = 0
+		if g.IsAggregate(from) { size = lw.address(m, lw.leaf[lw.low[g.Args[n.ArgStart+k]]+1]) } else { size = lw.num(m, i64(g.Types[from].Len)) }
 		lw.assertTrue(m, lw.cmp(m, ir.CmpULe, lw.wide(m, lw.low[g.Args[n.ArgStart+k+1]], TUsize), size), ir.AssertBounds, "more bytes than the array has")
 	}
 	for k := u32(0); k < n.ArgCount; k++ {
@@ -538,20 +414,25 @@ func (lw *Lowering) call(g const *Graph, m *ir.Module, pl const *Plan, n const *
 	var addr [64]u32
 	for k := u32(0); k < n.ArgCount && k < 64; k++ {
 		ty := g.TypeOf(g.Args[n.ArgStart+k])
-		if g.inMemory(callee, ty) { addr[k] = lw.place(m, lw.argAt[n.ArgStart+k]) }
+		if g.TypeOf(g.Param(callee, k)) == TBytes && g.IsAggregate(ty) { addr[k] = lw.pointer(m, lw.leaf[lw.low[g.Args[n.ArgStart+k]]]) } else if g.inMemory(callee, ty) { addr[k] = lw.place(m, lw.argAt[n.ArgStart+k]) }
 	}
 	start := m.ArgCount
 	var more u32 = 0
-	for k := u32(0); k < n.ArgCount && k < 64; k++ { more += lw.argument(g, m, callee, g.Args[n.ArgStart+k], addr[k]) - 1 }
-	if g.IsAggregate(g.TypeOf(n.Dst)) {
-		_ = m.AddArg(lw.place(m, lw.slot[n.Dst]))
-		_ = lw.emit(m, ir.Inst{Op: ir.OpCall, A: callee, B: start, C: n.ArgCount + more + 1}, ir.TyVoid)
-		return lw.restore(g, m, n.Dst)
+	var result u32 = 0
+	if g.IsAggregate(g.TypeOf(n.Dst)) { result = lw.place(m, lw.slot[n.Dst]); start = m.ArgCount }
+	for k := u32(0); k < n.ArgCount && k < 64; k++ {
+		if g.TypeOf(g.Param(callee, k)) == TBytes && addr[k] != 0 { _ = m.AddArg(addr[k]); continue }
+		more += lw.argument(g, m, callee, g.Args[n.ArgStart+k], addr[k]) - 1
 	}
+	if result != 0 { _ = m.AddArg(result); more++ }
 	if pl.Active {
 		for i := u32(0); i < lw.extraN; i++ {
 			if lw.extra[i].node == id { _ = m.AddArg(lw.extra[i].low); more++ }
 		}
+	}
+	if result != 0 {
+		_ = lw.emit(m, ir.Inst{Op: ir.OpCall, A: callee, B: start, C: n.ArgCount + more}, ir.TyVoid)
+		return lw.restore(g, m, n.Dst)
 	}
 	if n.Dst == 0 { return lw.emit(m, ir.Inst{Op: ir.OpCall, A: callee, B: start, C: n.ArgCount + more}, ir.TyVoid) }
 	return lw.emit(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: callee, B: start, C: n.ArgCount + more}, lowType(g, g.TypeOf(n.Dst), lw.lay.Word))
@@ -564,8 +445,8 @@ func (lw *Lowering) indirect(g const *Graph, m *ir.Module, pl const *Plan, f u32
 	join := m.AddBlock(f, ir.HintNone)
 	res := lw.slot[n.Dst]
 	for h := u32(0); h < g.FuncCount; h++ {
-		same := g.Funcs[h].ParamCount == t.Len && g.Erase(g.Funcs[h].Result) == t.Elem
-		for k := u32(0); k < t.Len && same; k++ { same = g.Erase(g.TypeOf(g.Param(h, k))) == g.Args[t.Pred+k] }
+		same := g.Funcs[h].ParamCount == t.Len && g.Funcs[h].Result != TNone && !g.Funcs[h].Extern && g.SameRep(g.Erase(g.Funcs[h].Result), t.Elem)
+		for k := u32(0); k < t.Len && same; k++ { same = g.SameRep(g.Erase(g.TypeOf(g.Param(h, k))), g.Args[t.Pred+k]) }
 		if !same || pl.Hidden(h) > 0 { continue }
 		yes := m.AddBlock(f, ir.HintNone)
 		no := m.AddBlock(f, ir.HintNone)
@@ -588,7 +469,7 @@ func (lw *Lowering) indirect(g const *Graph, m *ir.Module, pl const *Plan, f u32
 func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, r u32, out u32, level u32, depth u32) bool decreases(depth) {
 	if depth == 0 || level > MaxDepth { return false }
 	counted := pl.PoolBytes > 0
-	if counted { lw.events(m, lw.own.Start[r]) }
+	if counted { lw.events(g, m, lw.own.Start[r]) }
 	id := g.Regions[r].First
 	for at := u32(0); at < g.NodeCount && id != 0; at++ {
 		n := g.Nodes[id]
@@ -597,7 +478,7 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 		b := lw.low[n.B]
 		var v u32 = 0
 		// The end of a region leaves after its events.
-		if counted && (op == NYield || op == NRet || op == NBreak || op == NNext) { lw.events(m, lw.own.After[id]) }
+		if counted && (op == NYield || op == NRet || op == NBreak || op == NNext) { lw.events(g, m, lw.own.After[id]) }
 		if op == NYield {
 			if out != 0 { lw.save(g, m, out, a) }
 			return true
@@ -645,7 +526,7 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			v = lw.cmp(m, ir.CmpSLt, a, b)
 		} else if op == NSle {
 			v = lw.cmp(m, ir.CmpSLe, a, b)
-		} else if (op == NEq || op == NNe) && g.TypeOf(n.A) != TRef {
+		} else if op == NEq || op == NNe {
 			if op == NEq { v = lw.cmp(m, ir.CmpEq, a, b) } else { v = lw.cmp(m, ir.CmpNe, a, b) }
 		} else if op == NAnd {
 			v = m.EmitBin(lw.block, ir.BinAnd, ir.TyBool, a, b)
@@ -696,7 +577,7 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 				lw.enter(g, m, g.TypeOf(n.Dst), v, "refined result of if")
 			}
 		} else if op == NLoop {
-			if counted { lw.events(m, lw.own.Before[id]) }
+			if counted { lw.events(g, m, lw.own.Before[id]) }
 			for k := u32(0); k < n.ArgCount; k++ {
 				c := g.Args[n.ArgStart+n.ArgCount+k]
 				x := lw.low[g.Args[n.ArgStart+k]]
@@ -723,7 +604,7 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			if !ok { return false }
 			v = x
 		} else if isStatic(op) {
-			x, ok := lw.static(g, m, &n)
+			x, ok := lw.static(g, m, pl, &n)
 			if !ok { return false }
 			v = x
 		} else if hasBody(op) {
@@ -739,16 +620,16 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			x, ok := lw.indirect(g, m, pl, f, &n, id)
 			if !ok { return false }
 			v = x
-		} else {
+		} else if op == NFuncRef && pl.Active { v = lw.num(m, i64(n.Callee)+1) } else if op == NRead || op == NWrite { v = lw.regionBuf(g, m, &n) } else if isMemory(op) {
 			x, ok := lw.memory(g, m, pl, &n, id)
-			if !ok {
-				if len(lw.Error) == 0 { lw.Error = "this operation has no translation yet: objects and function values need a plan, and Datalog nodes are not translated" }
-				return false
-			}
+			if !ok { return false }
 			v = x
+		} else {
+			lw.Error = "this operation has no translation yet: function values need a plan, and Datalog nodes are not translated"
+			return false
 		}
 		if n.Dst != 0 { lw.low[n.Dst] = v }
-		if counted { lw.events(m, lw.own.After[id]) }
+		if counted { lw.events(g, m, lw.own.After[id]) }
 		id = n.Next
 	}
 	return false
@@ -789,14 +670,13 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 			ty := fn.Result
 			if k < fn.ParamCount { ty = g.TypeOf(g.Param(f, k)) }
 			if g.IsAggregate(ty) {
-				if pl.Active { lw.Error = "a memory plan and structures in one graph have no translation yet"; return false }
 				if k == fn.ParamCount { words++ } else { words += g.words(f, ty) }
 				if words > 64 { lw.Error = "the parameters of a function have more than 64 parts"; return false }
 				continue
 			}
 			if k < fn.ParamCount { words++ }
-			simple := ty == TNone || ty == TBytes || isPlain(g.Erase(ty)) || isToken(g.KindOf(ty))
-			if !simple && (!pl.Active || (g.KindOf(ty) != TKRef && g.KindOf(ty) != TKFn)) { lw.Error = "only integer and bool parameters and results have a translation without a plan"; return false }
+			simple := ty == TNone || ty == TBytes || isPlain(g.Erase(ty)) || g.isPtr(ty) || isToken(g.KindOf(ty))
+			if !simple && (!pl.Active || g.KindOf(ty) != TKFn) { lw.Error = "function values and relations as parameters and results have no translation without a plan"; return false }
 		}
 		if words > 64 { lw.Error = "the parameters of a function have more than 64 parts"; return false }
 		n := u32(0)
@@ -804,7 +684,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 			ty := g.TypeOf(g.Param(f, k))
 			if !g.IsAggregate(ty) { ptys[n] = lowType(g, ty, lw.lay.Word); n++; continue }
 			if g.inMemory(f, ty) { ptys[n] = ir.TyRawPtr; n++; continue }
-			for j := u32(0); j < g.Leaves(ty) && n < 64; j++ { ptys[n] = lowInt2(g.LeafType(ty, j), lw.lay.Word); n++ }
+			for j := u32(0); j < g.Leaves(ty) && n < 64; j++ { ptys[n] = lowType(g, g.LeafType(ty, j), lw.lay.Word); n++ }
 		}
 		if g.IsAggregate(fn.Result) { ptys[n] = ir.TyRawPtr; n++ }
 		for k := u32(0); k < hidden; k++ { ptys[n+k] = ir.TyI64 }
@@ -822,22 +702,18 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 		}
 	}
 	if pl.Active {
-		var cells u32 = 0
-		for i := u32(1); i < g.NodeCount; i++ {
-			n := g.Nodes[i]
-			if (n.Op == NGlobalLoad || n.Op == NGlobalStore) && n.Imm >= cells { cells = n.Imm + 1 }
-		}
-		if cells > 0 { lw.cells = m.AddGlobal("fmir.cells", m.Types.InternArray(ir.TyI64, cells), ir.AddrGeneric, true, false) }
 		if pl.PoolBytes > 0 {
-			lw.pools = m.AddGlobal("fmir.pools", m.Types.InternArray(ir.TyI64, pl.PoolBytes/8), ir.AddrGeneric, true, false)
+			lw.pools = lw.global(m, "fmir.pools", u64(pl.PoolBytes))
+			if len(lw.Error) > 0 { return false }
 			lw.fnTake = emitTake(m, lw.pools)
-			lw.fnRetain = emitRetain(m, pl.CountMax)
-			lw.fnFree = emitFree(m, lw.pools)
-			lw.fnDrop = emitDrop(m, lw.fnFree)
+			lw.fnFind = emitFind(m, pl, lw.pools)
+			lw.fnRetain = emitRetain(m, lw.fnFind, pl.CountMax)
+			lw.fnRelease = emitRelease(m, lw.fnFind)
+			lw.fnDrop = emitDrop(g, lay, m, pl, lw.pools, lw.fnRelease)
 		}
 		m.RegionInitBytes = (pl.ArenaBytes + 4095) & ^u32(4095)
 	}
-	if !lw.placeStatics(g, m) { return false }
+	if !lw.placeStatics(g, m) || !lw.prepareMemory(g, m, pl) { return false }
 	if lw.Tasks.Used && !lw.prepareTasks(g, m) { return false }
 	for f := u32(0); f < g.FuncCount; f++ {
 		fn := g.Funcs[f]
@@ -860,7 +736,9 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 			continue
 		}
 		if pl.Active {
-			k := fn.ParamCount
+			var k u32 = 0
+			for j := u32(0); j < fn.ParamCount; j++ { k += g.words(f, g.TypeOf(g.Param(f, j))) }
+			if lw.ret != 0 { k++ }
 			for i := u32(0); i < pl.SiteCnt; i++ {
 				if pl.Sites[i].Func == f && pl.Sites[i].Place == PlaceCaller { lw.sites[i] = m.FuncParamVal(f, k); k++ }
 			}
@@ -870,7 +748,10 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 			for v := u32(0); v < g.ValueCount; v++ { lw.own.Managed[v] = pl.Managed[v] }
 			if !lw.own.Function(g, f) { lw.Error = "a table of the owner analysis is full"; return false }
 		}
-		if !lw.slots(g, m, pl, fn.Body, MaxDepth) { return false }
+		if !lw.slots(g, m, pl, fn.Body, MaxDepth) {
+			if len(lw.Error) == 0 { lw.Error = "lowering failed" }
+			return false
+		}
 		for k := u32(0); k < fn.ParamCount; k++ {
 			p := g.Param(f, k)
 			if ty := g.TypeOf(p); g.inMemory(f, ty) {

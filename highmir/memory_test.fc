@@ -25,17 +25,17 @@ const nested = "func @sum(%0: {u8 | ule(self, 10)}, %1: u8) -> u8 {\n  %2: u8 = 
 	"    %16: u8 = add.trap %5, %3\n    next %16, %8\n  }\n  ret %4\n}\n"
 
 // keep allocates 100 buffers of 4096 bytes.
-const buffers = "func @buffers(%0: u8) -> u8 effects [Alloc, State] {\n  %1: u8 = const 0\n  %2: u8 = const 1\n" +
-	"  %3: u8 = loop (%4: u8 = %1) {\n    %5: bool = ult %4, %0\n    if %5 {\n      %6: ref = new_buf %2 x 4096\n      write %6[%1], %4\n      %7: u8 = add.trap %4, %2\n      next %7\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n"
+const buffers = "func @buffers(%0: u8) -> u8 effects [Alloc, State] {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: usize = const 4096\n" +
+	"  %4: u8 = loop (%5: u8 = %1) {\n    %6: bool = ult %5, %0\n    if %6 {\n      %7: slice(u8) = new_slice %3, %3\n      %8: ptr(u8) = addr %7[%1]\n      store %8, %5\n      %9: u8 = add.trap %5, %2\n      next %9\n    } else {\n      break %5\n    }\n  }\n  ret %4\n}\n"
 
-const objects = "func @objects(%0: u8, %1: u8) -> u8 effects [Alloc, State] {\n  %2: ref = new_obj 2\n  %3: u8 = const 4\n  %4: ref = new_buf %3 x 4\n  %5: ref = slice %4, %3\n  store %2, 1, %5\n  %6: ref = load %2, 1\n  write %6[%0], %1\n  global_store 3, %2\n" +
-	"  %7: ref = global_load 3\n  %8: ref = load %7, 1\n  %9: bool = eq %8, %5\n  %10: ref = load %7, 0\n  %11: ref = nil\n  %12: bool = eq %10, %11\n  %13: bool = and %9, %12\n  %14: u8 = add.trap %0, %3\n  %15: u8 = read %4[%14]\n" +
-	"  %16: u8 = if %13 {\n    yield %15\n  } else {\n    yield %3\n  }\n  ret %16\n}\n"
+const objects = "type @pair = struct(ptr(@pair), slice(u8))\n\nvar @kept: ptr(@pair)\n\nfunc @objects(%0: u8, %1: u8) -> u8 effects [Alloc, State] {\n  %2: ptr(@pair) = new\n  %3: usize = const 16\n  %4: slice(u8) = new_slice %3, %3\n  %5: usize = const 4\n  %6: slice(u8) = slice %4[%5, %3, %3]\n  %7: u8 = const 1\n  %8: ptr(slice(u8)) = addr %2[%7]\n  store %8, %6\n" +
+	"  %9: slice(u8) = load %8\n  %10: ptr(u8) = addr %9[%0]\n  store %10, %1\n  var_set @kept, %2\n  %11: ptr(@pair) = var_get @kept\n  %12: struct(ptr(@pair), slice(u8)) = load %11\n  %13: ptr(@pair) = field %12, 0\n  %14: ptr(@pair) = nil\n  %15: bool = eq %13, %14\n  %16: u8 = const 4\n  %17: u8 = add.trap %0, %16\n  %18: ptr(u8) = addr %4[%17]\n  %19: u8 = load %18\n" +
+	"  %20: u8 = if %15 {\n    yield %19\n  } else {\n    yield %16\n  }\n  ret %20\n}\n"
 
-const indirect = "func @twice(%0: fn(u8) -> u8 without [Alloc, Yield], %1: u8) -> u8 effects [FileRead, FileWrite, Net, Clock, MMIO, State, RegionAlloc, RegionState, Exit] {\n  %2: u8 = call_indirect %0(%1)\n  %3: u8 = call_indirect %0(%2)\n  ret %3\n}\n" +
+const indirect = "func @twice(%0: fn(u8) -> u8 without [Alloc, Yield], %1: u8) -> u8 effects [FileRead, FileWrite, Net, Clock, MMIO, State, RegionAlloc, RegionState, Exit, Unsafe] {\n  %2: u8 = call_indirect %0(%1)\n  %3: u8 = call_indirect %0(%2)\n  ret %3\n}\n" +
 	"\nfunc @inc(%0: u8) -> u8 {\n  %1: u8 = const 1\n  %2: u8 = add.trap %0, %1\n  ret %2\n}\n" +
 	"\nfunc @dbl(%0: {u8 | ult(self, 100)}) -> u8 {\n  %1: u8 = add.trap %0, %0\n  ret %1\n}\n" +
-	"\nfunc @pick(%0: bool, %1: u8) -> u8 effects [FileRead, FileWrite, Net, Clock, MMIO, State, RegionAlloc, RegionState, Exit] {\n  %2: fn(u8) -> u8 without [Alloc, Yield] = if %0 {\n    %3: fn(u8) -> u8 without [Alloc, Yield] = func_ref @inc\n    yield %3\n  } else {\n    %4: fn(u8) -> u8 without [Alloc, Yield] = func_ref @dbl\n    yield %4\n  }\n  %5: u8 = call @twice(%2, %1)\n  ret %5\n}\n"
+	"\nfunc @pick(%0: bool, %1: u8) -> u8 effects [FileRead, FileWrite, Net, Clock, MMIO, State, RegionAlloc, RegionState, Exit, Unsafe] {\n  %2: fn(u8) -> u8 without [Alloc, Yield] = if %0 {\n    %3: fn(u8) -> u8 without [Alloc, Yield] = func_ref @inc\n    yield %3\n  } else {\n    %4: fn(u8) -> u8 without [Alloc, Yield] = func_ref @dbl\n    yield %4\n  }\n  %5: u8 = call @twice(%2, %1)\n  ret %5\n}\n"
 
 const closure = "func @closure(%0: rel(2)) -> rel(2) {\n  %1: rel(2) = datalog (%0) derive (2) out 0 {\n    d0(v0, v1) :- i0(v0, v1)\n    d0(v0, v1) :- d0(v0, v2), i0(v2, v1)\n  }\n  ret %1\n}\n"
 
@@ -94,9 +94,8 @@ func TestNewOperationsHaveIdentity(t *testing.T) {
 	changed(t, gcd, "next %4, %6", "next %6, %4", 6)
 	changed(t, gcd, "%3: u8 = %0", "%3: u8 = %1", 6)
 	changed(t, buffers, "4096", "4095", 6)
-	changed(t, objects, "store %2, 1", "store %2, 0", 6)
-	changed(t, objects, "slice %4, %3", "slice %4, %0", 6)
-	changed(t, objects, "global_store 3", "global_store 2", 6)
+	changed(t, objects, "slice %4[%5, %3, %3]", "slice %4[%5, %5, %3]", 6)
+	changed(t, objects, "store %8, %6", "store %8, %4", 6)
 	changed(t, closure, "d0(v0, v2), i0(v2, v1)", "d0(v0, v2), i0(v1, v2)", 6)
 	changed(t, mixed, "9", "8", 6)
 	changed(t, mixed, "_, v1", "v1, v1", 6)
@@ -178,22 +177,21 @@ func TestObjects(t *testing.T) {
 		r := runHigh(0, 2, a, 77)
 		if a < 12 {
 			if r.Status != highmir.RunOk || r.Value != 77 { t.Error("write through a loaded slice") }
-		} else if r.Trap != highmir.TrapBounds || g.Nodes[r.Node].Op != highmir.NWrite { t.Error("bounds start at the whole buffer") }
+		} else if r.Trap != highmir.TrapBounds || g.Nodes[r.Node].Op != highmir.NAddr { t.Error("bounds start at the slice") }
 	}
 	_ = runHigh(0, 2, 1, 1)
-	u := it.Usage(false)
-	if u.Objects != 2 || u.Requested != 32 || u.Retained != 32 || u.Peak != 32 { t.Error("a global keeps the object and its buffer") }
-	if highmir.Lower(&g, word, &m, &lw, "x") || !has(const []byte(lw.Error), "no translation yet") { t.Error("objects have no Low-MIR yet") }
+	u := it.Usage(&g, highmir.TU8)
+	if u.Objects != 2 || u.Requested != 48 || u.Retained != 48 || u.Peak != 48 { t.Error("a variable keeps the object and its buffer") }
+	if highmir.Lower(&g, word, &m, &lw, "x") || !has(const []byte(lw.Error), "has no place") { t.Error("without a plan and a heap an object has no place") }
 
-	trap := [5]u8{highmir.TrapNil, highmir.TrapBounds, highmir.TrapSize, highmir.TrapRem, highmir.TrapBounds}
-	text := [5]string{
-		"func @f() -> u8 {\n  %0: ref = nil\n  %1: ref = load %0, 0\n  %2: u8 = const 0\n  ret %2\n}\n",
-		"func @f() -> u8 {\n  %0: ref = new_obj 1\n  store %0, 1, %0\n  %1: u8 = const 0\n  ret %1\n}\n",
-		"func @f() -> u8 {\n  %0: u8 = const 255\n  %1: ref = new_buf %0 x 16843010\n  ret %0\n}\n",
+	trap := [4]u8{highmir.TrapNil, highmir.TrapSize, highmir.TrapRem, highmir.TrapBounds}
+	text := [4]string{
+		"func @f() -> u8 {\n  %0: ptr(u8) = nil\n  %1: u8 = load %0\n  ret %1\n}\n",
+		"func @f() -> u8 {\n  %0: usize = const 9223372036854775807\n  %1: slice(u16) = new_slice %0, %0\n  %2: u8 = const 0\n  ret %2\n}\n",
 		"func @f() -> u8 {\n  %0: u8 = const 0\n  %1: u8 = rem %0, %0\n  ret %1\n}\n",
-		"func @f() -> u8 {\n  %0: u8 = const 4\n  %1: ref = new_buf %0 x 1\n  %2: u8 = const 5\n  %3: ref = slice %1, %2\n  ret %2\n}\n",
+		"func @f() -> u8 {\n  %0: usize = const 4\n  %1: slice(u8) = new_slice %0, %0\n  %2: usize = const 5\n  %3: slice(u8) = slice %1[%2, %2, %2]\n  %4: u8 = const 0\n  ret %4\n}\n",
 	}
-	for i := usize(0); i < 5; i++ {
+	for i := usize(0); i < 4; i++ {
 		load(t, text[i])
 		if r := runHigh(0, 0, 0, 0); r.Status != highmir.RunTrap || r.Trap != trap[i] { t.Error(text[i]) }
 	}
@@ -202,7 +200,7 @@ func TestObjects(t *testing.T) {
 func TestUsageOfALoop(t *testing.T) {
 	load(t, buffers)
 	r := runHigh(0, 1, 100, 0)
-	u := it.Usage(false)
+	u := it.Usage(&g, highmir.TU8)
 	if r.Status != highmir.RunOk || u.Requested != 409600 || u.Peak != 4096 || u.PeakCount != 1 || u.Retained != 0 { t.Error("100 buffers, one at a time") }
 }
 
@@ -221,9 +219,9 @@ func TestRejectsBadMemoryAndLoops(t *testing.T) {
 	rejects(t, "func @f(%0: u8) -> u8 {\n  break %0\n}\n", highmir.EStructure, "`break` outside a loop")
 	rejects(t, "func @f(%0: u8) -> u8 {\n  loop (%1: u8 = %0) {\n    break\n  }\n  ret %1\n}\n", highmir.EScope, "belongs to a closed branch")
 	rejects(t, "func @f(%0: bool) -> u8 {\n  loop (%1: u8 = %0) {\n    break\n  }\n  %2: u8 = const 1\n  ret %2\n}\n", highmir.EOperand, "must have type u8")
-	rejects(t, "func @f(%0: u8) -> u8 {\n  %1: ref = load %0, 0\n  ret %0\n}\n", highmir.EOperand, "must have type ref")
-	rejects(t, "func @f(%0: ref) -> u8 {\n  %1: u8 = const 1\n  store %0, 0, %1\n  ret %1\n}\n", highmir.EOperand, "must have type ref")
-	rejects(t, "func @f(%0: u8) -> u8 {\n  %1: [2]u8 = alloc\n  global_store 0, %1\n  ret %0\n}\n", highmir.EEscape, "is a local array")
+	rejects(t, "func @f(%0: u8) -> u8 {\n  %1: u8 = load %0\n  ret %0\n}\n", highmir.EOperand, "must be an address")
+	rejects(t, "func @f(%0: ptr(ptr(u8))) -> u8 {\n  %1: u8 = const 1\n  store %0, %1\n  ret %1\n}\n", highmir.EOperand, "must have type ptr")
+	rejects(t, "var @x: u8\n\nfunc @f(%0: u8) -> u8 {\n  %1: [2]u8 = alloc\n  var_set @x, %1\n  ret %0\n}\n", highmir.EEscape, "is a local array")
 	rejects(t, "func @f(%0: fn(u8) -> u8) -> u8 {\n  %1: bool = const true\n  %2: u8 = call_indirect %0(%1)\n  ret %2\n}\n", highmir.EOperand, "must have type u8")
 	rejects(t, "func @f(%0: fn(u8) -> u8) -> u8 {\n  %1: u8 = call_indirect %0()\n  ret %1\n}\n", highmir.EArgCount, "wrong number of arguments")
 	rejects(t, "func @f(%0: u8) -> u8 {\n  %1: fn(bool) -> u8 = func_ref @f\n  ret %0\n}\n", highmir.EType, "the function has another type")

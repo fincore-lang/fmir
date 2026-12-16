@@ -113,6 +113,7 @@ type VM struct {
 	fibers      [VMMaxFibers]fiber
 	cur         u32
 	bigTop      u32
+	strAt       [ir.MaxStrs]u32 // place of a constant text, 0 = not used yet
 }
 
 func (vm *VM) Reset(m const *ir.Module) {
@@ -129,6 +130,7 @@ func (vm *VM) Reset(m const *ir.Module) {
 	}
 	for i := usize(VMHeapEnd); i < usize(vm.bigTop) && i < VMMaxMem; i++ { vm.Mem[i] = 0 }
 	vm.bigTop = VMHeapEnd
+	for i := u32(0); i < m.Strings.StrCount && usize(i) < ir.MaxStrs; i++ { vm.strAt[i] = 0 }
 	for i := usize(0); i < VMMaxFibers; i++ { vm.fibers[i].used = false }
 	vm.cur = 0
 	var gcur u32 = VMGlobBase
@@ -713,6 +715,16 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			vm.Vals[ins.Dst] = vmFuncBase + i64(ins.A)
 		} else if op == ir.OpClosureEnv {
 			vm.Vals[ins.Dst] = fr.Env
+		} else if op == ir.OpConstBytes && ins.Aux == 0 && ins.A < m.Strings.StrCount {
+			text := m.Strings.Slice(ins.A)
+			if vm.strAt[ins.A] == 0 {
+				if usize(vm.bigTop)+len(text) > VMMaxMem { return Result{Trap: true, TrapCode: 5, Steps: step} }
+				vm.strAt[ins.A] = vm.bigTop
+				for k := usize(0); k < len(text); k++ { vm.Mem[usize(vm.bigTop)+k] = text[k] }
+				vm.bigTop = (vm.bigTop + u32(len(text)) + 7) & ^u32(7)
+			}
+			vm.Vals[ins.Dst] = i64(vm.strAt[ins.A])
+			vm.Meta[ins.Dst] = i64(len(text))
 		} else if op == ir.OpFatMake {
 			vm.Vals[ins.Dst] = vm.Vals[ins.A]
 			vm.Meta[ins.Dst] = vm.Vals[ins.B]

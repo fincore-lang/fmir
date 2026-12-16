@@ -14,6 +14,7 @@ const (
 	tkFunc  u8 = 4 // @name
 	tkPunct u8 = 5 // ( ) { } [ ] , : = | and ->
 	tkBad   u8 = 6
+	tkText  u8 = 7 // "...": the range is inside the quotes
 
 	MaxLocals usize = 4096
 )
@@ -95,6 +96,21 @@ func (p *Parser) next(t const []byte) {
 		return
 	}
 	p.pos++
+	if ch == '"' {
+		p.tok = token{kind: tkText, a: p.pos}
+		for p.pos < len(t) && t[p.pos] != '"' {
+			b := t[p.pos]
+			p.pos++
+			if b >= ' ' && b < 127 && b != '\\' { continue }
+			// \ and two small digits are the only other spelling.
+			if b != '\\' || p.pos+2 > len(t) || !isHex(t[p.pos]) || !isHex(t[p.pos+1]) { p.tok.kind = tkBad; return }
+			p.pos += 2
+		}
+		p.tok.b = p.pos
+		if p.pos >= len(t) { p.tok.kind = tkBad; return }
+		p.pos++
+		return
+	}
 	if ch == ':' && p.pos < len(t) && t[p.pos] == '-' { p.pos++; p.tok = token{kind: tkPunct, ch: '~'}; return }
 	if ch == '-' && p.pos < len(t) && t[p.pos] == '>' { p.pos++; p.tok = token{kind: tkPunct, ch: '>'}; return }
 	if ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == ',' || ch == ':' || ch == '=' || ch == '|' {
@@ -103,6 +119,8 @@ func (p *Parser) next(t const []byte) {
 	}
 	p.tok = token{kind: tkBad}
 }
+
+func isHex(b byte) bool { return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }
 
 func (p const *Parser) isPunct(ch byte) bool { return p.tok.kind == tkPunct && p.tok.ch == ch }
 
@@ -176,7 +194,7 @@ func (p *Parser) scalar(t const []byte) (u32, bool) {
 	return TNone, p.fail("expected an integer type or bool")
 }
 
-// part parses a scalar, struct(...) or array(N, T).
+// part parses a type that can be a part of another one.
 func (p *Parser) part(g *Graph, t const []byte, depth u32) (u32, bool) decreases(depth) {
 	if depth == 0 { return 0, p.fail("a structure is nested too deep") }
 	if p.isWord(t, "array") {
@@ -187,6 +205,22 @@ func (p *Parser) part(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 		e, okE := p.part(g, t, depth-1)
 		if !okE || !p.want(t, ')', "expected ) after the element type") { return 0, false }
 		return g.Vec(n, e), true
+	}
+	if p.isWord(t, "str") { p.next(t); return TStr, true }
+	if p.isWord(t, "ptr") || p.isWord(t, "slice") {
+		isPtr := p.isWord(t, "ptr")
+		p.next(t)
+		if !p.want(t, '(', "expected ( before the type behind the address") { return 0, false }
+		if isPtr && p.isPunct(')') { p.next(t); return g.Ptr(TNone), true }
+		e, ok := p.part(g, t, depth-1)
+		if !ok || !p.want(t, ')', "expected ) after the type behind the address") { return 0, false }
+		if isPtr { return g.Ptr(e), true }
+		return g.SliceOf(e), true
+	}
+	if p.tok.kind == tkFunc {
+		ty := g.Named(t[p.tok.a:p.tok.b])
+		p.next(t)
+		return ty, true
 	}
 	if !p.isWord(t, "struct") { return p.scalar(t) }
 	p.next(t)
@@ -206,7 +240,7 @@ func (p *Parser) part(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 }
 
 func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
-	if p.isWord(t, "struct") || p.isWord(t, "array") { return p.part(g, t, maxNest) }
+	if p.isWord(t, "struct") || p.isWord(t, "array") || p.isWord(t, "ptr") || p.isWord(t, "slice") || p.isWord(t, "str") { return p.part(g, t, maxNest*2) }
 	if p.isPunct('[') {
 		p.next(t)
 		n, okN := p.number(t)
@@ -224,7 +258,6 @@ func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
 		if !okP || !p.want(t, '}', "expected } after the predicate") { return 0, false }
 		return g.Refine(base, pr), true
 	}
-	if p.isWord(t, "ref") { p.next(t); return TRef, true }
 	if p.isWord(t, "bytes") { p.next(t); return TBytes, true }
 	if p.isWord(t, "rel") {
 		p.next(t)
@@ -240,7 +273,7 @@ func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
 		n := usize(0)
 		for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
 			if n > 0 && !p.want(t, ',', "expected , between parameter types") { return 0, false }
-			x, ok := p.plain(t)
+			x, ok := p.part(g, t, maxNest*2)
 			if !ok { return 0, false }
 			if n >= 64 { return 0, p.fail("more than 64 parameters") }
 			ps[n] = x
@@ -248,7 +281,7 @@ func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
 		}
 		p.next(t)
 		if !p.want(t, '>', "expected -> before the result type") { return 0, false }
-		r, okR := p.plain(t)
+		r, okR := p.part(g, t, maxNest*2)
 		if !okR { return 0, false }
 		var excl u32 = 0
 		if p.isWord(t, "without") {
@@ -300,11 +333,6 @@ func (p *Parser) effects(t const []byte) (u32, bool) {
 	}
 	p.next(t)
 	return set, true
-}
-
-func (p *Parser) plain(t const []byte) (u32, bool) {
-	if p.isWord(t, "ref") { p.next(t); return TRef, true }
-	return p.scalar(t)
 }
 
 func (p *Parser) number(t const []byte) (u32, bool) {
@@ -649,6 +677,7 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 	}
 	if p.isWord(t, "call") || p.isWord(t, "call_indirect") || (ty != TNone && p.isWord(t, "func_ref")) { return p.call(g, t, r, ty) }
 	if (ty != TNone && p.isWord(t, "var_get")) || (ty == TNone && p.isWord(t, "var_set")) { return p.static(g, t, r, ty) }
+	for op := NNil; op <= NStrData; op++ { if isMemory(op) && p.isWord(t, OpName(op)) { return p.memory(g, t, r, op, ty) } }
 	if ty == TNone {
 		if p.isWord(t, "next") {
 			p.next(t)
@@ -657,24 +686,6 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 			if !ok { return false }
 			_ = g.add(r, Node{Op: NNext, ArgStart: g.withArgs(vs[:n]), ArgCount: u32(n)}, TNone)
 			return true
-		}
-		if p.isWord(t, "store") {
-			p.next(t)
-			a, ok := p.value(t)
-			if !ok || !p.want(t, ',', "expected , before the field number") { return false }
-			k, okK := p.number(t)
-			if !okK || !p.want(t, ',', "expected , before the stored value") { return false }
-			b, okB := p.value(t)
-			if okB { _ = g.add(r, Node{Op: NStore, A: a, B: b, Imm: k}, TNone) }
-			return okB
-		}
-		if p.isWord(t, "global_store") {
-			p.next(t)
-			k, okK := p.number(t)
-			if !okK || !p.want(t, ',', "expected , before the stored value") { return false }
-			a, ok := p.value(t)
-			if ok { _ = g.add(r, Node{Op: NGlobalStore, A: a, Imm: k}, TNone) }
-			return ok
 		}
 		if p.isWord(t, "write") {
 			p.next(t)
@@ -761,33 +772,6 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 			if !okC { return false }
 			n.C = c
 		}
-	} else if p.isWord(t, "nil") {
-		p.next(t)
-		n.Op = NNil
-	} else if p.isWord(t, "new_buf") {
-		p.next(t)
-		a, ok := p.value(t)
-		if !ok { return false }
-		if !p.isWord(t, "x") { return p.fail("expected x between count and element size") }
-		p.next(t)
-		// A size can be larger than other numbers of the text.
-		k, okK := p.number(t)
-		if !okK { return false }
-		n = Node{Op: NNewBuf, A: a, Imm: k}
-	} else if p.isWord(t, "new_obj") || p.isWord(t, "global_load") {
-		n.Op = NNewObj
-		if p.isWord(t, "global_load") { n.Op = NGlobalLoad }
-		p.next(t)
-		k, ok := p.number(t)
-		if !ok { return false }
-		n.Imm = k
-	} else if p.isWord(t, "load") {
-		p.next(t)
-		a, ok := p.value(t)
-		if !ok || !p.want(t, ',', "expected , before the field number") { return false }
-		k, okK := p.number(t)
-		if !okK { return false }
-		n = Node{Op: NLoad, A: a, Imm: k}
 	} else if p.isWord(t, "refine") || p.isWord(t, "not") || p.isWord(t, "bit_not") || p.isWord(t, "convert.wrap") || p.isWord(t, "convert.trap") || p.isWord(t, "fconvert") || p.isWord(t, "reinterpret") {
 		n.Op = NNot
 		if p.isWord(t, "fconvert") { n.Op = NFConv }
@@ -813,7 +797,6 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		for k := NSlt; k <= NShr; k++ { if k != NBnot && p.isWord(t, OpName(k)) { n.Op = k } }
 		for k := NFAdd; k <= NFLe; k++ { if p.isWord(t, OpName(k)) { n.Op = k } }
 		if p.isWord(t, "rem") { n.Op = NRem }
-		if p.isWord(t, "slice") { n.Op = NSlice }
 		if p.isWord(t, "add.wrap") { n.Op = NAdd; n.Mode = ModeWrap }
 		if p.isWord(t, "add.trap") { n.Op = NAdd; n.Mode = ModeTrap }
 		if p.isWord(t, "sub.wrap") { n.Op = NSub; n.Mode = ModeWrap }
@@ -896,6 +879,7 @@ func Parse(text const []byte, g *Graph, p *Parser) bool {
 	p.callN = 0
 	p.next(text)
 	for at := usize(0); at <= len(text) && p.tok.kind != tkEnd; at++ {
+		if p.isWord(text, "type") { if !p.typeName(g, text) { return false }; continue }
 		if p.isWord(text, "var") { if !p.variable(g, text) { return false }; continue }
 		if !p.function(g, text) { return false }
 	}
