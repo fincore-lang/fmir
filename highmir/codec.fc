@@ -408,3 +408,20 @@ func lengthIs(b const []byte, pos usize, n usize) bool {
 	}
 	return true
 }
+
+// ProofCertificate returns the certificate of canonical proof bytes.
+func ProofCertificate(proof const []byte) (usize, usize, bool) {
+	pos := len(const []byte(ProofHeader))
+	for part := u32(0); part < 4; part++ {
+		// logic, subject + claim, assumptions, certificate
+		if part == 1 { pos += 32 }
+		if pos+4 > len(proof) { return 0, 0, false }
+		n := usize(proof[pos]) | usize(proof[pos+1])<<8 | usize(proof[pos+2])<<16 | usize(proof[pos+3])<<24
+		pos += 4
+		if part == 2 { n = n * 32 }
+		if n > len(proof) || pos+n > len(proof) { return 0, 0, false }
+		if part == 3 { return pos, pos + n, pos+n == len(proof) }
+		pos += n
+	}
+	return 0, 0, false
+}

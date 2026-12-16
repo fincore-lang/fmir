@@ -28,6 +28,7 @@ type Outcome struct {
 	Trap   u8
 	Func   u32 // function and node of the trap
 	Node   u32
+	Site   u32 // for TrapParam: the call node in the caller, 0 for the arguments of Run
 	Value  u64
 	Steps  u32
 }
@@ -43,6 +44,7 @@ type Interp struct {
 	trap    u8
 	fn      u32
 	node    u32
+	site    u32
 }
 
 func (in *Interp) stop(status u8, trap u8, fn u32, node u32) bool {
@@ -141,7 +143,11 @@ func (in *Interp) region(g const *Graph, f u32, base u32, r u32, depth u32) (u64
 			in.slotTop = top + need
 			x, ok := in.call(g, n.Callee, top, depth-1)
 			in.slotTop = top
-			if !ok { return 0, false }
+			if !ok {
+				// The innermost call returns first, so this is the call with the bad argument.
+				if in.trap == TrapParam && in.site == 0 { in.site = id }
+				return 0, false
+			}
 			v = x
 		} else if op == NAlloc {
 			ln := g.Types[g.TypeOf(n.Dst)].Len
@@ -181,6 +187,7 @@ func (in *Interp) Run(g const *Graph, f u32, args const []u64, maxSteps u32) Out
 	in.max = maxSteps
 	in.status = RunOk
 	in.trap = TrapNone
+	in.site = 0
 	if f >= g.FuncCount || len(args) != usize(g.Funcs[f].ParamCount) || usize(g.Funcs[f].ValCount) > InterpSlots {
 		return Outcome{Status: RunInvalid}
 	}
@@ -192,6 +199,6 @@ func (in *Interp) Run(g const *Graph, f u32, args const []u64, maxSteps u32) Out
 	}
 	in.slotTop = g.Funcs[f].ValCount
 	v, _ := in.call(g, f, 0, InterpDepth)
-	if in.status != RunOk { return Outcome{Status: in.status, Trap: in.trap, Func: in.fn, Node: in.node, Steps: in.steps} }
+	if in.status != RunOk { return Outcome{Status: in.status, Trap: in.trap, Func: in.fn, Node: in.node, Site: in.site, Steps: in.steps} }
 	return Outcome{Status: RunOk, Value: v, Steps: in.steps}
 }
