@@ -3,10 +3,10 @@
 package ir pure
 
 const (
-	MaxTypes      usize = 4096
-	TypeHashSize  usize = 8192
-	MaxFields     usize = 8192
-	MaxSigTypes   usize = 4096
+	MaxTypes      usize = 32768
+	TypeHashSize  usize = 65536
+	MaxFields     usize = 32768
+	MaxSigTypes   usize = 65536 // parameters and results of all signatures
 
 	// Primitive TypeIDs (pre-populated in Reset() so they are always fixed IDs)
 	TyInvalid u32 = 0
@@ -107,10 +107,12 @@ type TypeTable struct {
 	SigTypes   [MaxSigTypes]u32
 	SigCount   u32
 	Layout     TargetLayout
+	Full       bool // a type has no place: what uses it has no right code
 }
 
 func (tt *TypeTable) Reset(layout TargetLayout) {
 	tt.Layout = layout
+	tt.Full = false
 	if tt.TypeCount > TyFirstUser {
 		for i := usize(0); i < TypeHashSize; i++ {
 			tt.TypeHash[i] = 0
@@ -202,6 +204,7 @@ func (tt const *TypeTable) AlignOf(id u32) u32 {
 
 func (tt *TypeTable) addType(t Ty) u32 {
 	if usize(tt.TypeCount) >= MaxTypes {
+		tt.Full = true
 		return TyInvalid
 	}
 	id := tt.TypeCount
@@ -346,6 +349,7 @@ func (tt *TypeTable) InternArray(elemTy u32, length u32) u32 {
 func (tt *TypeTable) AddStruct(nameStr u32, fieldNames const []u32, fieldTypes const []u32) u32 {
 	n := len(fieldTypes)
 	if usize(tt.FieldCount)+n > MaxFields {
+		tt.Full = true
 		return TyInvalid
 	}
 	start := tt.FieldCount
@@ -409,6 +413,7 @@ func (tt *TypeTable) AddFuncSig(params const []u32, rets const []u32, cc u8) u32
 		}
 	}
 	if usize(tt.SigCount)+len(params)+len(rets) > MaxSigTypes {
+		tt.Full = true
 		return TyInvalid
 	}
 	ps := tt.SigCount
