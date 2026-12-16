@@ -265,7 +265,7 @@ func TestRejectsEscapeOfLocalArrays(t *testing.T) {
 }
 
 func TestRejectsBrokenStructure(t *testing.T) {
-	rejects(t, "func @f(%0: u8) -> u8 {\n}\n", highmir.EStructure, "has no `ret` or `yield`")
+	rejects(t, "func @f(%0: u8) -> u8 {\n}\n", highmir.EStructure, "a region has no end")
 	rejects(t, "func @f(%0: u8) -> u8 {\n  ret %0\n  ret %0\n}\n", highmir.EStructure, "code after the end")
 	rejects(t, "func @f(%0: u8) -> u8 {\n  yield %0\n}\n", highmir.EStructure, "a function body ends with `ret`")
 	rejects(t, "func @f(%0: u8) -> u8 {\n  ret\n}\n", highmir.EOperand, "result value is missing")

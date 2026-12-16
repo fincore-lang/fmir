@@ -9,6 +9,7 @@ const (
 	RunTrap    u8 = 1
 	RunLimit   u8 = 2 // steps, call depth or memory of the interpreter are exhausted
 	RunInvalid u8 = 3 // the graph was not validated, or an argument is outside its type
+	RunEndless u8 = 4 // a loop came back to an earlier state without an effect: it never ends
 
 	TrapNone       u8 = 0
 	TrapOverflow   u8 = 1
@@ -17,9 +18,25 @@ const (
 	TrapResult     u8 = 4 // refined result of a function
 	TrapRefine     u8 = 5 // `refine`
 	TrapYield      u8 = 6 // refined result of `if`
+	TrapRem        u8 = 7 // remainder by 0
+	TrapNil        u8 = 8 // use of nil
+	TrapSize       u8 = 9 // size of a buffer does not fit in 32 bits
+	TrapInit       u8 = 10 // refined carried value at the start of a loop
+	TrapNext       u8 = 11 // refined carried value of `next`
+	TrapBreak      u8 = 12 // refined result of `break`
+
+	sigYield u8 = 0
+	sigRet   u8 = 1
+	sigNext  u8 = 2
+	sigBreak u8 = 3
+	sigStop  u8 = 4
 
 	InterpSlots usize = 65536
 	InterpMem   usize = 65536
+	InterpHeap  usize = 1048576 // bytes of all buffers of one run
+	InterpObjs  usize = 4096
+	InterpCells usize = 65536
+	FieldBytes  u64   = 8 // one field holds one reference
 	InterpDepth u32   = 512 // calls and nested regions together
 )
 
@@ -33,7 +50,28 @@ type Outcome struct {
 	Steps  u32
 }
 
+// object is a buffer or an object with fields. `last` is the last step that used it.
+type object struct {
+	isBuf bool
+	off   u32
+	size  u32 // bytes or fields
+	birth u32
+	last  u32
+}
+
 type Interp struct {
+	heap    [InterpHeap]byte
+	heapTop u32
+	cells   [InterpCells]u64
+	cellTop u32
+	objs    [InterpObjs]object
+	objTop  u32
+	globals [MaxGlobals]u64
+	effects u32 // writes, allocations and stores so far
+	result  u64
+	carry   [64]u64
+	exit    u32 // the last `next` or `break`
+	Rel     Relations
 	slots   [InterpSlots]u64 // values of all active calls; an array value is its offset in mem
 	slotTop u32
 	mem     [InterpMem]byte
@@ -105,11 +143,140 @@ func (in *Interp) arith(n const *Node, a u64, b u64, f u32, id u32) (u64, bool) 
 	return r % 256, true
 }
 
-func (in *Interp) region(g const *Graph, f u32, base u32, r u32, depth u32) (u64, bool) decreases(depth) {
-	if depth == 0 { return 0, in.stop(RunLimit, TrapNone, f, 0) }
+func refTo(obj u32, off u32) u64 { return u64(obj+1)<<32 | u64(off) }
+
+// target resolves a reference for an operation at `node`.
+func (in *Interp) target(ref u64, isBuf bool, f u32, node u32) (u32, bool) {
+	if ref == 0 { return 0, in.stop(RunTrap, TrapNil, f, node) }
+	o := u32(ref>>32) - 1
+	if o >= in.objTop { return 0, in.stop(RunInvalid, TrapNone, f, node) }
+	in.objs[o].last = in.steps
+	if in.objs[o].isBuf != isBuf { return 0, in.stop(RunTrap, TrapBounds, f, node) }
+	return o, true
+}
+
+func (in *Interp) newObject(isBuf bool, size u32, f u32, node u32) (u64, bool) {
+	if usize(in.objTop) >= InterpObjs { return 0, in.stop(RunLimit, TrapNone, f, node) }
+	ob := object{isBuf: isBuf, size: size, birth: in.steps, last: in.steps}
+	if isBuf {
+		if usize(in.heapTop)+usize(size) > InterpHeap { return 0, in.stop(RunLimit, TrapNone, f, node) }
+		ob.off = in.heapTop
+		for k := u32(0); k < size; k++ { in.heap[in.heapTop+k] = 0 }
+		in.heapTop += size
+	} else {
+		if usize(in.cellTop)+usize(size) > InterpCells { return 0, in.stop(RunLimit, TrapNone, f, node) }
+		ob.off = in.cellTop
+		for k := u32(0); k < size; k++ { in.cells[in.cellTop+k] = 0 }
+		in.cellTop += size
+	}
+	in.objs[in.objTop] = ob
+	in.objTop++
+	in.effects++
+	return refTo(in.objTop-1, 0), true
+}
+
+// memory runs the operations on objects and globals.
+func (in *Interp) memory(n const *Node, a u64, b u64, c u64, f u32, id u32) (u64, bool) {
+	op := n.Op
+	if op == NNil { return 0, true }
+	if op == NNewBuf {
+		size := a * u64(n.Imm)
+		if size > 0xFFFFFFFF { return 0, in.stop(RunTrap, TrapSize, f, id) }
+		return in.newObject(true, u32(size), f, id)
+	}
+	if op == NNewObj { return in.newObject(false, n.Imm, f, id) }
+	if op == NGlobalLoad { return in.globals[n.Imm], true }
+	if op == NGlobalStore { in.globals[n.Imm] = a; in.effects++; return 0, true }
+	o, ok := in.target(a, op == NSlice || op == NRead || op == NWrite, f, id)
+	if !ok { return 0, false }
+	ob := in.objs[o]
+	if op == NLoad || op == NStore {
+		if n.Imm >= ob.size { return 0, in.stop(RunTrap, TrapBounds, f, id) }
+		if op == NLoad { return in.cells[ob.off+n.Imm], true }
+		in.cells[ob.off+n.Imm] = b
+		in.effects++
+		return 0, true
+	}
+	at := (a & 0xFFFFFFFF) + b
+	if op == NSlice {
+		if at > u64(ob.size) { return 0, in.stop(RunTrap, TrapBounds, f, id) }
+		return refTo(o, u32(at)), true
+	}
+	if at >= u64(ob.size) { return 0, in.stop(RunTrap, TrapBounds, f, id) }
+	if op == NRead { return u64(in.heap[usize(ob.off)+usize(at)]), true }
+	in.heap[usize(ob.off)+usize(at)] = byte(c)
+	in.effects++
+	return 0, true
+}
+
+// loop runs a loop node. The value is the result of `break`, or of `ret` with sigRet.
+func (in *Interp) loop(g const *Graph, f u32, base u32, n const *Node, id u32, depth u32) (u64, u8) decreases(depth) {
+	if depth == 0 { _ = in.stop(RunLimit, TrapNone, f, id); return 0, sigStop }
+	cnt := n.ArgCount
+	for k := u32(0); k < cnt; k++ { in.carry[k] = in.slots[base+g.Values[g.Args[n.ArgStart+k]].Local] }
+	trap := TrapInit
+	// A deterministic loop that repeats its state and changed nothing in between is endless.
+	// The compared state is replaced after 1, 2, 4, ... iterations.
+	var old [64]u64
+	oldFx := in.effects
+	var age u32 = 0
+	var span u32 = 1
+	for round := u32(0); round <= in.max; round++ {
+		var now [64]u64
+		for k := u32(0); k < cnt; k++ { now[k] = in.carry[k] }
+		for k := u32(0); k < cnt; k++ {
+			v := g.Args[n.ArgStart+cnt+k]
+			in.slots[base+g.Values[v].Local] = now[k]
+			at := id
+			if trap == TrapNext { at = in.exit }
+			if !in.enter(g, base, g.TypeOf(v), now[k], trap, f, at) { return 0, sigStop }
+		}
+		trap = TrapNext
+		if round > 0 {
+			same := in.effects == oldFx
+			for k := u32(0); k < cnt && same; k++ { same = old[k] == now[k] }
+			if same { _ = in.stop(RunEndless, TrapNone, f, id); return 0, sigStop }
+		}
+		if age == 0 || age == span {
+			if age == span { span = span * 2 }
+			for k := u32(0); k < cnt; k++ { old[k] = now[k] }
+			oldFx = in.effects
+			age = 0
+		}
+		age++
+		mark := in.memTop
+		x, sig := in.region(g, f, base, n.Then, depth-1)
+		in.memTop = mark // a local array is not visible in the next iteration
+		if sig == sigNext { continue }
+		if sig == sigBreak && n.Dst != 0 && !in.enter(g, base, g.TypeOf(n.Dst), x, TrapBreak, f, in.exit) { return 0, sigStop }
+		return x, sig
+	}
+	_ = in.stop(RunLimit, TrapNone, f, id)
+	return 0, sigStop
+}
+
+// invoke calls `callee` with the arguments of node `n`.
+func (in *Interp) invoke(g const *Graph, f u32, base u32, n const *Node, id u32, callee u32, depth u32) (u64, bool) decreases(depth) {
+	if depth == 0 { return 0, in.stop(RunLimit, TrapNone, f, id) }
+	top := in.slotTop
+	need := g.Funcs[callee].ValCount
+	if usize(top)+usize(need) > InterpSlots { return 0, in.stop(RunLimit, TrapNone, f, id) }
+	for k := u32(0); k < n.ArgCount; k++ {
+		in.slots[top+k] = in.slots[base+g.Values[g.Args[n.ArgStart+k]].Local]
+	}
+	in.slotTop = top + need
+	x, ok := in.call(g, callee, top, depth-1)
+	in.slotTop = top
+	// The innermost call returns first, so this is the call with the bad argument.
+	if !ok && in.trap == TrapParam && in.site == 0 { in.site = id }
+	return x, ok
+}
+
+func (in *Interp) region(g const *Graph, f u32, base u32, r u32, depth u32) (u64, u8) decreases(depth) {
+	if depth == 0 { _ = in.stop(RunLimit, TrapNone, f, 0); return 0, sigStop }
 	id := g.Regions[r].First
 	for at := u32(0); at < g.NodeCount && id != 0; at++ {
-		if in.steps >= in.max { return 0, in.stop(RunLimit, TrapNone, f, id) }
+		if in.steps >= in.max { _ = in.stop(RunLimit, TrapNone, f, id); return 0, sigStop }
 		in.steps++
 		n := g.Nodes[id]
 		op := n.Op
@@ -118,53 +285,120 @@ func (in *Interp) region(g const *Graph, f u32, base u32, r u32, depth u32) (u64
 		if n.A != 0 { a = in.slots[base+g.Values[n.A].Local] }
 		if n.B != 0 { b = in.slots[base+g.Values[n.B].Local] }
 		var v u64 = 0
-		if op == NYield || op == NRet { return a, true }
+		ok := true
+		if op == NYield { return a, sigYield }
+		if op == NRet { return a, sigRet }
+		if op == NBreak { in.exit = id; return a, sigBreak }
+		if op == NNext {
+			in.exit = id
+			for k := u32(0); k < n.ArgCount; k++ { in.carry[k] = in.slots[base+g.Values[g.Args[n.ArgStart+k]].Local] }
+			return 0, sigNext
+		}
 		if op == NConst { v = u64(n.Imm) } else if op == NUlt { v = boolU64(a < b) } else if op == NUle { v = boolU64(a <= b) } else if op == NEq { v = boolU64(a == b) } else if op == NNe { v = boolU64(a != b) } else if op == NAnd { v = a & b } else if op == NOr { v = a | b } else if op == NNot { v = 1 - a } else if op == NAdd || op == NSub || op == NMul {
-			x, ok := in.arith(&n, a, b, f, id)
-			if !ok { return 0, false }
-			v = x
+			v, ok = in.arith(&n, a, b, f, id)
+		} else if op == NRem {
+			if b == 0 { ok = in.stop(RunTrap, TrapRem, f, id) } else { v = a % b }
 		} else if op == NRefine {
-			if !in.enter(g, base, g.TypeOf(n.Dst), a, TrapRefine, f, id) { return 0, false }
+			ok = in.enter(g, base, g.TypeOf(n.Dst), a, TrapRefine, f, id)
 			v = a
 		} else if op == NIf {
 			var branch u32 = n.Else
 			if a != 0 { branch = n.Then }
-			x, ok := in.region(g, f, base, branch, depth-1)
-			if !ok { return 0, false }
-			if n.Dst != 0 && !in.enter(g, base, g.TypeOf(n.Dst), x, TrapYield, f, id) { return 0, false }
+			x, sig := in.region(g, f, base, branch, depth-1)
+			if sig != sigYield { return x, sig }
+			if n.Dst != 0 { ok = in.enter(g, base, g.TypeOf(n.Dst), x, TrapYield, f, id) }
+			v = x
+		} else if op == NLoop {
+			x, sig := in.loop(g, f, base, &n, id, depth-1)
+			if sig != sigBreak { return x, sig }
 			v = x
 		} else if op == NCall {
-			top := in.slotTop
-			need := g.Funcs[n.Callee].ValCount
-			if usize(top)+usize(need) > InterpSlots { return 0, in.stop(RunLimit, TrapNone, f, id) }
-			for k := u32(0); k < n.ArgCount; k++ {
-				in.slots[top+k] = in.slots[base+g.Values[g.Args[n.ArgStart+k]].Local]
-			}
-			in.slotTop = top + need
-			x, ok := in.call(g, n.Callee, top, depth-1)
-			in.slotTop = top
-			if !ok {
-				// The innermost call returns first, so this is the call with the bad argument.
-				if in.trap == TrapParam && in.site == 0 { in.site = id }
-				return 0, false
-			}
-			v = x
+			v, ok = in.invoke(g, f, base, &n, id, n.Callee, depth-1)
+		} else if op == NFuncRef {
+			v = u64(n.Callee) + 1
+		} else if op == NCallInd {
+			// A valid graph has no other function values than those of func_ref.
+			if a == 0 || a > u64(g.FuncCount) { ok = in.stop(RunInvalid, TrapNone, f, id) } else { v, ok = in.invoke(g, f, base, &n, id, u32(a-1), depth-1) }
 		} else if op == NAlloc {
 			ln := g.Types[g.TypeOf(n.Dst)].Len
-			if usize(in.memTop)+usize(ln) > InterpMem { return 0, in.stop(RunLimit, TrapNone, f, id) }
+			if usize(in.memTop)+usize(ln) > InterpMem { _ = in.stop(RunLimit, TrapNone, f, id); return 0, sigStop }
 			for k := u32(0); k < ln; k++ { in.mem[in.memTop+k] = 0 }
 			v = u64(in.memTop)
 			in.memTop += ln
-		} else if op == NRead || op == NWrite {
-			if b >= u64(g.Types[g.TypeOf(n.A)].Len) { return 0, in.stop(RunTrap, TrapBounds, f, id) }
-			if op == NRead { v = u64(in.mem[usize(a+b)]) } else { in.mem[usize(a+b)] = byte(in.slots[base+g.Values[n.C].Local]) }
+		} else if (op == NRead || op == NWrite) && g.KindOf(g.TypeOf(n.A)) == TKArray {
+			if b >= u64(g.Types[g.TypeOf(n.A)].Len) { ok = in.stop(RunTrap, TrapBounds, f, id) } else if op == NRead { v = u64(in.mem[usize(a+b)]) } else {
+				in.mem[usize(a+b)] = byte(in.slots[base+g.Values[n.C].Local])
+				in.effects++
+			}
+		} else if op == NDatalog {
+			v, ok = in.solve(g, base, &n, f, id)
 		} else {
-			return 0, in.stop(RunInvalid, TrapNone, f, id)
+			var c u64 = 0
+			if n.C != 0 { c = in.slots[base+g.Values[n.C].Local] }
+			v, ok = in.memory(&n, a, b, c, f, id)
 		}
+		if !ok { return 0, sigStop }
 		if n.Dst != 0 { in.slots[base+g.Values[n.Dst].Local] = v }
 		id = n.Next
 	}
-	return 0, in.stop(RunInvalid, TrapNone, f, 0)
+	_ = in.stop(RunInvalid, TrapNone, f, 0)
+	return 0, sigStop
+}
+
+func (in *Interp) solve(g const *Graph, base u32, n const *Node, f u32, id u32) (u64, bool) {
+	var inputs [32]u32
+	for k := u32(0); k < n.ArgCount && k < 32; k++ { inputs[k] = u32(in.slots[base+g.Values[g.Args[n.ArgStart+k]].Local]) }
+	r, ok := in.Rel.Solve(g, n, inputs[:n.ArgCount])
+	if !ok { return 0, in.stop(RunLimit, TrapNone, f, id) }
+	return u64(r), true
+}
+
+// Usage of objects in the last run. The live time of an object goes from its allocation to
+// its last use. An object that the result or a global cell can reach lives to the end. A field
+// counts as FieldBytes. Local arrays are stack memory and are not included.
+type Usage struct {
+	Objects   u32
+	Requested u64 // bytes of all objects
+	Peak      u64 // largest sum of bytes that lived at one moment
+	PeakCount u32 // largest number of objects that lived at one moment
+	Retained  u64 // bytes that live after the end
+}
+
+// mark keeps everything alive that `ref` reaches.
+func (in *Interp) mark(ref u64, depth u32) decreases(depth) {
+	if depth == 0 || ref == 0 { return }
+	o := u32(ref>>32) - 1
+	if o >= in.objTop || in.objs[o].last == 0xFFFFFFFF { return }
+	in.objs[o].last = 0xFFFFFFFF
+	if in.objs[o].isBuf { return }
+	for k := u32(0); k < in.objs[o].size; k++ { in.mark(in.cells[in.objs[o].off+k], depth-1) }
+}
+
+func (in const *Interp) bytesOf(o u32) u64 {
+	if in.objs[o].isBuf { return u64(in.objs[o].size) }
+	return u64(in.objs[o].size) * FieldBytes
+}
+
+// Usage returns the memory use of the last run that ended with RunOk. `resultIsRef` says
+// that the function returned a reference.
+func (in *Interp) Usage(resultIsRef bool) Usage {
+	if resultIsRef { in.mark(in.result, 4096) }
+	for k := u32(0); k < MaxGlobals; k++ { in.mark(in.globals[k], 4096) }
+	var u Usage
+	u.Objects = in.objTop
+	for i := u32(0); i < in.objTop; i++ {
+		u.Requested += in.bytesOf(i)
+		if in.objs[i].last == 0xFFFFFFFF { u.Retained += in.bytesOf(i) }
+		// The live sum can grow only at an allocation.
+		var sum u64 = 0
+		var cnt u32 = 0
+		for j := u32(0); j <= i; j++ {
+			if in.objs[j].last >= in.objs[i].birth { sum += in.bytesOf(j); cnt++ }
+		}
+		if sum > u.Peak { u.Peak = sum }
+		if cnt > u.PeakCount { u.PeakCount = cnt }
+	}
+	return u
 }
 
 func (in *Interp) call(g const *Graph, f u32, base u32, depth u32) (u64, bool) decreases(depth) {
@@ -173,16 +407,31 @@ func (in *Interp) call(g const *Graph, f u32, base u32, depth u32) (u64, bool) d
 	for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
 		if !in.enter(g, base, g.TypeOf(g.Param(f, k)), in.slots[base+k], TrapParam, f, 0) { return 0, false }
 	}
-	v, ok := in.region(g, f, base, g.Funcs[f].Body, depth-1)
+	v, sig := in.region(g, f, base, g.Funcs[f].Body, depth-1)
 	in.memTop = mark
-	if !ok || !in.enter(g, base, g.Funcs[f].Result, v, TrapResult, f, 0) { return 0, false }
+	if sig != sigRet || !in.enter(g, base, g.Funcs[f].Result, v, TrapResult, f, 0) { return 0, false }
 	return v, true
+}
+
+// fits reports whether function `f` has function type `ty`.
+func (in const *Interp) fits(g const *Graph, ty u32, f u32) bool {
+	t := g.Types[ty]
+	if t.Len != g.Funcs[f].ParamCount || t.Elem != g.Erase(g.Funcs[f].Result) { return false }
+	for k := u32(0); k < t.Len; k++ {
+		if g.Args[t.Pred+k] != g.Erase(g.TypeOf(g.Param(f, k))) { return false }
+	}
+	return true
 }
 
 // Run calls function `f` of a validated graph.
 func (in *Interp) Run(g const *Graph, f u32, args const []u64, maxSteps u32) Outcome {
 	in.slotTop = 0
 	in.memTop = 0
+	in.heapTop = 0
+	in.cellTop = 0
+	in.objTop = 0
+	in.effects = 0
+	for k := u32(0); k < MaxGlobals; k++ { in.globals[k] = 0 }
 	in.steps = 0
 	in.max = maxSteps
 	in.status = RunOk
@@ -193,12 +442,24 @@ func (in *Interp) Run(g const *Graph, f u32, args const []u64, maxSteps u32) Out
 	}
 	for k := usize(0); k < len(args); k++ {
 		var lim u64 = 255
-		if g.Erase(g.TypeOf(g.Param(f, u32(k)))) == TBool { lim = 1 }
+		kind := g.KindOf(g.Erase(g.TypeOf(g.Param(f, u32(k)))))
+		if kind == TKBool { lim = 1 }
+		// A caller outside the graph can pass nil, a function of the graph or a relation.
+		if kind == TKRef { lim = 0 }
+		if kind == TKFn {
+			lim = u64(g.FuncCount)
+			if args[k] == 0 || args[k] > lim || !in.fits(g, g.TypeOf(g.Param(f, u32(k))), u32(args[k]-1)) { return Outcome{Status: RunInvalid} }
+		}
+		if kind == TKRel {
+			if !in.Rel.Is(u32(args[k]), g.Types[g.TypeOf(g.Param(f, u32(k)))].Len) { return Outcome{Status: RunInvalid} }
+			lim = args[k]
+		}
 		if args[k] > lim { return Outcome{Status: RunInvalid} }
 		in.slots[k] = args[k]
 	}
 	in.slotTop = g.Funcs[f].ValCount
 	v, _ := in.call(g, f, 0, InterpDepth)
+	in.result = v
 	if in.status != RunOk { return Outcome{Status: in.status, Trap: in.trap, Func: in.fn, Node: in.node, Site: in.site, Steps: in.steps} }
 	return Outcome{Status: RunOk, Value: v, Steps: in.steps}
 }

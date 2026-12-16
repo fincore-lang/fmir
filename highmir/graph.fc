@@ -30,12 +30,16 @@ const (
 	TNone u32 = 0
 	TU8   u32 = 1
 	TBool u32 = 2
+	TRef  u32 = 3 // reference to an object, or nil
 
 	TKNone    u8 = 0
 	TKU8      u8 = 1
 	TKBool    u8 = 2
 	TKArray   u8 = 3 // [Len]Elem
 	TKRefined u8 = 4 // {v: Elem | Pred(v)}
+	TKRef     u8 = 5
+	TKFn      u8 = 6 // function value: result Elem, Len parameter types at Args[Pred..]
+	TKRel     u8 = 7 // finite relation with Len columns
 
 	// Predicate nodes
 	PSelf  u8 = 1 // the refined value
@@ -70,6 +74,45 @@ const (
 	NWrite  u8 = 17 // A[B] = C
 	NYield  u8 = 18 // result A of the enclosing branch (0 = no result)
 	NRet    u8 = 19 // result A of the function
+
+	// Objects. A buffer holds bytes and is used with NRead and NWrite. An object holds
+	// references in numbered fields. Both are zeroed. The graph does not say where an object
+	// lives or when its memory is free; that is the result of an analysis.
+	NNil         u8 = 20
+	NNewBuf      u8 = 21 // Dst = new buffer of A * Imm bytes; a size over 32 bits traps
+	NNewObj      u8 = 22 // Dst = new object with Imm fields
+	NSlice       u8 = 23 // Dst = reference into buffer A at offset B; it keeps all of A alive
+	NLoad        u8 = 24 // Dst = field Imm of object A
+	NStore       u8 = 25 // field Imm of object A = B
+	NGlobalLoad  u8 = 26 // Dst = global cell Imm
+	NGlobalStore u8 = 27 // global cell Imm = A
+	NFuncRef     u8 = 28 // Dst = the function Callee
+	NCallInd     u8 = 29 // Dst = A(Args...)
+	NRem         u8 = 30 // Dst = A % B, unsigned; B == 0 traps
+
+	// Dst = loop with carried values. Args has ArgCount initial values and then the ArgCount
+	// carried values, which are defined at the start of Then. NNext starts the next
+	// iteration with new carried values, NBreak ends the loop with result A.
+	NLoop  u8 = 31
+	NNext  u8 = 32
+	NBreak u8 = 33
+
+	// Dst = derived relation Out of the least fixed point of positive rules. Args has
+	// ArgCount input relations and then the arities of the Imm derived relations.
+	NDatalog u8 = 34
+
+	MaxRules     usize = 1024
+	MaxAtoms     usize = 4096
+	MaxArity     u32   = 4
+	MaxRuleVars  u32   = 12
+	MaxDerived   u32   = 8
+	MaxGlobals   u32   = 64
+	MaxFields    u32   = 64
+
+	// Terms of a Datalog atom
+	DVar  u8 = 1 // variable Val of the rule
+	DNum  u8 = 2 // constant Val
+	DAny  u8 = 3 // any value
 
 	ModeNone u8 = 0
 	ModeWrap u8 = 1
@@ -108,7 +151,27 @@ type Node struct {
 	ArgCount u32
 	Then     u32
 	Else     u32
+	Rules    u32 // NDatalog: first rule and number of rules
+	RuleCnt  u32
+	Out      u32
 	Next     u32 // next node of the region, 0 = last
+}
+
+type DTerm struct {
+	Kind u8
+	Val  u32
+}
+
+// Atom is a relation applied to terms. Rel counts the inputs first, then the derived ones.
+type Atom struct {
+	Rel   u32
+	Terms [MaxArity]DTerm
+}
+
+// Rule: Atoms[First] is true when Atoms[First+1..First+Count) are true.
+type Rule struct {
+	First u32
+	Count u32
 }
 
 type Region struct {
@@ -145,6 +208,10 @@ type Graph struct {
 	ArgCount    u32
 	Params      [MaxArgs]u32 // ValueIDs; Func.FirstParam is an index here
 	ParamCount  u32
+	Rules       [MaxRules]Rule
+	RuleCount   u32
+	Atoms       [MaxAtoms]Atom
+	AtomCount   u32
 	Names       [MaxNameBuf]byte
 	NameLen     u32
 	Full        bool // a table is full; the graph is not complete
@@ -154,7 +221,10 @@ func (g *Graph) Reset() {
 	g.Types[0] = Type{}
 	g.Types[TU8] = Type{Kind: TKU8}
 	g.Types[TBool] = Type{Kind: TKBool}
-	g.TypeCount = 3
+	g.Types[TRef] = Type{Kind: TKRef}
+	g.TypeCount = 4
+	g.RuleCount = 0
+	g.AtomCount = 0
 	g.PredCount = 1
 	g.ValueCount = 1
 	g.NodeCount = 1
@@ -190,10 +260,44 @@ func (g *Graph) addType(t Type) u32 {
 }
 
 func (g *Graph) Array(elem u32, n u32) u32 {
-	for i := u32(3); i < g.TypeCount; i++ {
+	for i := u32(4); i < g.TypeCount; i++ {
 		if g.Types[i].Kind == TKArray && g.Types[i].Elem == elem && g.Types[i].Len == n { return i }
 	}
 	return g.addType(Type{Kind: TKArray, Elem: elem, Len: n})
+}
+
+// Rel returns the type of relations with `arity` columns.
+func (g *Graph) Rel(arity u32) u32 {
+	for i := u32(4); i < g.TypeCount; i++ {
+		if g.Types[i].Kind == TKRel && g.Types[i].Len == arity { return i }
+	}
+	return g.addType(Type{Kind: TKRel, Len: arity})
+}
+
+// Fn returns a function type. Refined types are replaced by their base: the callee checks
+// its own refinements.
+func (g *Graph) Fn(params const []u32, result u32) u32 {
+	start := g.ArgCount
+	if usize(start)+len(params) > MaxArgs { g.Full = true; return TNone }
+	for i := usize(0); i < len(params); i++ { g.Args[start+u32(i)] = g.Erase(params[i]) }
+	g.ArgCount += u32(len(params))
+	return g.addType(Type{Kind: TKFn, Elem: g.Erase(result), Len: u32(len(params)), Pred: start})
+}
+
+// SameRep compares the representation of two types.
+func (g const *Graph) SameRep(a u32, b u32) bool {
+	a = g.Erase(a)
+	b = g.Erase(b)
+	if a == b { return true }
+	x := g.Types[a]
+	y := g.Types[b]
+	if x.Kind != y.Kind || x.Len != y.Len { return false }
+	if x.Kind == TKRel { return true }
+	if x.Kind != TKFn || x.Elem != y.Elem { return false }
+	for i := u32(0); i < x.Len; i++ {
+		if g.Args[x.Pred+i] != g.Args[y.Pred+i] { return false }
+	}
+	return true
 }
 
 // Refine builds {v: base | pred(v)}.
@@ -363,3 +467,62 @@ func (g *Graph) Read(r u32, arr u32, idx u32) u32 {
 func (g *Graph) Write(r u32, arr u32, idx u32, v u32) { _ = g.add(r, Node{Op: NWrite, A: arr, B: idx, C: v}, TNone) }
 func (g *Graph) Yield(r u32, v u32) { _ = g.add(r, Node{Op: NYield, A: v}, TNone) }
 func (g *Graph) Ret(r u32, v u32) { _ = g.add(r, Node{Op: NRet, A: v}, TNone) }
+
+// Loop adds a loop with an empty body. The types of the carried values are `tys`. Carried
+// value k is g.Carried(node, k).
+func (g *Graph) Loop(r u32, inits const []u32, tys const []u32, ty u32) u32 {
+	if r >= g.RegionCount || usize(g.ArgCount)+2*len(inits) > MaxArgs || len(tys) != len(inits) { g.Full = true; return 0 }
+	f := g.Regions[r].Func
+	start := g.ArgCount
+	n := u32(len(inits))
+	for i := u32(0); i < n; i++ { g.Args[start+i] = inits[i] }
+	g.ArgCount += 2 * n
+	node := g.add(r, Node{Op: NLoop, ArgStart: start, ArgCount: n, Then: g.newRegion(f)}, ty)
+	for i := u32(0); i < n; i++ { g.Args[start+n+i] = g.newValue(f, tys[i]) }
+	return node
+}
+
+func (g const *Graph) Carried(node u32, k u32) u32 { return g.Args[g.Nodes[node].ArgStart+g.Nodes[node].ArgCount+k] }
+
+// withArgs copies `args` and returns their start.
+func (g *Graph) withArgs(args const []u32) u32 {
+	start := g.ArgCount
+	if usize(start)+len(args) > MaxArgs { g.Full = true; return start }
+	for i := usize(0); i < len(args); i++ { g.Args[start+u32(i)] = args[i] }
+	g.ArgCount += u32(len(args))
+	return start
+}
+
+// AddRule adds one rule: the head atom and then the body atoms.
+func (g *Graph) AddRule(atoms const []Atom) {
+	if usize(g.RuleCount) >= MaxRules || usize(g.AtomCount)+len(atoms) > MaxAtoms { g.Full = true; return }
+	g.Rules[g.RuleCount] = Rule{First: g.AtomCount, Count: u32(len(atoms))}
+	g.RuleCount++
+	for i := usize(0); i < len(atoms); i++ { g.Atoms[g.AtomCount] = atoms[i]; g.AtomCount++ }
+}
+
+func (g *Graph) Rem(r u32, a u32, b u32) u32 { return g.value(g.add(r, Node{Op: NRem, A: a, B: b}, TU8)) }
+func (g *Graph) Nil(r u32) u32 { return g.value(g.add(r, Node{Op: NNil}, TRef)) }
+func (g *Graph) NewBuf(r u32, count u32, elemBytes u32) u32 { return g.value(g.add(r, Node{Op: NNewBuf, A: count, Imm: elemBytes}, TRef)) }
+func (g *Graph) NewObj(r u32, fields u32) u32 { return g.value(g.add(r, Node{Op: NNewObj, Imm: fields}, TRef)) }
+func (g *Graph) Slice(r u32, buf u32, off u32) u32 { return g.value(g.add(r, Node{Op: NSlice, A: buf, B: off}, TRef)) }
+func (g *Graph) Load(r u32, obj u32, field u32) u32 { return g.value(g.add(r, Node{Op: NLoad, A: obj, Imm: field}, TRef)) }
+func (g *Graph) Store(r u32, obj u32, field u32, v u32) { _ = g.add(r, Node{Op: NStore, A: obj, Imm: field, B: v}, TNone) }
+func (g *Graph) GlobalLoad(r u32, cell u32) u32 { return g.value(g.add(r, Node{Op: NGlobalLoad, Imm: cell}, TRef)) }
+func (g *Graph) GlobalStore(r u32, cell u32, v u32) { _ = g.add(r, Node{Op: NGlobalStore, Imm: cell, A: v}, TNone) }
+func (g *Graph) Break(r u32, v u32) { _ = g.add(r, Node{Op: NBreak, A: v}, TNone) }
+
+func (g *Graph) Next(r u32, vals const []u32) {
+	start := g.withArgs(vals)
+	_ = g.add(r, Node{Op: NNext, ArgStart: start, ArgCount: u32(len(vals))}, TNone)
+}
+
+// FuncRef gives function `f` as a value of type `ty`, made by Fn.
+func (g *Graph) FuncRef(r u32, f u32, ty u32) u32 { return g.value(g.add(r, Node{Op: NFuncRef, Callee: f}, ty)) }
+
+func (g *Graph) CallIndirect(r u32, fn u32, args const []u32) u32 {
+	ty := TU8
+	if t := g.TypeOf(fn); g.KindOf(t) == TKFn { ty = g.Types[t].Elem }
+	start := g.withArgs(args)
+	return g.value(g.add(r, Node{Op: NCallInd, A: fn, ArgStart: start, ArgCount: u32(len(args))}, ty))
+}

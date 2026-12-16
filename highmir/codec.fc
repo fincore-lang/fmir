@@ -91,6 +91,32 @@ func (e const *Encoder) ty(g const *Graph, b *Blob, t u32) {
 	} else if k == TKRefined {
 		b.u8(g.KindOf(g.Types[t].Elem))
 		e.pred(g, b, g.Types[t].Pred, MaxDepth)
+	} else if k == TKRel {
+		b.u32(g.Types[t].Len)
+	} else if k == TKFn {
+		b.u8(g.KindOf(g.Types[t].Elem))
+		b.u32(g.Types[t].Len)
+		for i := u32(0); i < g.Types[t].Len; i++ { b.u8(g.KindOf(g.Args[g.Types[t].Pred+i])) }
+	}
+}
+
+func (e const *Encoder) rules(g const *Graph, b *Blob, n const *Node) {
+	for k := u32(0); k < n.Imm; k++ { b.u32(g.Args[n.ArgStart+n.ArgCount+k]) }
+	b.u32(n.Out)
+	b.u32(n.RuleCnt)
+	for i := u32(0); i < n.RuleCnt; i++ {
+		r := g.Rules[n.Rules+i]
+		var rv RuleVars
+		b.u32(r.Count)
+		for j := u32(0); j < r.Count; j++ {
+			a := g.Atoms[r.First+j]
+			b.u32(a.Rel)
+			for k := u32(0); k < MaxArity; k++ {
+				t := a.Terms[k]
+				b.u8(t.Kind)
+				if t.Kind == DVar { b.u32(rv.of(t.Val)) } else if t.Kind == DNum { b.u32(t.Val) }
+			}
+		}
 	}
 }
 
@@ -118,7 +144,7 @@ func (e *Encoder) collect(g const *Graph, r u32, depth u32) decreases(depth) {
 	id := g.Regions[r].First
 	for at := u32(0); at < g.NodeCount && id != 0; at++ {
 		n := g.Nodes[id]
-		if n.Op == NCall {
+		if n.Op == NCall || n.Op == NFuncRef {
 			if _, seen := e.depOf(n.Callee); !seen && usize(e.depCount) < MaxFuncs {
 				e.deps[e.depCount] = n.Callee
 				e.depCount++
@@ -126,6 +152,8 @@ func (e *Encoder) collect(g const *Graph, r u32, depth u32) decreases(depth) {
 		} else if n.Op == NIf {
 			e.collect(g, n.Then, depth-1)
 			e.collect(g, n.Else, depth-1)
+		} else if n.Op == NLoop {
+			e.collect(g, n.Then, depth-1)
 		}
 		id = n.Next
 	}
@@ -143,11 +171,19 @@ func (e const *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decrea
 		b.u32(e.num(n.B))
 		b.u32(e.num(n.C))
 		b.u32(n.Imm)
-		if n.Op == NCall {
+		if n.Op == NCall || n.Op == NFuncRef {
 			d, _ := e.depOf(n.Callee)
 			b.u32(d)
+		}
+		if hasArgs(n.Op) {
 			b.u32(n.ArgCount)
 			for k := u32(0); k < n.ArgCount; k++ { b.u32(e.num(g.Args[n.ArgStart+k])) }
+		}
+		if n.Op == NDatalog {
+			e.rules(g, b, &n)
+		} else if n.Op == NLoop {
+			for k := u32(0); k < n.ArgCount; k++ { e.ty(g, b, g.TypeOf(g.Args[n.ArgStart+n.ArgCount+k])) }
+			e.region(g, b, n.Then, depth-1)
 		} else if n.Op == NIf {
 			e.region(g, b, n.Then, depth-1)
 			e.region(g, b, n.Else, depth-1)
@@ -155,6 +191,8 @@ func (e const *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decrea
 		id = n.Next
 	}
 }
+
+func hasArgs(op u8) bool { return op == NCall || op == NCallInd || op == NLoop || op == NNext || op == NDatalog }
 
 // Body writes the canonical body of `f`. `specs` holds the spec ID of every function. After
 // the call e.deps lists the functions behind the dependency positions.
@@ -313,12 +351,59 @@ func (d *Decoder) ty(g *Graph, b const []byte) u32 {
 		e := d.scalar(b)
 		return g.Refine(e, d.pred(g, b, MaxDepth))
 	}
+	if k == TKRef { return TRef }
+	if k == TKRel { return g.Rel(d.u32(b)) }
+	if k == TKFn {
+		r := d.plain(b)
+		n := d.u32(b)
+		var ps [64]u32
+		if n > 64 { d.ok = false; return TNone }
+		for i := u32(0); i < n; i++ { ps[i] = d.plain(b) }
+		return g.Fn(ps[:n], r)
+	}
 	d.ok = false
 	return TNone
 }
 
-func (d *Decoder) region(g *Graph, b const []byte, r u32, targets const []u32, depth u32) decreases(depth) {
-	if depth == 0 { d.ok = false; return }
+func (d *Decoder) plain(b const []byte) u32 {
+	k := d.u8(b)
+	if k == TKU8 { return TU8 }
+	if k == TKBool { return TBool }
+	if k == TKRef { return TRef }
+	d.ok = false
+	return TNone
+}
+
+func (d *Decoder) rules(g *Graph, b const []byte, n *Node) {
+	var ar [64]u32
+	if n.Imm > MaxDerived || n.ArgCount > 32 { d.ok = false; return }
+	for k := u32(0); k < n.ArgCount; k++ { ar[k] = g.Args[n.ArgStart+k] }
+	for k := u32(0); k < n.Imm; k++ { ar[n.ArgCount+k] = d.u32(b) }
+	n.ArgStart = g.withArgs(ar[:n.ArgCount+n.Imm])
+	n.Out = d.u32(b)
+	n.RuleCnt = d.u32(b)
+	n.Rules = g.RuleCount
+	if usize(n.RuleCnt) > MaxRules { d.ok = false; return }
+	for i := u32(0); i < n.RuleCnt && d.ok; i++ {
+		var atoms [8]Atom
+		cnt := d.u32(b)
+		if cnt == 0 || cnt > 8 { d.ok = false; return }
+		for j := u32(0); j < cnt; j++ {
+			atoms[j].Rel = d.u32(b)
+			for k := u32(0); k < MaxArity; k++ {
+				kind := d.u8(b)
+				var v u32 = 0
+				if kind == DVar || kind == DNum { v = d.u32(b) }
+				atoms[j].Terms[k] = DTerm{Kind: kind, Val: v}
+			}
+		}
+		g.AddRule(atoms[:cnt])
+	}
+}
+
+// region returns true when the region ends with `yield`.
+func (d *Decoder) region(g *Graph, b const []byte, r u32, targets const []u32, depth u32) bool decreases(depth) {
+	if depth == 0 { d.ok = false; return false }
 	for step := usize(0); step < len(b) && d.ok; step++ {
 		op := d.u8(b)
 		mode := d.u8(b)
@@ -330,17 +415,21 @@ func (d *Decoder) region(g *Graph, b const []byte, r u32, targets const []u32, d
 		n.Imm = d.u32(b)
 		if op == NIf {
 			node := g.If(r, n.A, ty)
-			if node == 0 || n.B != 0 || n.C != 0 || n.Imm != 0 || mode != 0 { d.ok = false; return }
+			if node == 0 || n.B != 0 || n.C != 0 || n.Imm != 0 || mode != 0 { d.ok = false; return false }
 			if ty != TNone { d.bind(g.Result(node)) }
-			d.region(g, b, g.Then(node), targets, depth-1)
-			d.region(g, b, g.Else(node), targets, depth-1)
+			x := d.region(g, b, g.Then(node), targets, depth-1)
+			y := d.region(g, b, g.Else(node), targets, depth-1)
+			if !x && !y { return false } // both branches leave: this `if` ends the region
 			continue
 		}
-		if op == NCall {
+		if op == NCall || op == NFuncRef {
 			dep := d.u32(b)
-			cnt := d.u32(b)
-			if usize(dep) >= len(targets) || usize(cnt) > MaxArgs || usize(g.ArgCount)+usize(cnt) > MaxArgs { d.ok = false; return }
+			if usize(dep) >= len(targets) { d.ok = false; return false }
 			n.Callee = targets[dep]
+		}
+		if hasArgs(op) {
+			cnt := d.u32(b)
+			if usize(cnt) > MaxArgs || usize(g.ArgCount)+usize(cnt) > MaxArgs { d.ok = false; return false }
 			n.ArgStart = g.ArgCount
 			n.ArgCount = cnt
 			for k := u32(0); k < cnt; k++ {
@@ -348,12 +437,33 @@ func (d *Decoder) region(g *Graph, b const []byte, r u32, targets const []u32, d
 				g.ArgCount++
 			}
 		}
+		if op == NDatalog { d.rules(g, b, &n) }
+		if op == NLoop {
+			if n.ArgCount > 64 || n.A != 0 || n.B != 0 || n.C != 0 || n.Imm != 0 || mode != 0 { d.ok = false; return false }
+			// Types of carried values can refer to the result number only after it exists.
+			var inits [64]u32
+			var carried [64]u32
+			for k := u32(0); k < n.ArgCount; k++ { inits[k] = g.Args[n.ArgStart+k] }
+			node := g.Loop(r, inits[:0], inits[:0], ty)
+			if node == 0 { d.ok = false; return false }
+			if ty != TNone { d.bind(g.Result(node)) }
+			for k := u32(0); k < n.ArgCount; k++ {
+				carried[k] = g.newValue(g.Regions[r].Func, d.ty(g, b))
+				d.bind(carried[k])
+			}
+			g.Nodes[node].ArgStart = g.withArgs(inits[:n.ArgCount])
+			_ = g.withArgs(carried[:n.ArgCount])
+			g.Nodes[node].ArgCount = n.ArgCount
+			_ = d.region(g, b, g.Then(node), targets, depth-1)
+			continue
+		}
 		id := g.add(r, n, ty)
-		if id == 0 { d.ok = false; return }
+		if id == 0 { d.ok = false; return false }
 		if ty != TNone { d.bind(g.Nodes[id].Dst) }
-		if op == NYield || op == NRet { return }
+		if op == NYield || op == NRet || op == NNext || op == NBreak { return op == NYield }
 	}
 	d.ok = false
+	return false
 }
 
 // Function adds one function to `g` from its spec and body. `targets` are the FuncIDs behind
@@ -377,7 +487,7 @@ func (d *Decoder) Function(g *Graph, name const []byte, spec const []byte, body 
 		if d.u8(body) != 0 { return false }
 		_ = d.id(body)
 	}
-	d.region(g, body, g.Body(f), targets, MaxDepth)
+	_ = d.region(g, body, g.Body(f), targets, MaxDepth)
 	return d.ok && d.pos == len(body) && !g.Full
 }
 

@@ -14,6 +14,23 @@
 //     ret %3
 //   }
 //
+// A loop lists its carried values with their first values. `next` gives the new values:
+//
+//     %1: u8 = loop (%2: u8 = %0) {
+//       ...
+//         next %5
+//       ...
+//         break %2
+//     }
+//
+// A Datalog node numbers its inputs i0, i1, ..., its derived relations d0, d1, ... and the
+// variables of each rule v0, v1, ... in the order of their first use:
+//
+//     %2: rel(2) = datalog (%0) derive (2) out 0 {
+//       d0(v0, v1) :- i0(v0, v1)
+//       d0(v0, v1) :- d0(v0, v2), i0(v2, v1)
+//     }
+//
 // Parse accepts any white space between tokens; Print always writes the canonical form.
 // Parse checks syntax and names. Types, scopes and predicates are checked by Validate.
 package highmir pure
@@ -42,6 +59,21 @@ func OpName(op u8) string {
 	if op == NWrite { return "write" }
 	if op == NYield { return "yield" }
 	if op == NRet { return "ret" }
+	if op == NNil { return "nil" }
+	if op == NNewBuf { return "new_buf" }
+	if op == NNewObj { return "new_obj" }
+	if op == NSlice { return "slice" }
+	if op == NLoad { return "load" }
+	if op == NStore { return "store" }
+	if op == NGlobalLoad { return "global_load" }
+	if op == NGlobalStore { return "global_store" }
+	if op == NFuncRef { return "func_ref" }
+	if op == NCallInd { return "call_indirect" }
+	if op == NRem { return "rem" }
+	if op == NLoop { return "loop" }
+	if op == NNext { return "next" }
+	if op == NBreak { return "break" }
+	if op == NDatalog { return "datalog" }
 	return "unknown"
 }
 
@@ -71,6 +103,9 @@ func (nb *Numbering) region(g const *Graph, r u32, depth u32) decreases(depth) {
 		if n.Op == NIf {
 			nb.region(g, n.Then, depth-1)
 			nb.region(g, n.Else, depth-1)
+		} else if n.Op == NLoop {
+			for k := u32(0); k < n.ArgCount; k++ { nb.Num[g.Args[n.ArgStart+n.ArgCount+k]] = nb.next; nb.next++ }
+			nb.region(g, n.Then, depth-1)
 		}
 		id = n.Next
 	}
@@ -80,6 +115,18 @@ func (nb *Numbering) function(g const *Graph, f u32) {
 	nb.next = g.Funcs[f].ParamCount
 	for k := u32(0); k < g.Funcs[f].ParamCount; k++ { nb.Num[g.Param(f, k)] = k }
 	nb.region(g, g.Funcs[f].Body, MaxDepth)
+}
+
+// RuleVars renumbers the variables of one rule by their first use.
+type RuleVars struct {
+	num  [MaxRuleVars]u32 // number+1
+	next u32
+}
+
+func (rv *RuleVars) of(v u32) u32 {
+	if v >= MaxRuleVars { return v }
+	if rv.num[v] == 0 { rv.next++; rv.num[v] = rv.next }
+	return rv.num[v] - 1
 }
 
 type Printer struct {
@@ -123,8 +170,64 @@ func (p *Printer) pred(g const *Graph, out []byte, id u32, depth u32) decreases(
 	p.str(out, ")")
 }
 
+func (p *Printer) list(g const *Graph, out []byte, start u32, n u32) {
+	for k := u32(0); k < n; k++ {
+		if k > 0 { p.str(out, ", ") }
+		p.val(out, g.Args[start+k])
+	}
+}
+
+func (p *Printer) base(out []byte, t u32) {
+	if t == TBool { p.str(out, "bool") } else if t == TRef { p.str(out, "ref") } else { p.str(out, "u8") }
+}
+
+func (p *Printer) datalog(g const *Graph, out []byte, n const *Node, level u32) {
+	p.str(out, " (")
+	p.list(g, out, n.ArgStart, n.ArgCount)
+	p.str(out, ") derive (")
+	for k := u32(0); k < n.Imm; k++ {
+		if k > 0 { p.str(out, ", ") }
+		p.num(out, g.Args[n.ArgStart+n.ArgCount+k])
+	}
+	p.str(out, ") out ")
+	p.num(out, n.Out)
+	p.str(out, " {\n")
+	for i := u32(0); i < n.RuleCnt; i++ {
+		r := g.Rules[n.Rules+i]
+		var rv RuleVars
+		p.indent(out, level+1)
+		for j := u32(0); j < r.Count; j++ {
+			a := g.Atoms[r.First+j]
+			if j == 1 { p.str(out, " :- ") } else if j > 1 { p.str(out, ", ") }
+			if a.Rel < n.ArgCount { p.str(out, "i"); p.num(out, a.Rel) } else { p.str(out, "d"); p.num(out, a.Rel-n.ArgCount) }
+			p.str(out, "(")
+			for k := u32(0); k < MaxArity && a.Terms[k].Kind != 0; k++ {
+				if k > 0 { p.str(out, ", ") }
+				t := a.Terms[k]
+				if t.Kind == DVar { p.str(out, "v"); p.num(out, rv.of(t.Val)) } else if t.Kind == DNum { p.num(out, t.Val) } else { p.str(out, "_") }
+			}
+			p.str(out, ")")
+		}
+		p.str(out, "\n")
+	}
+	p.indent(out, level)
+	p.str(out, "}")
+}
+
 func (p *Printer) ty(g const *Graph, out []byte, t u32) {
 	k := g.KindOf(t)
+	if k == TKRef { p.str(out, "ref"); return }
+	if k == TKRel { p.str(out, "rel("); p.num(out, g.Types[t].Len); p.str(out, ")"); return }
+	if k == TKFn {
+		p.str(out, "fn(")
+		for i := u32(0); i < g.Types[t].Len; i++ {
+			if i > 0 { p.str(out, ", ") }
+			p.base(out, g.Args[g.Types[t].Pred+i])
+		}
+		p.str(out, ") -> ")
+		p.base(out, g.Types[t].Elem)
+		return
+	}
 	if k == TKU8 { p.str(out, "u8") } else if k == TKBool { p.str(out, "bool") } else if k == TKArray {
 		p.str(out, "[")
 		p.num(out, g.Types[t].Len)
@@ -169,15 +272,59 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			p.val(out, n.B)
 			p.str(out, "]")
 			if op == NWrite { p.str(out, ", "); p.val(out, n.C) }
-		} else if op == NCall {
-			p.str(out, " @")
-			if p.pos+len(g.Name(n.Callee)) <= len(out) { ir.BufAppendBytes(out, &p.pos, g.Name(n.Callee)) } else { p.full = true }
+		} else if op == NNewBuf {
+			p.str(out, " ")
+			p.val(out, n.A)
+			p.str(out, " x ")
+			p.num(out, n.Imm)
+		} else if op == NNewObj || op == NGlobalLoad {
+			p.str(out, " ")
+			p.num(out, n.Imm)
+		} else if op == NGlobalStore {
+			p.str(out, " ")
+			p.num(out, n.Imm)
+			p.str(out, ", ")
+			p.val(out, n.A)
+		} else if op == NLoad || op == NStore {
+			p.str(out, " ")
+			p.val(out, n.A)
+			p.str(out, ", ")
+			p.num(out, n.Imm)
+			if op == NStore { p.str(out, ", "); p.val(out, n.B) }
+		} else if op == NNext {
+			if n.ArgCount > 0 { p.str(out, " ") }
+			p.list(g, out, n.ArgStart, n.ArgCount)
+		} else if op == NCallInd {
+			p.str(out, " ")
+			p.val(out, n.A)
 			p.str(out, "(")
+			p.list(g, out, n.ArgStart, n.ArgCount)
+			p.str(out, ")")
+		} else if op == NLoop {
+			p.str(out, " (")
 			for k := u32(0); k < n.ArgCount; k++ {
 				if k > 0 { p.str(out, ", ") }
+				v := g.Args[n.ArgStart+n.ArgCount+k]
+				p.val(out, v)
+				p.str(out, ": ")
+				p.ty(g, out, g.TypeOf(v))
+				p.str(out, " = ")
 				p.val(out, g.Args[n.ArgStart+k])
 			}
-			p.str(out, ")")
+			p.str(out, ") {\n")
+			p.region(g, out, n.Then, level+1, depth-1)
+			p.indent(out, level)
+			p.str(out, "}")
+		} else if op == NDatalog {
+			p.datalog(g, out, &n, level)
+		} else if op == NCall || op == NFuncRef {
+			p.str(out, " @")
+			if p.pos+len(g.Name(n.Callee)) <= len(out) { ir.BufAppendBytes(out, &p.pos, g.Name(n.Callee)) } else { p.full = true }
+			if op == NCall {
+				p.str(out, "(")
+				p.list(g, out, n.ArgStart, n.ArgCount)
+				p.str(out, ")")
+			}
 		} else if op == NIf {
 			p.str(out, " ")
 			p.val(out, n.A)
@@ -250,7 +397,42 @@ func (c *Comparer) sameType(a const *Graph, b const *Graph, x u32, y u32) bool {
 	k := a.KindOf(x)
 	if k != b.KindOf(y) { return false }
 	if k == TKArray { return a.Types[x].Len == b.Types[y].Len && a.Types[x].Elem == b.Types[y].Elem }
+	if k == TKRel { return a.Types[x].Len == b.Types[y].Len }
+	if k == TKFn {
+		if a.Types[x].Len != b.Types[y].Len || a.Types[x].Elem != b.Types[y].Elem { return false }
+		for i := u32(0); i < a.Types[x].Len; i++ {
+			if a.Args[a.Types[x].Pred+i] != b.Args[b.Types[y].Pred+i] { return false }
+		}
+		return true
+	}
 	if k == TKRefined { return a.Types[x].Elem == b.Types[y].Elem && c.samePred(a, b, a.Types[x].Pred, b.Types[y].Pred, MaxDepth) }
+	return true
+}
+
+func sameRules(a const *Graph, b const *Graph, n const *Node, o const *Node) bool {
+	if n.RuleCnt != o.RuleCnt || n.Out != o.Out { return false }
+	for k := u32(0); k < n.Imm; k++ {
+		if a.Args[n.ArgStart+n.ArgCount+k] != b.Args[o.ArgStart+o.ArgCount+k] { return false }
+	}
+	for i := u32(0); i < n.RuleCnt; i++ {
+		r := a.Rules[n.Rules+i]
+		q := b.Rules[o.Rules+i]
+		if r.Count != q.Count { return false }
+		var va RuleVars
+		var vb RuleVars
+		for j := u32(0); j < r.Count; j++ {
+			x := a.Atoms[r.First+j]
+			y := b.Atoms[q.First+j]
+			if x.Rel != y.Rel { return false }
+			for k := u32(0); k < MaxArity; k++ {
+				t := x.Terms[k]
+				u := y.Terms[k]
+				if t.Kind != u.Kind { return false }
+				if t.Kind == DVar && va.of(t.Val) != vb.of(u.Val) { return false }
+				if t.Kind == DNum && t.Val != u.Val { return false }
+			}
+		}
+	}
 	return true
 }
 
@@ -267,6 +449,15 @@ func (c *Comparer) sameRegion(a const *Graph, b const *Graph, r u32, s u32, dept
 		for k := u32(0); k < n.ArgCount; k++ {
 			if !c.sameVal(a.Args[n.ArgStart+k], b.Args[o.ArgStart+k]) { return false }
 		}
+		if n.Op == NLoop {
+			for k := u32(0); k < n.ArgCount; k++ {
+				v := a.Args[n.ArgStart+n.ArgCount+k]
+				w := b.Args[o.ArgStart+o.ArgCount+k]
+				if !c.sameVal(v, w) || !c.sameType(a, b, a.TypeOf(v), b.TypeOf(w)) { return false }
+			}
+			if !c.sameRegion(a, b, n.Then, o.Then, depth-1) { return false }
+		}
+		if n.Op == NDatalog && !sameRules(a, b, &n, &o) { return false }
 		if n.Op == NIf && (!c.sameRegion(a, b, n.Then, o.Then, depth-1) || !c.sameRegion(a, b, n.Else, o.Else, depth-1)) { return false }
 		x = n.Next
 		y = o.Next

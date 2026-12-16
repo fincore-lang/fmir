@@ -1,0 +1,322 @@
+package highmir_test with Globals
+
+// Stage A4: loops, objects, function values and Datalog nodes.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+// count returns the number of iterations of `i = 0; i < n; i = i + 1`.
+const count = "func @count(%0: u8) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n" +
+	"  %3: u8 = loop (%4: u8 = %1) {\n    %5: bool = ult %4, %0\n    if %5 {\n      %6: u8 = add.wrap %4, %2\n      next %6\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n"
+const countLe = "func @count(%0: u8) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n" +
+	"  %3: u8 = loop (%4: u8 = %1) {\n    %5: bool = ule %4, %0\n    if %5 {\n      %6: u8 = add.wrap %4, %2\n      next %6\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n"
+
+// gcd has two carried values that change together, and an early return.
+const gcd = "func @gcd(%0: u8, %1: u8) -> u8 {\n  %2: u8 = const 0\n" +
+	"  loop (%3: u8 = %0, %4: u8 = %1) {\n    %5: bool = eq %4, %2\n    if %5 {\n      ret %3\n    } else {\n      %6: u8 = rem %3, %4\n      next %4, %6\n    }\n  }\n  ret %2\n}\n"
+
+// sum: a nested loop, a local array in a loop, a refined carried value and a checked step.
+const nested = "func @sum(%0: {u8 | ule(self, 10)}, %1: u8) -> u8 {\n  %2: u8 = const 0\n  %3: u8 = const 1\n" +
+	"  %4: u8 = loop (%5: {u8 | ule(self, %0)} = %2, %6: u8 = %2) {\n    %7: bool = eq %5, %0\n    if %7 {\n      break %6\n    } else {\n      yield\n    }\n" +
+	"    %8: u8 = loop (%9: u8 = %2, %10: u8 = %6) {\n      %11: [2]u8 = alloc\n      %12: bool = ult %9, %5\n      write %11[%3], %10\n      if %12 {\n        %13: u8 = add.wrap %9, %3\n        %14: u8 = read %11[%3]\n        %15: u8 = add.wrap %14, %1\n        next %13, %15\n      } else {\n        break %10\n      }\n    }\n" +
+	"    %16: u8 = add.trap %5, %3\n    next %16, %8\n  }\n  ret %4\n}\n"
+
+// keep allocates 100 buffers of 4096 bytes.
+const buffers = "func @buffers(%0: u8) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n" +
+	"  %3: u8 = loop (%4: u8 = %1) {\n    %5: bool = ult %4, %0\n    if %5 {\n      %6: ref = new_buf %2 x 4096\n      write %6[%1], %4\n      %7: u8 = add.trap %4, %2\n      next %7\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n"
+
+const objects = "func @objects(%0: u8, %1: u8) -> u8 {\n  %2: ref = new_obj 2\n  %3: u8 = const 4\n  %4: ref = new_buf %3 x 4\n  %5: ref = slice %4, %3\n  store %2, 1, %5\n  %6: ref = load %2, 1\n  write %6[%0], %1\n  global_store 3, %2\n" +
+	"  %7: ref = global_load 3\n  %8: ref = load %7, 1\n  %9: bool = eq %8, %5\n  %10: ref = load %7, 0\n  %11: ref = nil\n  %12: bool = eq %10, %11\n  %13: bool = and %9, %12\n  %14: u8 = add.trap %0, %3\n  %15: u8 = read %4[%14]\n" +
+	"  %16: u8 = if %13 {\n    yield %15\n  } else {\n    yield %3\n  }\n  ret %16\n}\n"
+
+const indirect = "func @twice(%0: fn(u8) -> u8, %1: u8) -> u8 {\n  %2: u8 = call_indirect %0(%1)\n  %3: u8 = call_indirect %0(%2)\n  ret %3\n}\n" +
+	"\nfunc @inc(%0: u8) -> u8 {\n  %1: u8 = const 1\n  %2: u8 = add.trap %0, %1\n  ret %2\n}\n" +
+	"\nfunc @dbl(%0: {u8 | ult(self, 100)}) -> u8 {\n  %1: u8 = add.trap %0, %0\n  ret %1\n}\n" +
+	"\nfunc @pick(%0: bool, %1: u8) -> u8 {\n  %2: fn(u8) -> u8 = if %0 {\n    %3: fn(u8) -> u8 = func_ref @inc\n    yield %3\n  } else {\n    %4: fn(u8) -> u8 = func_ref @dbl\n    yield %4\n  }\n  %5: u8 = call @twice(%2, %1)\n  ret %5\n}\n"
+
+const closure = "func @closure(%0: rel(2)) -> rel(2) {\n  %1: rel(2) = datalog (%0) derive (2) out 0 {\n    d0(v0, v1) :- i0(v0, v1)\n    d0(v0, v1) :- d0(v0, v2), i0(v2, v1)\n  }\n  ret %1\n}\n"
+
+const mixed = "func @mixed(%0: rel(1), %1: rel(3)) -> rel(4) {\n  %2: rel(4) = datalog (%0, %1) derive (1, 4) out 1 {\n    d0(7)\n    d0(v0) :- i0(v0)\n    d1(v0, 5, v0, v1) :- d0(v0), i1(v0, _, v1), i1(v1, 9, _)\n  }\n  ret %2\n}\n"
+
+const textCount u32 = 9
+
+func textOf(i u32) string {
+	if i == 0 { return count }
+	if i == 1 { return countLe }
+	if i == 2 { return gcd }
+	if i == 3 { return nested }
+	if i == 4 { return buffers }
+	if i == 5 { return objects }
+	if i == 6 { return indirect }
+	if i == 7 { return closure }
+	return mixed
+}
+
+func load(t *testing.T, text string) {
+	if !highmir.Parse(const []byte(text), &g, &pa) { t.Error(string(pa.Message())); t.Error(text); return }
+	if !highmir.Validate(&g, &chk) { t.Error(string(chk.Message(0))); t.Error(text) }
+}
+
+func TestNewOperationsRoundTrip(t *testing.T) {
+	for i := u32(0); i < textCount; i++ {
+		load(t, textOf(i))
+		n, ok := highmir.Print(&g, &pr, out[:])
+		if !ok || !ir.BytesEqStr(out[:n], textOf(i)) { t.Error(string(out[:n])) }
+		ids(t, textOf(i), &g, &ia)
+		g2.Reset()
+		for f := u32(0); f < g.FuncCount; f++ {
+			if !ia.SpecBlob(&g, f, &blobA) || !ia.BodyBlob(&g, f, &blobB) { t.Error("blob") }
+			var targets [16]u32
+			for k := u32(0); k < ia.DepCount[f]; k++ { targets[k] = ia.Dep(f, k) }
+			if !dec.Function(&g2, g.Name(f), blobA.Bytes(), blobB.Bytes(), targets[:ia.DepCount[f]]) { t.Error("decode"); t.Error(textOf(i)) }
+			body := blobB.Bytes()
+			for cut := usize(0); cut < len(body); cut++ {
+				gx.Reset()
+				if dec.Function(&gx, g.Name(f), blobA.Bytes(), body[:cut], targets[:ia.DepCount[f]]) { t.Error("truncated body") }
+			}
+		}
+		if !highmir.Validate(&g2, &chk) || !highmir.Equal(&g, &g2, &cmp) { t.Error("the canonical bytes must give an equal graph"); t.Error(textOf(i)) }
+	}
+}
+
+func changed(t *testing.T, text string, from string, to string, what u32) {
+	var b [2048]byte
+	n := replace(b[:], text, from, to)
+	if ir.BytesEqStr(b[:n], text) { t.Error("nothing was replaced"); t.Error(from) }
+	differs(t, text, string(b[:n]), what)
+}
+
+func TestNewOperationsHaveIdentity(t *testing.T) {
+	changed(t, count, "ult", "ule", 6)
+	changed(t, gcd, "next %4, %6", "next %6, %4", 6)
+	changed(t, gcd, "%3: u8 = %0", "%3: u8 = %1", 6)
+	changed(t, buffers, "4096", "4095", 6)
+	changed(t, objects, "store %2, 1", "store %2, 0", 6)
+	changed(t, objects, "slice %4, %3", "slice %4, %0", 6)
+	changed(t, objects, "global_store 3", "global_store 2", 6)
+	changed(t, closure, "d0(v0, v2), i0(v2, v1)", "d0(v0, v2), i0(v1, v2)", 6)
+	changed(t, mixed, "9", "8", 6)
+	changed(t, mixed, "_, v1", "v1, v1", 6)
+	// The names of rule variables have no meaning.
+	load(t, closure)
+	if !highmir.Parse(const []byte("func @closure(%0: rel(2)) -> rel(2) {\n  %1: rel(2) = datalog (%0) derive (2) out 0 {\n    d0(v3, v1) :- i0(v3, v1)\n    d0(v5, v4) :- d0(v5, v0), i0(v0, v4)\n  }\n  ret %1\n}\n"), &g2, &pa) || !highmir.Equal(&g, &g2, &cmp) { t.Error("rule variables") }
+}
+
+func gcdOf(a u32, b u32) u32 {
+	for k := u32(0); k < 64; k++ {
+		if b == 0 { return a }
+		c := a % b
+		a = b
+		b = c
+	}
+	return a
+}
+
+// High-MIR, Low-MIR and an independent formula agree.
+func TestLoopsInBothInterpreters(t *testing.T) {
+	for i := u32(0); i < 4; i++ {
+		load(t, textOf(i))
+		if !highmir.Lower(&g, &m, &lw, "loops") { t.Error(lw.Error); return }
+		vr, sr := ir.ValidateModuleStrict(&m, &ssa)
+		if !vr.OK || !sr.OK { t.Error("the Low-MIR of a loop must be strict SSA"); return }
+		params := g.Funcs[0].ParamCount
+		for a := u32(0); a < 255; a += 5 {
+			for b := u32(0); b < 256; b += 15 {
+				if params == 1 && b > 0 { continue }
+				h := runHigh(0, params, a, b)
+				args := [2]i64{i64(a), i64(b)}
+				l := vm.Run(&m, 0, args[:params], 100000)
+				if h.Status == highmir.RunTrap {
+					if !l.Trap || i != 3 || a <= 10 || h.Trap != highmir.TrapParam { t.Error("unexpected trap"); return }
+					continue
+				}
+				want := a
+				if i == 1 { want = a + 1 }
+				if i == 2 { want = gcdOf(a, b) }
+				if i == 3 { want = (a * (a - 1) / 2 * b) & 255 }
+				if i == 3 && a == 0 { want = 0 }
+				if h.Status != highmir.RunOk || h.Value != u64(want) || !l.OK || u64(l.IntVal) != h.Value { t.Error(textOf(i)); return }
+			}
+		}
+	}
+}
+
+// The regression pair of A4.2 in the interpreter: at n = 255 `i <= n` is always true.
+func TestLoopThatWrapsIsEndless(t *testing.T) {
+	load(t, count)
+	if r := runHigh(0, 1, 255, 0); r.Status != highmir.RunOk || r.Value != 255 { t.Error("i < 255 ends") }
+	load(t, countLe)
+	if r := runHigh(0, 1, 254, 0); r.Status != highmir.RunOk || r.Value != 255 { t.Error("i <= 254 ends") }
+	if r := runHigh(0, 1, 255, 0); r.Status != highmir.RunEndless { t.Error("i <= 255 never ends") }
+	// A loop with a write can have a state outside its carried values, so this is only a limit.
+	load(t, "func @f() -> u8 {\n  %0: u8 = const 0\n  %1: [1]u8 = alloc\n  loop () {\n    write %1[%0], %0\n    next\n  }\n  ret %0\n}\n")
+	if r := runHigh(0, 0, 0, 0); r.Status != highmir.RunLimit { t.Error("limit") }
+}
+
+func TestRefinedCarriedValues(t *testing.T) {
+	text := "func @f(%0: u8, %1: u8) -> u8 {\n  %2: u8 = const 1\n  %3: {u8 | ult(self, 9)} = loop (%4: {u8 | ult(self, 20)} = %0) {\n    %5: bool = ult %4, %1\n    if %5 {\n      %6: u8 = add.wrap %4, %2\n      next %6\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n"
+	load(t, text)
+	if !highmir.Lower(&g, &m, &lw, "r") { t.Error(lw.Error) }
+	a := [4]u32{3, 20, 3, 12}
+	b := [4]u32{8, 8, 40, 12}
+	trap := [4]u8{0, highmir.TrapInit, highmir.TrapNext, highmir.TrapBreak}
+	for i := usize(0); i < 4; i++ {
+		r := runHigh(0, 2, a[i], b[i])
+		args := [2]i64{i64(a[i]), i64(b[i])}
+		l := vm.Run(&m, 0, args[:], 10000)
+		if r.Trap != trap[i] || l.Trap != (trap[i] != 0) { t.Error("refined carried value") }
+		if i == 0 && (r.Value != 8 || l.IntVal != 8) { t.Error("value") }
+	}
+}
+
+func TestObjects(t *testing.T) {
+	load(t, objects)
+	for a := u32(0); a < 20; a++ {
+		r := runHigh(0, 2, a, 77)
+		if a < 12 {
+			if r.Status != highmir.RunOk || r.Value != 77 { t.Error("write through a loaded slice") }
+		} else if r.Trap != highmir.TrapBounds || g.Nodes[r.Node].Op != highmir.NWrite { t.Error("bounds start at the whole buffer") }
+	}
+	_ = runHigh(0, 2, 1, 1)
+	u := it.Usage(false)
+	if u.Objects != 2 || u.Requested != 32 || u.Retained != 32 || u.Peak != 32 { t.Error("a global keeps the object and its buffer") }
+	if highmir.Lower(&g, &m, &lw, "x") || !has(const []byte(lw.Error), "no translation yet") { t.Error("objects have no Low-MIR yet") }
+
+	trap := [5]u8{highmir.TrapNil, highmir.TrapBounds, highmir.TrapSize, highmir.TrapRem, highmir.TrapBounds}
+	text := [5]string{
+		"func @f() -> u8 {\n  %0: ref = nil\n  %1: ref = load %0, 0\n  %2: u8 = const 0\n  ret %2\n}\n",
+		"func @f() -> u8 {\n  %0: ref = new_obj 1\n  store %0, 1, %0\n  %1: u8 = const 0\n  ret %1\n}\n",
+		"func @f() -> u8 {\n  %0: u8 = const 255\n  %1: ref = new_buf %0 x 16843010\n  ret %0\n}\n",
+		"func @f() -> u8 {\n  %0: u8 = const 0\n  %1: u8 = rem %0, %0\n  ret %1\n}\n",
+		"func @f() -> u8 {\n  %0: u8 = const 4\n  %1: ref = new_buf %0 x 1\n  %2: u8 = const 5\n  %3: ref = slice %1, %2\n  ret %2\n}\n",
+	}
+	for i := usize(0); i < 5; i++ {
+		load(t, text[i])
+		if r := runHigh(0, 0, 0, 0); r.Status != highmir.RunTrap || r.Trap != trap[i] { t.Error(text[i]) }
+	}
+}
+
+func TestUsageOfALoop(t *testing.T) {
+	load(t, buffers)
+	r := runHigh(0, 1, 100, 0)
+	u := it.Usage(false)
+	if r.Status != highmir.RunOk || u.Requested != 409600 || u.Peak != 4096 || u.PeakCount != 1 || u.Retained != 0 { t.Error("100 buffers, one at a time") }
+}
+
+func TestIndirectCalls(t *testing.T) {
+	load(t, indirect)
+	f, _ := g.FindFunc(const []byte("pick"))
+	if runHigh(f, 2, 1, 5).Value != 7 || runHigh(f, 2, 0, 5).Value != 20 { t.Error("value of an indirect call") }
+	// The callee checks its own refined parameter.
+	if r := runHigh(f, 2, 0, 60); r.Trap != highmir.TrapParam || g.Nodes[r.Site].Op != highmir.NCallInd { t.Error("contract of an indirect callee") }
+}
+
+func TestRejectsBadMemoryAndLoops(t *testing.T) {
+	rejects(t, "func @f(%0: u8) -> u8 {\n  %1: u8 = loop (%2: u8 = %0) {\n    next\n  }\n  ret %1\n}\n", highmir.EArgCount, "one value for each carried value")
+	rejects(t, "func @f(%0: u8) -> u8 {\n  %1: u8 = loop (%2: u8 = %0) {\n    break\n  }\n  ret %1\n}\n", highmir.EOperand, "result value is missing")
+	rejects(t, "func @f(%0: u8) -> u8 {\n  next %0\n}\n", highmir.EStructure, "`next` outside a loop")
+	rejects(t, "func @f(%0: u8) -> u8 {\n  break %0\n}\n", highmir.EStructure, "`break` outside a loop")
+	rejects(t, "func @f(%0: u8) -> u8 {\n  loop (%1: u8 = %0) {\n    break\n  }\n  ret %1\n}\n", highmir.EScope, "belongs to a closed branch")
+	rejects(t, "func @f(%0: bool) -> u8 {\n  loop (%1: u8 = %0) {\n    break\n  }\n  %2: u8 = const 1\n  ret %2\n}\n", highmir.EOperand, "must have type u8")
+	rejects(t, "func @f(%0: u8) -> u8 {\n  %1: ref = load %0, 0\n  ret %0\n}\n", highmir.EOperand, "must have type ref")
+	rejects(t, "func @f(%0: ref) -> u8 {\n  %1: u8 = const 1\n  store %0, 0, %1\n  ret %1\n}\n", highmir.EOperand, "must have type ref")
+	rejects(t, "func @f(%0: u8) -> u8 {\n  %1: [2]u8 = alloc\n  global_store 0, %1\n  ret %0\n}\n", highmir.EEscape, "is a local array")
+	rejects(t, "func @f(%0: fn(u8) -> u8) -> u8 {\n  %1: bool = const true\n  %2: u8 = call_indirect %0(%1)\n  ret %2\n}\n", highmir.EOperand, "must have type u8")
+	rejects(t, "func @f(%0: fn(u8) -> u8) -> u8 {\n  %1: u8 = call_indirect %0()\n  ret %1\n}\n", highmir.EArgCount, "wrong number of arguments")
+	rejects(t, "func @f(%0: u8) -> u8 {\n  %1: fn(bool) -> u8 = func_ref @f\n  ret %0\n}\n", highmir.EType, "the function has another type")
+}
+
+func TestRejectsBadRules(t *testing.T) {
+	rules := [6]string{"d0(v0, v1) :- i0(v0, _)", "i0(v0, v1) :- d0(v0, v1)", "d0(v0, v1) :- i0(v0, v1), i0(v0)", "d0(_, v1) :- i0(v0, v1)", "d0(v0, 65536) :- i0(v0, _)", "d0(v0, v1) :- i1(v0, v1)"}
+	why := [6]string{"does not occur in the body", "cannot change an input", "wrong number of columns", "not allowed in the head", "", ""}
+	for i := usize(0); i < 6; i++ {
+		var b [1024]byte
+		n := replace(b[:], closure, "d0(v0, v1) :- i0(v0, v1)", rules[i])
+		if len(why[i]) > 0 { rejects(t, string(b[:n]), highmir.ERule, why[i]); continue }
+		if highmir.Parse(b[:n], &g, &pa) && highmir.Validate(&g, &chk) { t.Error(rules[i]) }
+	}
+}
+
+// Transitive closure against a reference that tries every triple until nothing changes.
+func TestDatalogLeastFixedPoint(t *testing.T) {
+	load(t, closure)
+	var seed u32 = 12345
+	for round := u32(0); round < 40; round++ {
+		var reach [12][12]bool
+		it.Rel.Clear()
+		h, _ := it.Rel.New(2)
+		for e := u32(0); e < round%20; e++ {
+			seed = seed*1103515245 + 12345
+			a := (seed >> 16) % 12
+			b := (seed >> 22) % 12
+			reach[a][b] = true
+			_ = it.Rel.Add(a, b, 0, 0)
+		}
+		for pass := usize(0); pass < 12; pass++ {
+			for a := usize(0); a < 12; a++ {
+				for b := usize(0); b < 12; b++ { if reach[a][pass] && reach[pass][b] { reach[a][b] = true } }
+			}
+		}
+		args := [1]u64{u64(h)}
+		r := it.Run(&g, 0, args[:], 100)
+		if r.Status != highmir.RunOk { t.Error("run"); return }
+		var want u32 = 0
+		for a := u32(0); a < 12; a++ {
+			for b := u32(0); b < 12; b++ {
+				if reach[a][b] { want++ }
+				if it.Rel.Has(u32(r.Value), a, b, 0, 0) != reach[a][b] { t.Error("closure"); return }
+				id, found := it.Rel.Why(1, a, b, 0, 0)
+				if found != reach[a][b] { t.Error("explanation exists exactly for true facts") }
+				if found { explains(t, id, a, b) }
+			}
+		}
+		if it.Rel.Count(u32(r.Value)) != want { t.Error("no repeated tuples") }
+	}
+}
+
+// explains follows the first premise back to an input edge: the path starts at `a`.
+func explains(t *testing.T, id u32, a u32, b u32) {
+	if !it.Rel.Justified(&g, &g.Nodes[g.Regions[g.Body(0)].First], id) { t.Error("a step must be an instance of its rule") }
+	for step := u32(0); step < 200; step++ {
+		rel, rule, p0 := it.Rel.Step(id, 0)
+		if rel != 1 || it.Rel.Column(id, 0) != a || it.Rel.Column(id, 1) != b || p0 >= id { t.Error("a premise has a smaller number"); return }
+		if rule == 0 {
+			r0, q0, _ := it.Rel.Step(p0, 0)
+			if r0 != 0 || q0 != highmir.NoRule || it.Rel.Column(p0, 0) != a || it.Rel.Column(p0, 1) != b { t.Error("rule 0 uses the input edge") }
+			return
+		}
+		_, _, p1 := it.Rel.Step(id, 1)
+		if it.Rel.Column(p1, 1) != b || it.Rel.Column(p1, 0) != it.Rel.Column(p0, 1) { t.Error("rule 1 joins the path with an edge"); return }
+		id = p0
+		b = it.Rel.Column(p0, 1)
+	}
+	t.Error("the explanation does not end")
+}
+
+func TestDatalogConstantsAndLimits(t *testing.T) {
+	load(t, mixed)
+	it.Rel.Clear()
+	a, _ := it.Rel.New(1)
+	_ = it.Rel.Add(3, 0, 0, 0)
+	b, _ := it.Rel.New(3)
+	_ = it.Rel.Add(7, 1, 4, 0)
+	_ = it.Rel.Add(4, 9, 2, 0)
+	_ = it.Rel.Add(3, 1, 2, 0)
+	args := [2]u64{u64(a), u64(b)}
+	r := it.Run(&g, 0, args[:], 100)
+	if r.Status != highmir.RunOk || it.Rel.Count(u32(r.Value)) != 1 || !it.Rel.Has(u32(r.Value), 7, 5, 7, 4) { t.Error("constants and `_`") }
+	args[1] = u64(a)
+	if it.Run(&g, 0, args[:], 100).Status != highmir.RunInvalid { t.Error("a relation with another arity") }
+	if it.Rel.Add(65536, 0, 0, 0) { t.Error("values have 16 bits") }
+
+	// 300 nodes in a ring have 90000 pairs: more than the table. There is no partial result.
+	load(t, closure)
+	it.Rel.Clear()
+	h, _ := it.Rel.New(2)
+	for i := u32(0); i < 300; i++ { _ = it.Rel.Add(i, (i+1)%300, 0, 0) }
+	one := [1]u64{u64(h)}
+	if it.Run(&g, 0, one[:], 100).Status != highmir.RunLimit { t.Error("a full table must stop the run") }
+}

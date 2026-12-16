@@ -29,6 +29,7 @@ const (
 	EStructure    u8 = 12 // region without terminator, code after it, or a shared region
 	EDepth        u8 = 13
 	ENode         u8 = 14 // unknown operation, overflow rule or constant
+	ERule         u8 = 15 // Datalog rule with a wrong relation, arity or unbound variable
 
 	MaxErrors usize = 32
 
@@ -136,7 +137,8 @@ func (c *Check) predType(g const *Graph, p u32, selfTy u32, depth u32) (u32, boo
 			return TNone, c.fail(g, EPredScope, n.A, "in a predicate belongs to a closed branch and is not visible here")
 		}
 		ty := g.Erase(g.TypeOf(n.A))
-		if ty != TU8 && ty != TBool { return TNone, c.fail(g, EEscape, n.A, "in a predicate is an array; a predicate can refer only to u8 and bool") }
+		if g.KindOf(ty) == TKArray { return TNone, c.fail(g, EEscape, n.A, "in a predicate is an array; a predicate can refer only to u8 and bool") }
+		if ty != TU8 && ty != TBool { return TNone, c.fail(g, EPredType, n.A, "in a predicate must have type u8 or bool") }
 		return ty, true
 	}
 	a, okA := c.predType(g, n.A, selfTy, depth-1)
@@ -165,7 +167,21 @@ func (c *Check) predType(g const *Graph, p u32, selfTy u32, depth u32) (u32, boo
 // scalarType checks a type used for a parameter, a result or a scalar value, at the current point.
 func (c *Check) scalarType(g const *Graph, ty u32) bool {
 	k := g.KindOf(ty)
-	if k == TKU8 || k == TKBool { return true }
+	if k == TKU8 || k == TKBool || k == TKRef { return true }
+	if k == TKRel {
+		if g.Types[ty].Len == 0 || g.Types[ty].Len > MaxArity { return c.fail(g, EType, 0, "a relation has between 1 and 4 columns") }
+		return true
+	}
+	if k == TKFn {
+		t := g.Types[ty]
+		ok := t.Elem == TU8 || t.Elem == TBool || t.Elem == TRef
+		for i := u32(0); i < t.Len; i++ {
+			p := g.Args[t.Pred+i]
+			if p != TU8 && p != TBool && p != TRef { ok = false }
+		}
+		if !ok { return c.fail(g, EType, 0, "a function value can use only u8, bool and ref") }
+		return true
+	}
 	if k == TKArray { return c.fail(g, EEscape, 0, "an array type is not allowed here; a local array cannot leave its function or branch") }
 	if k != TKRefined { return c.fail(g, EType, 0, "type is missing") }
 	base := g.Types[ty].Elem
@@ -191,14 +207,29 @@ func (c *Check) useAs(g const *Graph, v u32, want u32) bool {
 	if g.KindOf(ty) == TKArray {
 		return c.fail(g, EEscape, v, "is a local array; only `read` and `write` can use it, passing it on is not supported")
 	}
-	if ty == want { return true }
-	if want == TU8 { return c.fail(g, EOperand, v, "must have type u8, it has type bool") }
-	return c.fail(g, EOperand, v, "must have type bool, it has type u8")
+	if g.SameRep(ty, want) { return true }
+	k := g.KindOf(want)
+	if k == TKU8 { return c.fail2(g, v, "must have type u8, it has type ", ty) }
+	if k == TKBool { return c.fail2(g, v, "must have type bool, it has type ", ty) }
+	if k == TKRef { return c.fail2(g, v, "must have type ref, it has type ", ty) }
+	if k == TKRel { return c.fail2(g, v, "must be a relation with the right number of columns, it has type ", ty) }
+	return c.fail2(g, v, "must have the same function type, it has type ", ty)
 }
 
+func (c *Check) fail2(g const *Graph, v u32, what string, ty u32) bool {
+	var b [160]byte
+	n := usize(0)
+	ir.BufAppendStr(b[:], &n, what)
+	k := g.KindOf(ty)
+	if k == TKU8 { ir.BufAppendStr(b[:], &n, "u8") } else if k == TKBool { ir.BufAppendStr(b[:], &n, "bool") } else if k == TKRef { ir.BufAppendStr(b[:], &n, "ref") } else if k == TKFn { ir.BufAppendStr(b[:], &n, "fn") } else { ir.BufAppendStr(b[:], &n, "rel") }
+	return c.fail(g, EOperand, v, string(b[:n]))
+}
+
+// useMemory accepts a local array or a reference to a buffer.
 func (c *Check) useArray(g const *Graph, v u32) bool {
 	if !c.use(g, v) { return false }
-	if g.KindOf(g.TypeOf(v)) != TKArray { return c.fail(g, EOperand, v, "must be a local array") }
+	k := g.KindOf(g.TypeOf(v))
+	if k != TKArray && k != TKRef { return c.fail(g, EOperand, v, "must be a local array or a ref") }
 	return true
 }
 
@@ -207,99 +238,257 @@ func (c *Check) dstIs(g const *Graph, want u32) bool {
 	return c.fail(g, EType, 0, "result has the wrong type")
 }
 
-// region checks one region. `result` is the type of its `yield` (or of `ret` for a body).
-func (c *Check) region(g const *Graph, r u32, isBody bool, result u32, depth u32) bool decreases(depth) {
-	if depth == 0 { return c.fail(g, EDepth, 0, "regions are nested too deep") }
+// elemOf is the type of one element of memory `v`.
+func elemOf(g const *Graph, v u32) u32 {
+	ty := g.TypeOf(v)
+	if g.KindOf(ty) == TKArray { return g.Types[ty].Elem }
+	return TU8
+}
+
+// args checks `n` arguments against the parameters of a function or of a function type.
+func (c *Check) args(g const *Graph, n const *Node, callee u32, fnTy u32) bool {
+	want := u32(0)
+	if fnTy != TNone { want = g.Types[fnTy].Len } else { want = g.Funcs[callee].ParamCount }
+	if n.ArgCount != want || u64(n.ArgStart)+u64(n.ArgCount) > u64(g.ArgCount) { return c.fail(g, EArgCount, 0, "wrong number of arguments") }
+	for k := u32(0); k < n.ArgCount; k++ {
+		var ty u32 = TNone
+		if fnTy != TNone { ty = g.Args[g.Types[fnTy].Pred+k] } else { ty = g.Erase(g.TypeOf(g.Param(callee, k))) }
+		if ty == TNone { ty = TU8 }
+		if g.KindOf(ty) == TKArray { ty = TU8 } // the callee reports its own signature
+		if !c.useAs(g, g.Args[n.ArgStart+k], ty) { return false }
+	}
+	return true
+}
+
+func (c *Check) datalog(g const *Graph, n const *Node) bool {
+	if u64(n.ArgStart)+u64(n.ArgCount)+u64(n.Imm) > u64(g.ArgCount) || n.Imm == 0 || n.Imm > MaxDerived || n.ArgCount > 24 { return c.fail(g, ERule, 0, "a datalog node has up to 24 inputs and between 1 and 8 derived relations") }
+	var arity [32]u32
+	for k := u32(0); k < n.ArgCount; k++ {
+		v := g.Args[n.ArgStart+k]
+		if !c.use(g, v) { return false }
+		if g.KindOf(g.TypeOf(v)) != TKRel { return c.fail(g, EOperand, v, "must be a relation") }
+		arity[k] = g.Types[g.TypeOf(v)].Len
+	}
+	for k := u32(0); k < n.Imm; k++ {
+		arity[n.ArgCount+k] = g.Args[n.ArgStart+n.ArgCount+k]
+		if arity[n.ArgCount+k] == 0 || arity[n.ArgCount+k] > MaxArity { return c.fail(g, ERule, 0, "a relation has between 1 and 4 columns") }
+	}
+	if n.Out >= n.Imm || g.KindOf(g.TypeOf(n.Dst)) != TKRel || g.Types[g.TypeOf(n.Dst)].Len != arity[n.ArgCount+n.Out] { return c.fail(g, ERule, 0, "the result must be one of the derived relations") }
+	if u64(n.Rules)+u64(n.RuleCnt) > u64(g.RuleCount) { return c.fail(g, ERule, 0, "rule list is damaged") }
+	for i := u32(0); i < n.RuleCnt; i++ {
+		r := g.Rules[n.Rules+i]
+		if r.Count == 0 || r.Count > 8 || u64(r.First)+u64(r.Count) > u64(g.AtomCount) { return c.fail(g, ERule, 0, "a rule has a head and up to 7 conditions") }
+		var bound [MaxRuleVars]bool
+		for j := r.Count; j > 0; j-- { // the head last, when the body has bound its variables
+			a := g.Atoms[r.First+j-1]
+			if a.Rel >= n.ArgCount+n.Imm { return c.fail(g, ERule, 0, "a rule uses a relation that does not exist") }
+			if j == 1 && a.Rel < n.ArgCount { return c.fail(g, ERule, 0, "a rule cannot change an input relation") }
+			for k := u32(0); k < MaxArity; k++ {
+				t := a.Terms[k]
+				if (t.Kind != 0) != (k < arity[a.Rel]) { return c.fail(g, ERule, 0, "an atom has the wrong number of columns") }
+				if t.Kind == DVar {
+					if t.Val >= MaxRuleVars { return c.fail(g, ERule, 0, "a rule has more than 12 variables") }
+					if j == 1 && !bound[t.Val] { return c.fail(g, ERule, 0, "a variable of the head does not occur in the body of the rule") }
+					bound[t.Val] = true
+				} else if t.Kind == DNum {
+					if t.Val > 65535 { return c.fail(g, ERule, 0, "a constant is above 65535") }
+				} else if t.Kind == DAny {
+					if j == 1 { return c.fail(g, ERule, 0, "`_` is not allowed in the head of a rule") }
+				} else if t.Kind != 0 { return c.fail(g, ERule, 0, "unknown term in a rule") }
+			}
+		}
+	}
+	return true
+}
+
+// Ends of a region
+const (
+	endNone  u8 = 0
+	endYield u8 = 1 // control reaches the code after the region
+	endAway  u8 = 2 // ret, next or break: control goes elsewhere
+)
+
+// place is what the ends of a region may refer to.
+type place struct {
+	inIf   bool // `yield` is allowed, with type ifTy
+	ifTy   u32
+	loop   u32 // innermost loop node, 0 = none
+}
+
+// region checks one region and reports how it ends.
+func (c *Check) region(g const *Graph, r u32, at place, depth u32) u8 decreases(depth) {
+	if depth == 0 { _ = c.fail(g, EDepth, 0, "regions are nested too deep"); return endNone }
 	if r == 0 || r >= g.RegionCount || g.Regions[r].Func != c.fn || c.regionSeen[r] {
-		return c.fail(g, EStructure, 0, "region is missing or used twice")
+		_ = c.fail(g, EStructure, 0, "region is missing or used twice")
+		return endNone
 	}
 	c.regionSeen[r] = true
 	mark := c.openTop
 	owner := c.node
-	done := false
+	if !at.inIf && at.loop != 0 && g.Nodes[at.loop].Then == r {
+		// The carried values are defined here. A type can refer to earlier carried values.
+		l := g.Nodes[at.loop]
+		for k := u32(0); k < l.ArgCount; k++ {
+			v := g.Args[l.ArgStart+l.ArgCount+k]
+			if v == 0 || v >= g.ValueCount || g.Values[v].Func != c.fn || c.vis[v] != visNone { _ = c.fail(g, EStructure, v, "has a second definition"); return endNone }
+			if !c.scalarType(g, g.TypeOf(v)) { return endNone }
+			c.open(v)
+		}
+	}
+	end := endNone
 	id := g.Regions[r].First
 	for step := u32(0); step < g.NodeCount && id != 0; step++ {
-		if id >= g.NodeCount { return c.fail(g, EStructure, 0, "node list is damaged") }
+		if id >= g.NodeCount { _ = c.fail(g, EStructure, 0, "node list is damaged"); return endNone }
 		c.node = id
 		n := g.Nodes[id]
-		if done { return c.fail(g, EStructure, 0, "code after the end of a region") }
+		if end != endNone { _ = c.fail(g, EStructure, 0, "code after the end of a region"); return endNone }
 		if n.Dst != 0 && (n.Dst >= g.ValueCount || g.Values[n.Dst].Func != c.fn || c.vis[n.Dst] != visNone) {
-			return c.fail(g, EStructure, n.Dst, "has a second definition")
+			_ = c.fail(g, EStructure, n.Dst, "has a second definition")
+			return endNone
 		}
 		op := n.Op
-		hasDst := op != NWrite && op != NYield && op != NRet && op != NIf
-		if hasDst != (n.Dst != 0) && op != NIf { return c.fail(g, EStructure, 0, "result is missing or not allowed") }
-		if op == NConst {
+		noDst := op == NWrite || op == NStore || op == NGlobalStore || op == NYield || op == NRet || op == NNext || op == NBreak
+		if op != NIf && op != NLoop && noDst != (n.Dst == 0) { _ = c.fail(g, EStructure, 0, "result is missing or not allowed"); return endNone }
+		if op == NIf {
 			ty := g.TypeOf(n.Dst)
-			if (ty != TU8 || n.Imm > 255) && (ty != TBool || n.Imm > 1) { return c.fail(g, ENode, 0, "constant does not fit in its type") }
-		} else if op == NUlt || op == NUle {
-			if !c.useAs(g, n.A, TU8) || !c.useAs(g, n.B, TU8) || !c.dstIs(g, TBool) { return false }
-		} else if op == NEq || op == NNe {
-			if !c.use(g, n.A) || !c.use(g, n.B) { return false }
-			want := g.Erase(g.TypeOf(n.A))
-			if want != TBool { want = TU8 }
-			if !c.useAs(g, n.A, want) || !c.useAs(g, n.B, want) || !c.dstIs(g, TBool) { return false }
-		} else if op == NAdd || op == NSub || op == NMul {
-			if n.Mode != ModeWrap && n.Mode != ModeTrap { return c.fail(g, ENode, 0, "arithmetic needs an overflow rule: wrap or trap") }
-			if !c.useAs(g, n.A, TU8) || !c.useAs(g, n.B, TU8) || !c.dstIs(g, TU8) { return false }
-		} else if op == NAnd || op == NOr {
-			if !c.useAs(g, n.A, TBool) || !c.useAs(g, n.B, TBool) || !c.dstIs(g, TBool) { return false }
-		} else if op == NNot {
-			if !c.useAs(g, n.A, TBool) || !c.dstIs(g, TBool) { return false }
-		} else if op == NRefine {
-			ty := g.TypeOf(n.Dst)
-			if g.KindOf(ty) != TKRefined { return c.fail(g, EType, 0, "`refine` needs a refined type") }
-			if !c.scalarType(g, ty) || !c.useAs(g, n.A, g.Erase(ty)) { return false }
-		} else if op == NIf {
-			ty := g.TypeOf(n.Dst)
-			if !c.useAs(g, n.A, TBool) { return false }
+			if !c.useAs(g, n.A, TBool) { return endNone }
 			// The result type belongs to the outer region: checked before the branches open.
-			if n.Dst != 0 && !c.scalarType(g, ty) { return false }
-			if !c.region(g, n.Then, false, ty, depth-1) || !c.region(g, n.Else, false, ty, depth-1) { return false }
+			if n.Dst != 0 && !c.scalarType(g, ty) { return endNone }
+			x := c.region(g, n.Then, place{inIf: true, ifTy: ty, loop: at.loop}, depth-1)
+			if x == endNone { return endNone }
+			y := c.region(g, n.Else, place{inIf: true, ifTy: ty, loop: at.loop}, depth-1)
+			if y == endNone { return endNone }
 			c.node = id
-		} else if op == NCall {
-			if n.Callee >= g.FuncCount { return c.fail(g, EOperand, 0, "callee does not exist") }
-			if n.ArgCount != g.Funcs[n.Callee].ParamCount || u64(n.ArgStart)+u64(n.ArgCount) > u64(g.ArgCount) {
-				return c.fail(g, EArgCount, 0, "wrong number of arguments")
+			if x == endAway && y == endAway {
+				if n.Dst != 0 { _ = c.fail(g, EStructure, 0, "no branch gives the result"); return endNone }
+				end = endAway
 			}
-			for k := u32(0); k < n.ArgCount; k++ {
-				want := g.Erase(g.TypeOf(g.Param(n.Callee, k)))
-				if want != TBool { want = TU8 }
-				if !c.useAs(g, g.Args[n.ArgStart+k], want) { return false }
-			}
-			if !c.dstIs(g, g.Erase(g.Funcs[n.Callee].Result)) { return false }
-		} else if op == NAlloc {
+		} else if op == NLoop {
 			ty := g.TypeOf(n.Dst)
-			if g.KindOf(ty) != TKArray { return c.fail(g, EType, 0, "`alloc` needs an array type") }
-			at := g.Types[ty]
-			if at.Elem != TU8 && at.Elem != TBool { return c.fail(g, EType, 0, "array elements must have type u8 or bool") }
-			if at.Len == 0 || at.Len > MaxArrayLen { return c.fail(g, EType, 0, "array length must be between 1 and 1024") }
-		} else if op == NRead {
-			if !c.useArray(g, n.A) || !c.useAs(g, n.B, TU8) || !c.dstIs(g, g.Types[g.TypeOf(n.A)].Elem) { return false }
-		} else if op == NWrite {
-			if !c.useArray(g, n.A) || !c.useAs(g, n.B, TU8) || !c.useAs(g, n.C, g.Types[g.TypeOf(n.A)].Elem) { return false }
-		} else if op == NYield || op == NRet {
-			if (op == NRet) != isBody { return c.fail(g, EStructure, 0, "a function body ends with `ret`, a branch ends with `yield`") }
-			done = true
-			if result == TNone {
-				if n.A != 0 { return c.fail(g, EOperand, n.A, "is not expected: this `if` has no result") }
-			} else if n.A == 0 {
-				return c.fail(g, EOperand, 0, "result value is missing")
-			} else if !c.useAs(g, n.A, g.Erase(result)) {
-				return false
+			if u64(n.ArgStart)+2*u64(n.ArgCount) > u64(g.ArgCount) || n.ArgCount > 64 { _ = c.fail(g, EStructure, 0, "a loop has up to 64 carried values"); return endNone }
+			for k := u32(0); k < n.ArgCount; k++ {
+				if !c.useAs(g, g.Args[n.ArgStart+k], g.Erase(g.TypeOf(g.Args[n.ArgStart+n.ArgCount+k]))) { return endNone }
 			}
-		} else {
-			return c.fail(g, ENode, 0, "unknown operation")
+			if n.Dst != 0 && !c.scalarType(g, ty) { return endNone }
+			if c.region(g, n.Then, place{loop: id}, depth-1) == endNone { return endNone }
+			c.node = id
+		} else if op == NYield || op == NRet || op == NBreak {
+			want := at.ifTy
+			if op == NYield && !at.inIf { _ = c.fail(g, EStructure, 0, "`yield` ends a branch of `if`, a function body ends with `ret`"); return endNone }
+			if op == NRet { want = g.Funcs[c.fn].Result }
+			if op == NBreak {
+				if at.loop == 0 { _ = c.fail(g, EStructure, 0, "`break` outside a loop"); return endNone }
+				want = g.TypeOf(g.Nodes[at.loop].Dst)
+			}
+			end = endAway
+			if op == NYield { end = endYield }
+			if want == TNone {
+				if n.A != 0 { _ = c.fail(g, EOperand, n.A, "is not expected: there is no result here"); return endNone }
+			} else if n.A == 0 {
+				_ = c.fail(g, EOperand, 0, "result value is missing")
+				return endNone
+			} else if !c.useAs(g, n.A, g.Erase(want)) {
+				return endNone
+			}
+		} else if op == NNext {
+			if at.loop == 0 { _ = c.fail(g, EStructure, 0, "`next` outside a loop"); return endNone }
+			l := g.Nodes[at.loop]
+			if n.ArgCount != l.ArgCount || u64(n.ArgStart)+u64(n.ArgCount) > u64(g.ArgCount) { _ = c.fail(g, EArgCount, 0, "`next` needs one value for each carried value"); return endNone }
+			for k := u32(0); k < n.ArgCount; k++ {
+				if !c.useAs(g, g.Args[n.ArgStart+k], g.Erase(g.TypeOf(g.Args[l.ArgStart+l.ArgCount+k]))) { return endNone }
+			}
+			end = endAway
+		} else if !c.simple(g, &n) {
+			return endNone
 		}
 		if n.Dst != 0 { c.open(n.Dst) }
 		id = n.Next
 	}
-	if !done {
+	if end == endNone {
 		c.node = owner
-		return c.fail(g, EStructure, 0, "a region has no `ret` or `yield` at its end")
+		_ = c.fail(g, EStructure, 0, "a region has no end: `ret`, `yield`, `next` or `break`")
+		return endNone
 	}
 	c.closeTo(mark)
-	return true
+	return end
+}
+
+// simple checks an operation without regions.
+func (c *Check) simple(g const *Graph, n const *Node) bool {
+	op := n.Op
+	if op == NConst {
+		ty := g.TypeOf(n.Dst)
+		if (ty != TU8 || n.Imm > 255) && (ty != TBool || n.Imm > 1) { return c.fail(g, ENode, 0, "constant does not fit in its type") }
+		return true
+	}
+	if op == NUlt || op == NUle { return c.useAs(g, n.A, TU8) && c.useAs(g, n.B, TU8) && c.dstIs(g, TBool) }
+	if op == NEq || op == NNe {
+		if !c.use(g, n.A) || !c.use(g, n.B) { return false }
+		want := g.Erase(g.TypeOf(n.A))
+		if want != TBool && want != TRef { want = TU8 }
+		return c.useAs(g, n.A, want) && c.useAs(g, n.B, want) && c.dstIs(g, TBool)
+	}
+	if op == NAdd || op == NSub || op == NMul {
+		if n.Mode != ModeWrap && n.Mode != ModeTrap { return c.fail(g, ENode, 0, "arithmetic needs an overflow rule: wrap or trap") }
+		return c.useAs(g, n.A, TU8) && c.useAs(g, n.B, TU8) && c.dstIs(g, TU8)
+	}
+	if op == NRem { return c.useAs(g, n.A, TU8) && c.useAs(g, n.B, TU8) && c.dstIs(g, TU8) }
+	if op == NAnd || op == NOr { return c.useAs(g, n.A, TBool) && c.useAs(g, n.B, TBool) && c.dstIs(g, TBool) }
+	if op == NNot { return c.useAs(g, n.A, TBool) && c.dstIs(g, TBool) }
+	if op == NRefine {
+		ty := g.TypeOf(n.Dst)
+		if g.KindOf(ty) != TKRefined { return c.fail(g, EType, 0, "`refine` needs a refined type") }
+		return c.scalarType(g, ty) && c.useAs(g, n.A, g.Erase(ty))
+	}
+	if op == NCall || op == NFuncRef {
+		if n.Callee >= g.FuncCount { return c.fail(g, EOperand, 0, "callee does not exist") }
+		if op == NCall { return c.args(g, n, n.Callee, TNone) && c.dstIs(g, g.Erase(g.Funcs[n.Callee].Result)) }
+		ty := g.TypeOf(n.Dst)
+		fn := g.Funcs[n.Callee]
+		if g.KindOf(ty) != TKFn || !c.scalarType(g, ty) { return c.fail(g, EType, 0, "`func_ref` needs a function type") }
+		ok := g.Types[ty].Len == fn.ParamCount && g.Types[ty].Elem == g.Erase(fn.Result)
+		for k := u32(0); k < fn.ParamCount && ok; k++ { ok = g.Args[g.Types[ty].Pred+k] == g.Erase(g.TypeOf(g.Param(n.Callee, k))) }
+		if !ok { return c.fail(g, EType, 0, "the function has another type") }
+		return true
+	}
+	if op == NCallInd {
+		if !c.use(g, n.A) { return false }
+		ty := g.TypeOf(n.A)
+		if g.KindOf(ty) != TKFn { return c.fail(g, EOperand, n.A, "must be a function value") }
+		return c.args(g, n, 0, ty) && c.dstIs(g, g.Types[ty].Elem)
+	}
+	if op == NAlloc {
+		ty := g.TypeOf(n.Dst)
+		if g.KindOf(ty) != TKArray { return c.fail(g, EType, 0, "`alloc` needs an array type") }
+		at := g.Types[ty]
+		if at.Elem != TU8 && at.Elem != TBool { return c.fail(g, EType, 0, "array elements must have type u8 or bool") }
+		if at.Len == 0 || at.Len > MaxArrayLen { return c.fail(g, EType, 0, "array length must be between 1 and 1024") }
+		return true
+	}
+	if op == NRead { return c.useArray(g, n.A) && c.useAs(g, n.B, TU8) && c.dstIs(g, elemOf(g, n.A)) }
+	if op == NWrite { return c.useArray(g, n.A) && c.useAs(g, n.B, TU8) && c.useAs(g, n.C, elemOf(g, n.A)) }
+	if op == NNil { return c.dstIs(g, TRef) }
+	if op == NNewBuf {
+		if n.Imm == 0 { return c.fail(g, ENode, 0, "element size must not be 0") }
+		return c.useAs(g, n.A, TU8) && c.dstIs(g, TRef)
+	}
+	if op == NNewObj {
+		if n.Imm > MaxFields { return c.fail(g, ENode, 0, "an object has up to 64 fields") }
+		return c.dstIs(g, TRef)
+	}
+	if op == NSlice { return c.useAs(g, n.A, TRef) && c.useAs(g, n.B, TU8) && c.dstIs(g, TRef) }
+	if op == NLoad || op == NStore {
+		if n.Imm >= MaxFields { return c.fail(g, ENode, 0, "field number must be below 64") }
+		if op == NLoad { return c.useAs(g, n.A, TRef) && c.dstIs(g, TRef) }
+		return c.useAs(g, n.A, TRef) && c.useAs(g, n.B, TRef)
+	}
+	if op == NGlobalLoad || op == NGlobalStore {
+		if n.Imm >= MaxGlobals { return c.fail(g, ENode, 0, "global number must be below 64") }
+		if op == NGlobalLoad { return c.dstIs(g, TRef) }
+		return c.useAs(g, n.A, TRef)
+	}
+	if op == NDatalog { return c.datalog(g, n) }
+	return c.fail(g, ENode, 0, "unknown operation")
 }
 
 func isNameByte(b byte, first bool) bool {
@@ -324,7 +513,7 @@ func (c *Check) function(g const *Graph, f u32) bool {
 		c.open(p)
 	}
 	if !c.scalarType(g, fn.Result) { return false }
-	return c.region(g, fn.Body, true, fn.Result, MaxDepth)
+	return c.region(g, fn.Body, place{}, MaxDepth) != endNone
 }
 
 // Validate checks every function of `g`. The result and the messages are in `c`.
