@@ -92,14 +92,18 @@ func (g const *Graph) placeIn(ty u32, k u32, lay Layout) u32 { if g.IsAggregate(
 
 // Variables of the program: one area of the module, each with its own place.
 
-func (lw *Lowering) placeStatics(g const *Graph, m *ir.Module) bool {
+// StaticBytes is the size of the area.
+func (g const *Graph) StaticBytes(lay Layout) u64 {
 	var n u64 = 0
-	for v := u32(0); v < g.StaticCount; v++ {
-		n = roundUp(n, 8)
-		if n > 0x7FFFFFFF { lw.Error = "the variables of the program are too large"; return false }
-		lw.staticAt[v] = u32(n)
-		n += g.SizeIn(g.Statics[v].Type, lw.lay)
-	}
+	for v := u32(0); v < g.StaticCount; v++ { n = roundUp(n+g.SizeIn(g.Statics[v].Type, lay), 8) }
+	return n
+}
+
+func (lw *Lowering) placeStatics(g const *Graph, m *ir.Module) bool {
+	n := g.StaticBytes(lw.lay)
+	if n > 0x7FFFFFFF { lw.Error = "the variables of the program are too large"; return false }
+	var at u64 = 0
+	for v := u32(0); v < g.StaticCount; v++ { lw.staticAt[v] = u32(at); at = roundUp(at+g.SizeIn(g.Statics[v].Type, lw.lay), 8) }
 	if g.StaticCount == 0 { return true }
 	lw.statics = lw.global(m, "fmir.statics", n)
 	return len(lw.Error) == 0
@@ -304,7 +308,7 @@ func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const
 		count := lw.address(m, a)
 		room := lw.address(m, lw.low[n.B])
 		lw.bound(m, ir.CmpULe, count, room, "the length is above the capacity")
-		if each > 0 { lw.assertTrue(m, lw.cmp(m, ir.CmpULe, room, lw.num(m, i64(Greatest(TIsize, lw.lay.Word)/each))), ir.AssertNoOverflow, "size of a slice") }
+		lw.assertTrue(m, lw.cmp(m, ir.CmpULe, room, lw.num(m, i64(SliceMax(each, lw.lay)))), ir.AssertNoOverflow, "size of a slice")
 		p := lw.allocate(m, pl, id, lw.bin(m, ir.BinMul, room, lw.num(m, i64(each))))
 		if p == 0 { lw.Error = noPlace; return 0, false }
 		return lw.pack(m, p, count, room, 3)
@@ -379,6 +383,7 @@ func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const
 	if op == NPtrAdd { return lw.narrow(m, lw.bin(m, ir.BinAdd, lw.address(m, a), b), TUsize), true }
 	none := lw.cmp(m, ir.CmpEq, b, lw.num(m, 0))
 	lw.assertTrue(m, lw.both(m, ir.BinOr, none, lw.cmp(m, ir.CmpNe, lw.address(m, a), lw.num(m, 0))), ir.AssertNotNull, "use of nil")
+	lw.assertTrue(m, lw.cmp(m, ir.CmpULe, b, most), ir.AssertNoOverflow, "size of a slice")
 	return lw.pack(m, lw.address(m, a), b, b, g.Leaves(dst))
 }
 

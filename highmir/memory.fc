@@ -147,6 +147,20 @@ func (g const *Graph) partAddressed(n const *Node) u32 {
 	return ty
 }
 
+// LastStep gives the structure and the number of the field that the last step of an address
+// enters, and TNone when the last step is an index.
+func (g const *Graph) LastStep(n const *Node) (u32, u32) {
+	if n.ArgCount == 0 { return TNone, 0 }
+	m := *n
+	m.ArgCount--
+	var ty u32 = TNone
+	if n.Op == NAddr && m.ArgCount == 0 { ty = g.Types[g.TypeOf(n.A)].Elem } else if n.Op == NAddr { ty = g.partAddressed(&m) } else { ty = g.pathType(&m) }
+	ty = g.Unfold(ty)
+	k, known := g.indexOf(g.Args[n.ArgStart+n.ArgCount-1])
+	if g.KindOf(ty) != TKStruct || !known { return TNone, 0 }
+	return ty, u32(k)
+}
+
 // Validate
 
 // storable: a value of this type can be in an object.
@@ -158,7 +172,7 @@ func (c *Check) storable(g const *Graph, ty u32) bool {
 		if k == TKNone || k == TKNamed { return c.fail(g, EType, 0, "a type has a name but no definition") }
 	}
 	if isPlain(ty) || k == TKPtr { return true }
-	if g.IsAggregate(ty) { return c.wholeType(g, ty, maxNest) }
+	if g.IsAggregate(ty) { return c.typeIn(g, ty, MaxObjectLeaves, maxNest) }
 	return c.fail(g, EType, 0, "an object has numbers, bool, addresses, slices, texts, structures and array values")
 }
 
@@ -201,6 +215,7 @@ func (c *Check) memory(g const *Graph, n const *Node) bool {
 		if !c.useMem(g, n.A, TKPtr, "must be an address") { return false }
 		ty := g.Unfold(g.Types[g.TypeOf(n.A)].Elem)
 		if ty == TNone { return c.fail(g, EOperand, n.A, "is an address without a type") }
+		if g.IsAggregate(ty) && !c.wholeType(g, ty, maxNest) { return false } // the object can be larger than a value
 		if op == NLoad { return c.dstIs(g, ty) }
 		return c.useAs(g, n.B, ty)
 	}
@@ -237,6 +252,7 @@ func (c *Check) memory(g const *Graph, n const *Node) bool {
 		if !c.useMem(g, n.A, TKSlice, "must be a slice") || !c.use(g, n.B) || !c.dstIs(g, TUsize) { return false }
 		from := g.TypeOf(n.B)
 		elem := g.Types[g.TypeOf(n.A)].Elem
+		if g.IsAggregate(g.Unfold(elem)) && !c.wholeType(g, g.Unfold(elem), maxNest) { return false }
 		if (g.KindOf(from) != TKSlice && from != TStr) || !g.sameAddress(elem, g.Types[from].Elem) { return c.fail(g, EOperand, n.B, "must have the same elements") }
 		return true
 	}
@@ -289,12 +305,19 @@ type object struct {
 	text  bool // the constant texts of the graph
 }
 
+// SliceMax is the largest capacity of a slice whose elements have `each` bytes. So the length of
+// every slice and text fits in isize.
+func SliceMax(each u64, lay Layout) u64 {
+	if each < 2 { return Greatest(TIsize, lay.Word) }
+	return Greatest(TIsize, lay.Word) / each
+}
+
 func refTo(obj u32, off u32) u64 { return u64(obj+1)<<32 | u64(off) }
 
 func (in *Interp) newObject(g const *Graph, ty u32, count u64, f u32, node u32) (u64, bool) {
 	ty = g.Unfold(ty)
 	each := g.SizeIn(ty, in.lay)
-	if each > 0 && count > Greatest(TIsize, in.lay.Word)/each { return 0, in.stop(RunTrap, TrapSize, f, node) }
+	if count > SliceMax(each, in.lay) { return 0, in.stop(RunTrap, TrapSize, f, node) }
 	leaves := u64(g.Leaves(ty))
 	if count > u64(InterpCells) || usize(in.objTop) >= InterpObjs || leaves*count > u64(InterpCells) || u64(in.cellTop)+leaves*count > u64(InterpCells) { return 0, in.stop(RunLimit, TrapNone, f, node) }
 	ob := object{ty: ty, count: u32(count), off: in.cellTop, size: u32(each * count), base: in.baseTop, birth: in.steps, last: in.steps, node: node}
@@ -506,11 +529,13 @@ func (in *Interp) memory(g const *Graph, base u32, n const *Node, a u64, b u64, 
 		elem := g.Types[ty].Elem
 		if g.KindOf(ty) == TKPtr {
 			if a == 0 { return 0, in.stop(RunTrap, TrapNil, f, id) }
+			in.used(a)
 			p, _, ok := in.walk(g, base, n, 0, a, elem, f, id)
 			return p, ok
 		}
 		i := in.arg(g, base, n, 0)
 		if i >= in.parts[u32(a)+1] { return 0, in.stop(RunTrap, TrapBounds, f, id) }
+		in.used(in.parts[u32(a)])
 		p, _, ok := in.walk(g, base, n, 1, in.parts[u32(a)]+i*g.SizeIn(elem, in.lay), elem, f, id)
 		return p, ok
 	}
@@ -558,6 +583,7 @@ func (in *Interp) cut(g const *Graph, base u32, n const *Node, a u64, f u32, id 
 		each = g.SizeIn(g.Types[ty].Elem, in.lay)
 	}
 	if n.ArgCount == 3 { max = in.arg(g, base, n, 2) }
+	in.used(p)
 	if lo > hi || hi > max || max > end { return 0, in.stop(RunTrap, TrapBounds, f, id) }
 	// An empty rest keeps the old address: the end of an object can be the start of another.
 	room := max - lo
@@ -584,6 +610,9 @@ func (in *Interp) copyAll(g const *Graph, n const *Node, to u32, from u32, f u32
 	return count, true
 }
 
+// used: to make another address of an object counts as a use of it.
+func (in *Interp) used(p u64) { if o := u32(p>>32) - 1; p != 0 && o < in.objTop { in.objs[o].last = in.steps } }
+
 func (in *Interp) touch_(p u64) { if o := u32(p>>32) - 1; p != 0 && o < in.objTop { in.objs[o].raw = true } }
 
 // unsafe_ runs the operations of package unsafe.
@@ -601,6 +630,7 @@ func (in *Interp) unsafe_(g const *Graph, n const *Node, a u64, b u64, f u32, id
 		return in.resolve(at), true
 	}
 	if a == 0 && b > 0 { return 0, in.stop(RunTrap, TrapNil, f, id) }
+	if b > SliceMax(1, in.lay) { return 0, in.stop(RunTrap, TrapSize, f, id) }
 	return in.pack(a, b, b, g.Leaves(g.TypeOf(n.Dst)), f, id)
 }
 

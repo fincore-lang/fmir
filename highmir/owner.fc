@@ -83,11 +83,11 @@ func (w *Owner) define(v u32, r u32) {
 
 func isRef(g const *Graph, v u32) bool { return v != 0 && g.HasPointer(g.TypeOf(v)) }
 
-// moves: the result has the same address as operand A.
-func (g const *Graph) moves(n const *Node) bool { return (n.Op == NSlice || n.Op == NAddr) && isRef(g, n.A) }
+// Moves: the result has the same address as operand A.
+func (g const *Graph) Moves(n const *Node) bool { return (n.Op == NSlice || n.Op == NAddr) && isRef(g, n.A) }
 
-// derives: the result has some of the addresses of operand A and no other ones.
-func (g const *Graph) derives(n const *Node) bool { return g.moves(n) || ((n.Op == NField || n.Op == NElem) && isRef(g, n.Dst)) }
+// Derives: the result has some of the addresses of operand A and no other ones.
+func (g const *Graph) Derives(n const *Node) bool { return g.Moves(n) || ((n.Op == NField || n.Op == NElem) && isRef(g, n.Dst)) }
 
 func (w *Owner) scan(g const *Graph, r u32, by u32, depth u32) decreases(depth) {
 	if depth == 0 { w.Full = true; return }
@@ -233,9 +233,9 @@ func (w *Owner) walk(g const *Graph, r u32, inLoop u32, depth u32) decreases(dep
 			for i := low; i < w.listN; i++ { if w.owned[w.list[i]] { w.event(head, false, w.list[i], id); w.giveUp(w.list[i]) } }
 			return
 		}
-		if g.derives(&n) {
+		if g.Derives(&n) {
 			if w.borrow[n.Dst] == 0 && w.Managed[n.Dst] {
-				if g.moves(&n) { w.pass(head, n.A, !w.live(g, n.A, w.pos[id], r), id) } else { w.event(head, true, n.Dst, id) }
+				if g.Moves(&n) { w.pass(head, n.A, !w.live(g, n.A, w.pos[id], r), id) } else { w.event(head, true, n.Dst, id) }
 				w.own(n.Dst)
 			}
 		} else if op == NStore { w.pass(head, n.B, !w.live(g, n.B, w.pos[id], r), id) } else if op == NVarSet {
@@ -295,7 +295,7 @@ func (w *Owner) Function(g const *Graph, f u32) bool {
 	for v := u32(1); v < g.ValueCount; v++ { if g.Values[v].Func == f { w.index[v] = 0 } }
 	for id := u32(1); id < g.NodeCount; id++ {
 		n := g.Nodes[id]
-		if n.Dst == 0 || g.Values[n.Dst].Func != f || w.consumed[n.Dst] || !g.derives(&n) { continue }
+		if n.Dst == 0 || g.Values[n.Dst].Func != f || w.consumed[n.Dst] || !g.Derives(&n) { continue }
 		w.borrow[n.Dst] = n.A
 	}
 	for v := u32(1); v < g.ValueCount; v++ {

@@ -89,7 +89,7 @@ func (g *Graph) VarSet(r u32, v u32, path const []u32, x u32) {
 func (c *Check) statics(g const *Graph) {
 	for v := u32(0); v < g.StaticCount; v++ {
 		ty := g.Statics[v].Type
-		if !isPlain(ty) && !g.isPtr(ty) && !(g.IsAggregate(ty) && c.wholeType(g, ty, maxNest)) { _ = c.fail(g, EType, 0, "a variable has a number type, bool, an address, a slice, a text, a structure or an array value") }
+		if !isPlain(ty) && !g.isPtr(ty) && !(g.IsAggregate(ty) && c.typeIn(g, ty, MaxObjectLeaves, maxNest)) { _ = c.fail(g, EType, 0, "a variable has a number type, bool, an address, a slice, a text, a structure or an array value") }
 		name := g.StaticName(v)
 		if len(name) == 0 { _ = c.fail(g, EName, 0, "the name of a variable is empty") }
 		for i := usize(0); i < len(name); i++ { if !isNameByte(name[i], i == 0) { _ = c.fail(g, EName, 0, "the name of a variable has a character other than letters, digits, `_` and `.`"); break } }
@@ -108,6 +108,7 @@ func (c *Check) static(g const *Graph, n const *Node) bool {
 		ty = g.stepType(ty, step)
 		if ty == TNone { return c.fail(g, EOperand, step, "must be the constant number of a field") }
 	}
+	if g.IsAggregate(ty) && !c.wholeType(g, ty, maxNest) { return false }
 	if n.Op == NVarGet { return c.dstIs(g, ty) }
 	return c.useAs(g, n.A, ty)
 }

@@ -135,6 +135,25 @@ func (g const *Graph) hasPointer(ty u32, depth u32) bool decreases(depth) {
 	return false
 }
 
+// Pointers is the number of addresses in a value.
+func (g const *Graph) Pointers(ty u32) u32 {
+	if g.isPtr(ty) { return 1 }
+	if !g.IsAggregate(ty) { return 0 }
+	if k := g.KindOf(ty); k == TKSlice || k == TKStr { return 1 }
+	return g.pointers(ty, maxNest)
+}
+
+func (g const *Graph) pointers(ty u32, depth u32) u32 decreases(depth) {
+	if depth == 0 || !g.isBuilt(ty) { if g.HasPointer(ty) { return 1 }; return 0 }
+	if g.KindOf(ty) == TKVec { return g.Types[ty].Len * g.pointers(g.Types[ty].Elem, depth-1) }
+	var n u32 = 0
+	for i := u32(0); i < g.Types[ty].Len; i++ { n += g.pointers(g.PartType(ty, i), depth-1) }
+	return n
+}
+
+// IsPtr is for other packages.
+func (g const *Graph) IsPtr(ty u32) bool { return g.isPtr(ty) }
+
 func (g const *Graph) isPtr(ty u32) bool { return g.KindOf(ty) == TKPtr }
 
 // samePair is a question that is already open: for a recursive type the answer is yes, unless

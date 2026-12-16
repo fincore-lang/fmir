@@ -24,7 +24,8 @@ import (
 )
 
 const (
-	MaxLeaves   u32   = 4096
+	MaxLeaves   u32   = 4096 // of a value
+	MaxObjectLeaves u32 = 268435456 // of an object in memory or a variable
 	MaxParts    u32   = 4096 // of one structure
 	byAddress   u32   = 16 // an argument with more leaves goes through memory of the caller
 	maxWords    u32   = 64 // Low-MIR parameters of one function
@@ -92,7 +93,7 @@ func (g const *Graph) LeafType(ty u32, k u32) u32 {
 }
 
 // plus adds leaf numbers and stays above the limit.
-func plusLeaves(a u32, b u32) u32 { if a > MaxLeaves || b > MaxLeaves { return MaxLeaves + 1 }; return a + b }
+func plusLeaves(a u32, b u32) u32 { if a > MaxObjectLeaves || b > MaxObjectLeaves { return MaxObjectLeaves + 1 }; return a + b }
 
 // Struct returns the structure type with these fields. Equal types have one number.
 func (g *Graph) Struct(parts const []u32) u32 {
@@ -120,7 +121,7 @@ func (g *Graph) Vec(n u32, elem u32) u32 {
 	elem = g.Erase(elem)
 	for i := firstType; i < g.TypeCount; i++ { if g.Types[i].Kind == TKVec && g.Types[i].Elem == elem && g.Types[i].Len == n { return i } }
 	leaves := g.Leaves(elem)
-	if leaves != 0 { if n > MaxLeaves { leaves = MaxLeaves + 1 } else { leaves = leaves * n } }
+	if leaves != 0 && n > MaxObjectLeaves/leaves { leaves = MaxObjectLeaves + 1 } else { leaves = leaves * n }
 	return g.addType(Type{Kind: TKVec, Elem: elem, Len: n, Excl: leaves})
 }
 
@@ -142,15 +143,20 @@ func (g *Graph) Elem(r u32, v u32, idx u32) u32 { return g.value(g.add(r, Node{O
 func (g *Graph) WithElem(r u32, v u32, idx u32, x u32) u32 { return g.value(g.add(r, Node{Op: NWithElem, A: v, B: idx, C: x}, g.TypeOf(v))) }
 
 // wholeType checks a structure or an array type.
-func (c *Check) wholeType(g const *Graph, ty u32, depth u32) bool decreases(depth) {
+func (c *Check) wholeType(g const *Graph, ty u32, depth u32) bool { return c.typeIn(g, ty, MaxLeaves, depth) }
+
+func (c *Check) typeIn(g const *Graph, ty u32, limit u32, depth u32) bool decreases(depth) {
 	if depth == 0 { return c.fail(g, EType, 0, "a structure is nested too deep") }
 	t := g.Types[ty]
 	if t.Kind == TKSlice || t.Kind == TKStr { return true } // memoryTypes checks the elements
-	if t.Excl > MaxLeaves { return c.fail(g, EType, 0, "a structure or an array value has up to 4096 scalar parts") }
+	if t.Excl > limit {
+		if limit == MaxLeaves { return c.fail(g, EType, 0, "a structure or an array value has up to 4096 scalar parts; a larger one can only stay in memory") }
+		return c.fail(g, EType, 0, "an object has too many parts")
+	}
 	if t.Kind == TKStruct && (t.Len > MaxParts || u64(t.Pred)+u64(t.Len) > u64(g.ArgCount)) { return c.fail(g, EType, 0, "a structure has up to 4096 fields") }
 	for k := u32(0); k < t.Len; k++ {
 		p := g.PartType(ty, k)
-		if g.IsAggregate(p) { if !c.wholeType(g, p, depth-1) { return false } } else if !isPlain(p) && !g.isPtr(p) { return c.fail(g, EType, 0, "the parts of a structure are bool, numbers, addresses, slices, texts, structures and arrays") }
+		if g.IsAggregate(p) { if !c.typeIn(g, p, limit, depth-1) { return false } } else if !isPlain(p) && !g.isPtr(p) { return c.fail(g, EType, 0, "the parts of a structure are bool, numbers, addresses, slices, texts, structures and arrays") }
 		if t.Kind == TKVec { break }
 	}
 	return true
@@ -333,6 +339,14 @@ func (g const *Graph) limitOf(f u32) u32 {
 
 // inMemory: a parameter of `f` with type `ty` goes through memory.
 func (g const *Graph) inMemory(f u32, ty u32) bool { return g.IsAggregate(ty) && g.Leaves(ty) > 1 && g.Leaves(ty) > g.limitOf(f) }
+
+// ParamWords is the number of Low-MIR parameters of `f` without hidden ones.
+func (g const *Graph) ParamWords(f u32) u32 {
+	var n u32 = 0
+	for k := u32(0); k < g.Funcs[f].ParamCount; k++ { n += g.words(f, g.TypeOf(g.Param(f, k))) }
+	if g.IsAggregate(g.Funcs[f].Result) { n++ }
+	return n
+}
 
 // words is the number of Low-MIR parameters for a value of type `ty`.
 func (g const *Graph) words(f u32, ty u32) u32 { if g.inMemory(f, ty) { return 1 }; return g.Leaves(ty) }
