@@ -1,0 +1,209 @@
+package ir_test with Globals
+
+// Stage A0, point 2: the strict SSA mode rejects each class of broken module.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+var ssaMod ir.Module
+var ssaWork ir.SSAWork
+
+func ssaDiagHas(want string) bool {
+	if ssaMod.Strings.DiagCount == 0 { return false }
+	d := ssaMod.Strings.DiagSlice(0)
+	w := const []byte(want)
+	for i := usize(0); i+len(w) <= len(d); i++ {
+		if ir.BytesEq(d[i:i+len(w)], w) { return true }
+	}
+	return false
+}
+
+// ssaDiamond starts f(c, x): b0 branches on c to b1 or b2, both go to b3.
+func ssaDiamond() (u32, u32, u32, u32, u32) {
+	ssaMod.Reset("ssa", ir.LayoutX64())
+	ps := [2]u32{ir.TyBool, ir.TyI64}
+	f := ssaMod.AddFunc("f", ps[:], ir.TyI64)
+	b0 := ssaMod.AddBlock(f, ir.HintNone)
+	b1 := ssaMod.AddBlock(f, ir.HintNone)
+	b2 := ssaMod.AddBlock(f, ir.HintNone)
+	b3 := ssaMod.AddBlock(f, ir.HintNone)
+	return f, b0, b1, b2, b3
+}
+
+func TestStrictSSAAcceptsDominatedUsesAndLoops(t *testing.T) {
+	f, b0, b1, b2, b3 := ssaDiamond()
+	x := ssaMod.FuncParamVal(f, 1)
+	v := ssaMod.EmitBin(b0, ir.BinAdd, ir.TyI64, x, x)
+	slot := ssaMod.NewVal(ir.TyRawPtr)
+	ssaMod.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: slot, TypeID: ir.TyI64})
+	ssaMod.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: ssaMod.FuncParamVal(f, 0), B: b1, C: b2})
+	ssaMod.Emit(b1, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: v})
+	ssaMod.Emit(b1, ir.Inst{Op: ir.OpBr, A: b3})
+	w := ssaMod.EmitBin(b2, ir.BinSub, ir.TyI64, v, x)
+	ssaMod.Emit(b2, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: w})
+	ssaMod.Emit(b2, ir.Inst{Op: ir.OpCondBr, A: ssaMod.FuncParamVal(f, 0), B: b2, C: b3})
+	r := ssaMod.NewVal(ir.TyI64)
+	ssaMod.Emit(b3, ir.Inst{Op: ir.OpLoad, Dst: r, TypeID: ir.TyI64, A: slot})
+	ssaMod.EmitRet(b3, ssaMod.EmitBin(b3, ir.BinAdd, ir.TyI64, r, v))
+	vr, sr := ir.ValidateModuleStrict(&ssaMod, &ssaWork)
+	if !vr.OK || !sr.OK {
+		t.Error("a module in SSA form must pass the strict mode")
+	}
+}
+
+func TestStrictSSARejectsDoubleDefinition(t *testing.T) {
+	f, b0, b1, b2, b3 := ssaDiamond()
+	x := ssaMod.FuncParamVal(f, 1)
+	v := ssaMod.NewVal(ir.TyI64)
+	ssaMod.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: ssaMod.FuncParamVal(f, 0), B: b1, C: b2})
+	ssaMod.Emit(b1, ir.Inst{Op: ir.OpCopy, Dst: v, TypeID: ir.TyI64, A: x})
+	ssaMod.Emit(b1, ir.Inst{Op: ir.OpBr, A: b3})
+	ssaMod.Emit(b2, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: v, TypeID: ir.TyI64, A: x, B: x})
+	ssaMod.Emit(b2, ir.Inst{Op: ir.OpBr, A: b3})
+	ssaMod.EmitRet(b3, x)
+	if !ir.ValidateModule(&ssaMod).OK { t.Error("the structural validator accepts mutable slots") }
+	vr, sr := ir.ValidateModuleStrict(&ssaMod, &ssaWork)
+	if vr.OK || sr.DoubleDefs != 1 || sr.FirstValue != v {
+		t.Error("strict mode must reject a second definition")
+	}
+	if !ssaDiagHas("in @f: second definition in bb3, the first is in bb2") { t.Error("unclear diagnostic") }
+}
+
+func TestStrictSSARejectsParameterRedefinition(t *testing.T) {
+	ssaMod.Reset("ssa", ir.LayoutX64())
+	ps := [1]u32{ir.TyI64}
+	f := ssaMod.AddFunc("g", ps[:], ir.TyI64)
+	b := ssaMod.AddBlock(f, ir.HintNone)
+	x := ssaMod.FuncParamVal(f, 0)
+	ssaMod.Emit(b, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: x, TypeID: ir.TyI64, A: x, B: x})
+	ssaMod.EmitRet(b, x)
+	_, sr := ir.ValidateModuleStrict(&ssaMod, &ssaWork)
+	if sr.OK || sr.DoubleDefs != 1 || !ssaDiagHas("definition of a parameter in bb1") {
+		t.Error("strict mode must reject a write to a parameter")
+	}
+}
+
+func TestStrictSSARejectsUseBeforeDefinition(t *testing.T) {
+	ssaMod.Reset("ssa", ir.LayoutX64())
+	ps := [1]u32{ir.TyI64}
+	f := ssaMod.AddFunc("g", ps[:], ir.TyI64)
+	b := ssaMod.AddBlock(f, ir.HintNone)
+	x := ssaMod.FuncParamVal(f, 0)
+	v := ssaMod.NewVal(ir.TyI64)
+	r := ssaMod.EmitBin(b, ir.BinAdd, ir.TyI64, v, x)
+	ssaMod.Emit(b, ir.Inst{Op: ir.OpCopy, Dst: v, TypeID: ir.TyI64, A: x})
+	ssaMod.EmitRet(b, r)
+	if !ir.ValidateModule(&ssaMod).OK { t.Error("the structural validator does not check order") }
+	vr, sr := ir.ValidateModuleStrict(&ssaMod, &ssaWork)
+	if vr.OK || sr.UseBeforeDefs != 1 || sr.FirstValue != v || !ssaDiagHas("use before the definition in bb1") {
+		t.Error("strict mode must reject a use before the definition")
+	}
+}
+
+func TestStrictSSARejectsValueFromOneBranchAfterMerge(t *testing.T) {
+	f, b0, b1, b2, b3 := ssaDiamond()
+	x := ssaMod.FuncParamVal(f, 1)
+	ssaMod.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: ssaMod.FuncParamVal(f, 0), B: b1, C: b2})
+	v := ssaMod.EmitBin(b1, ir.BinAdd, ir.TyI64, x, x)
+	ssaMod.Emit(b1, ir.Inst{Op: ir.OpBr, A: b3})
+	ssaMod.Emit(b2, ir.Inst{Op: ir.OpBr, A: b3})
+	ssaMod.EmitRet(b3, v)
+	if !ir.ValidateModule(&ssaMod).OK { t.Error("the structural validator does not check dominance") }
+	vr, sr := ir.ValidateModuleStrict(&ssaMod, &ssaWork)
+	if vr.OK || sr.NonDominated != 1 || sr.FirstValue != v {
+		t.Error("strict mode must reject a value that only one branch defines")
+	}
+	if !ssaDiagHas("use in bb4 is reachable without the definition in bb2") { t.Error("unclear diagnostic") }
+}
+
+func TestStrictSSARejectsCallArgumentAndSwitchCaseUses(t *testing.T) {
+	// The use is in the Args slice, not in A, B or C.
+	f, b0, b1, b2, b3 := ssaDiamond()
+	x := ssaMod.FuncParamVal(f, 1)
+	ssaMod.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: ssaMod.FuncParamVal(f, 0), B: b1, C: b2})
+	v := ssaMod.EmitBin(b1, ir.BinAdd, ir.TyI64, x, x)
+	ssaMod.Emit(b1, ir.Inst{Op: ir.OpBr, A: b3})
+	ssaMod.Emit(b2, ir.Inst{Op: ir.OpBr, A: b3})
+	args := [2]u32{ssaMod.FuncParamVal(f, 0), v}
+	ssaMod.EmitRet(b3, ssaMod.EmitCall(b3, f, args[:], ir.TyI64))
+	_, sr := ir.ValidateModuleStrict(&ssaMod, &ssaWork)
+	if sr.OK || sr.NonDominated != 1 { t.Error("strict mode must check call arguments") }
+
+	f2, c0, c1, c2, c3 := ssaDiamond()
+	y := ssaMod.FuncParamVal(f2, 1)
+	k := ssaMod.EmitConstInt(c0, ir.TyI64, 7)
+	start := ssaMod.AddArg(k)
+	_ = ssaMod.AddArg(c2)
+	ssaMod.Emit(c0, ir.Inst{Op: ir.OpSwitch, Aux: 1, A: y, B: c1, C: start})
+	w := ssaMod.EmitBin(c1, ir.BinAdd, ir.TyI64, y, k)
+	ssaMod.Emit(c1, ir.Inst{Op: ir.OpBr, A: c3})
+	ssaMod.Emit(c2, ir.Inst{Op: ir.OpBr, A: c3})
+	ssaMod.EmitRet(c3, w)
+	_, sw := ir.ValidateModuleStrict(&ssaMod, &ssaWork)
+	if sw.OK || sw.NonDominated != 1 { t.Error("a switch case must count as a CFG edge") }
+}
+
+func TestStrictSSARejectsValueOfAnotherFunction(t *testing.T) {
+	ssaMod.Reset("ssa", ir.LayoutX64())
+	ps := [1]u32{ir.TyI64}
+	f := ssaMod.AddFunc("f", ps[:], ir.TyI64)
+	b := ssaMod.AddBlock(f, ir.HintNone)
+	ssaMod.EmitRet(b, ssaMod.FuncParamVal(f, 0))
+	g := ssaMod.AddFunc("g", ps[:], ir.TyI64)
+	c := ssaMod.AddBlock(g, ir.HintNone)
+	ssaMod.EmitRet(c, ssaMod.FuncParamVal(f, 0))
+	_, sr := ir.ValidateModuleStrict(&ssaMod, &ssaWork)
+	if sr.OK || sr.UndefinedUses != 1 { t.Error("strict mode must reject a value of another function") }
+}
+
+// TestStrictSSADominanceMatchesReachability compares the dominator tree with the definition
+// of dominance on generated graphs: a dominates b when b is unreachable without a.
+func TestStrictSSADominanceMatchesReachability(t *testing.T) {
+	var seed u64 = 0x1234567
+	for trial := u32(0); trial < 150; trial++ {
+		const n u32 = 9
+		var succ [18]u32
+		for i := u32(0); i < n*2; i++ {
+			seed = seed*6364136223846793005 + 1442695040888963407
+			succ[i] = u32(seed>>33) % n
+		}
+		for def := u32(0); def < n; def++ {
+			for use := u32(0); use < n; use++ {
+				if def == use || use == 0 { continue }
+				// Reference: reachability with and without `def`.
+				var full [9]bool
+				var cut [9]bool
+				full[0] = true
+				cut[0] = def != 0
+				for r := u32(0); r < n; r++ {
+					for i := u32(0); i < n; i++ {
+						if full[i] { full[succ[i*2]] = true; full[succ[i*2+1]] = true }
+						if cut[i] {
+							if succ[i*2] != def { cut[succ[i*2]] = true }
+							if succ[i*2+1] != def { cut[succ[i*2+1]] = true }
+						}
+					}
+				}
+				want := !full[use] || !cut[use]
+
+				ssaMod.Reset("g", ir.LayoutX64())
+				ps := [1]u32{ir.TyBool}
+				f := ssaMod.AddFunc("g", ps[:], ir.TyVoid)
+				for i := u32(0); i < n; i++ { _ = ssaMod.AddBlock(f, ir.HintNone) }
+				p := ssaMod.FuncParamVal(f, 0)
+				v := ssaMod.NewVal(ir.TyBool)
+				for i := u32(0); i < n; i++ {
+					if i == def { ssaMod.Emit(1+i, ir.Inst{Op: ir.OpCopy, Dst: v, TypeID: ir.TyBool, A: p}) }
+					if i == use { ssaMod.Emit(1+i, ir.Inst{Op: ir.OpAssume, A: v}) }
+					ssaMod.Emit(1+i, ir.Inst{Op: ir.OpCondBr, A: p, B: 1 + succ[i*2], C: 1 + succ[i*2+1]})
+				}
+				if ir.ValidateSSA(&ssaMod, &ssaWork).OK != want {
+					t.Error("dominance differs from the reachability definition")
+					return
+				}
+			}
+		}
+	}
+}

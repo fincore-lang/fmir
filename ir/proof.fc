@@ -91,9 +91,77 @@ const (
 	Tier2RC     u8 = 4 // shared acyclic Perceus RC + FBIP IsUnique reuse
 	Tier3Cycle  u8 = 5 // escaping cyclic SCC local trial deletion (ORC)
 
+	// UnknownFact reasons: what an analysis could not decide. A module with an unknown
+	// fact must not be reported as fully verified.
+	UnkNone           u8 = 0
+	UnkIndirectCall   u8 = 1  // the target of an indirect call is not known
+	UnkExternalCall   u8 = 2  // the callee has no body in this module
+	UnkAllocTable     u8 = 3  // allocation without an AllocSite because MaxAllocs is reached
+	UnkNotConverged   u8 = 4  // a fixed point was not reached within its bound
+	UnkLinearTable    u8 = 5  // more linear allocations in one function than the checker tracks
+	UnkLinearAlias    u8 = 6  // more aliases of one linear allocation than the checker tracks
+	UnkBorrowTable    u8 = 7  // more borrows in one function than the checker tracks
+	UnkProphecyTable  u8 = 8  // more mutable borrows or loads than the prophecy pass tracks
+	UnkValueRange     u8 = 9  // more values in one function than the value-range lattice tracks
+	UnkEdgeTable      u8 = 10 // a call graph edge did not fit in the edge table
+	UnkLocalTable     u8 = 11 // a function exceeds the local value, object or scratch budget
+	UnkParamOrRet     u8 = 12 // more parameters or results than a summary describes
+	UnkCallee         u8 = 13 // a callee has an unknown effect
+	UnkStateBound     u8 = 14 // the state space is larger than the explored part
+
+	MaxUnknowns       usize = 256
 	MaxLineageEntries usize = 8192
 	MaxFloatBounds    usize = 2048
 )
+
+// UnknownFact says where an analysis gave up and why.
+type UnknownFact struct {
+	FuncID  u32
+	InstIdx u32
+	PassID  u8
+	Reason  u8
+}
+
+func UnknownReasonName(reason u8) string {
+	if reason == UnkNone { return "none" }
+	if reason == UnkIndirectCall { return "unknown target of an indirect call" }
+	if reason == UnkExternalCall { return "callee without a body" }
+	if reason == UnkAllocTable { return "allocation site table is full" }
+	if reason == UnkNotConverged { return "fixed point not reached within its bound" }
+	if reason == UnkLinearTable { return "linear allocation table is full" }
+	if reason == UnkLinearAlias { return "alias table of a linear allocation is full" }
+	if reason == UnkBorrowTable { return "borrow table is full" }
+	if reason == UnkProphecyTable { return "prophecy table is full" }
+	if reason == UnkValueRange { return "value-range table is full" }
+	if reason == UnkEdgeTable { return "call graph edge table is full" }
+	if reason == UnkLocalTable { return "function exceeds the analysis budget" }
+	if reason == UnkParamOrRet { return "too many parameters or results" }
+	if reason == UnkCallee { return "callee with an unknown effect" }
+	if reason == UnkStateBound { return "state space bound reached" }
+	return "unknown"
+}
+
+// RecordUnknown registers that pass `passID` could not decide something in `funcID`.
+// The same (function, pass, reason) is stored once; InstIdx is its first occurrence.
+// When the list is full, UnknownCount still grows, so the module never looks decided.
+func (m *Module) RecordUnknown(funcID u32, instIdx u32, passID u8, reason u8) {
+	for i := u32(0); i < m.UnknownCount && usize(i) < MaxUnknowns; i++ {
+		u := m.Unknowns[i]
+		if u.FuncID == funcID && u.PassID == passID && u.Reason == reason { return }
+	}
+	if usize(m.UnknownCount) < MaxUnknowns {
+		m.Unknowns[m.UnknownCount] = UnknownFact{FuncID: funcID, InstIdx: instIdx, PassID: passID, Reason: reason}
+	}
+	m.UnknownCount++
+}
+
+// HasUnknown reports whether `reason` is registered for `funcID`.
+func (m const *Module) HasUnknown(funcID u32, reason u8) bool {
+	for i := u32(0); i < m.UnknownCount && usize(i) < MaxUnknowns; i++ {
+		if m.Unknowns[i].FuncID == funcID && m.Unknowns[i].Reason == reason { return true }
+	}
+	return false
+}
 
 // FloatBound records a gamma-crown-style verified floating-point output interval.
 type FloatBound struct {

@@ -1,0 +1,160 @@
+package ir_test with Globals
+
+// Stage A0, point 1: fields that live outside A, B and C of an instruction.
+// The tests with EvalVM are in eval/semantic_test.fc.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+var walkA ir.Module
+var walkB ir.Module
+var walkBin [65536]byte
+
+const (
+	walkSame       u32 = 0
+	walkRetOrder   u32 = 1
+	walkSwitchCase u32 = 2
+	walkSwitchDest u32 = 3
+	walkSyscallArg u32 = 4
+	walkString     u32 = 5
+	walkGlobalInit u32 = 6
+	walkFuncAddr   u32 = 7
+	walkFieldType  u32 = 8
+	walkStoreOff   u32 = 9
+	walkParamType  u32 = 10
+)
+
+func buildWalkHelper(m *ir.Module, name string, k i64) u32 {
+	none := [0]u32{}
+	f := m.AddFunc(name, none[:], ir.TyI64)
+	b := m.AddBlock(f, ir.HintNone)
+	m.EmitRet(b, m.EmitConstInt(b, ir.TyI64, k))
+	return f
+}
+
+// buildWalk builds one module with a string, a global, a struct slot, a syscall, a
+// switch and a two-value return. `helperLast` only changes the order of the functions.
+func buildWalk(m *ir.Module, variant u32, helperLast bool) {
+	m.Reset("walk", ir.LayoutX64())
+	g := m.AddGlobal("table", ir.TyI64, ir.AddrConst, false, false)
+	var gb [8]byte
+	gb[0] = 5
+	if variant == walkGlobalInit { gb[0] = 6 }
+	_ = m.SetGlobalInitBytes(g, gb[:])
+	h1 := ^u32(0)
+	if !helperLast { h1 = buildWalkHelper(m, "h1", 1); _ = buildWalkHelper(m, "h2", 2) }
+	var pty u32 = ir.TyI64
+	if variant == walkParamType { pty = ir.TyU64 }
+	ps := [2]u32{pty, ir.TyI64}
+	f := m.AddFunc("f", ps[:], ir.TyI64)
+	b0 := m.AddBlock(f, ir.HintNone)
+	b1 := m.AddBlock(f, ir.HintNone)
+	b2 := m.AddBlock(f, ir.HintNone)
+	x := m.FuncParamVal(f, 0)
+	y := m.FuncParamVal(f, 1)
+	text := "hello"
+	if variant == walkString { text = "jello" }
+	s := m.NewVal(ir.TyStr)
+	m.Emit(b0, ir.Inst{Op: ir.OpConstBytes, Dst: s, TypeID: ir.TyStr, A: m.Strings.InternStr(text)})
+	ga := m.NewVal(ir.TyRawPtr)
+	m.Emit(b0, ir.Inst{Op: ir.OpAddrGlobal, Dst: ga, TypeID: ir.TyRawPtr, A: g})
+	ft := [2]u32{ir.TyI32, ir.TyI32}
+	if variant == walkFieldType { ft[1] = ir.TyU32 }
+	names := [0]u32{}
+	st := m.Types.AddStruct(m.Strings.InternStr("pair"), names[:], ft[:])
+	slot := m.NewVal(m.Types.InternPtr(st, ir.AddrStack, true))
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: slot, TypeID: st, A: m.AddAllocSite(f, st, 1)})
+	var off u32 = 0
+	if variant == walkStoreOff { off = 4 }
+	c := m.NewVal(ir.TyI32)
+	m.Emit(b0, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, Dst: c, TypeID: ir.TyI32, A: x})
+	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI32, A: slot, B: c, C: off})
+	trap := m.EmitConstInt(b0, ir.TyI64, 39)
+	a0 := m.AddArg(x)
+	if variant == walkSyscallArg { _ = m.AddArg(x) } else { _ = m.AddArg(y) }
+	sr := m.NewVal(ir.TyI64)
+	m.Emit(b0, ir.Inst{Op: ir.OpSyscall, Dst: sr, TypeID: ir.TyI64, A: trap, B: a0, C: 2})
+	if helperLast { h1 = m.FuncCount }
+	fp := m.NewVal(ir.TyRawPtr)
+	var target u32 = h1
+	if variant == walkFuncAddr { target = h1 + 1 }
+	m.Emit(b0, ir.Inst{Op: ir.OpFuncAddr, Dst: fp, TypeID: ir.TyRawPtr, A: target})
+	k1 := m.EmitConstInt(b0, ir.TyI64, 1)
+	k2 := m.EmitConstInt(b0, ir.TyI64, 2)
+	sw := m.ArgCount
+	if variant == walkSwitchCase { _ = m.AddArg(k2) } else { _ = m.AddArg(k1) }
+	if variant == walkSwitchDest { _ = m.AddArg(b1) } else { _ = m.AddArg(b2) }
+	m.Emit(b0, ir.Inst{Op: ir.OpSwitch, Aux: 1, A: sr, B: b1, C: sw})
+	ra := m.ArgCount
+	if variant == walkRetOrder { _ = m.AddArg(y); _ = m.AddArg(x) } else { _ = m.AddArg(x); _ = m.AddArg(y) }
+	m.Emit(b1, ir.Inst{Op: ir.OpReturn, Aux: 2, A: ra, B: 2})
+	m.Emit(b2, ir.Inst{Op: ir.OpReturn, Aux: 2, A: ra, B: 2})
+	if helperLast { _ = buildWalkHelper(m, "h1", 1); _ = buildWalkHelper(m, "h2", 2) }
+}
+
+func TestSemanticWalkSeesEveryIndirectField(t *testing.T) {
+	buildWalk(&walkA, walkSame, false)
+	if !ir.ValidateModule(&walkA).OK { t.Error("the base module must be valid") }
+	for v := walkRetOrder; v <= walkParamType; v++ {
+		buildWalk(&walkB, v, false)
+		if !ir.ValidateModule(&walkB).OK { t.Error("the changed module must be valid") }
+		d := ir.DiffModules(&walkA, &walkB, true)
+		if d.Equal || (d.InstDiffs == 0 && d.GlobalDiffs == 0) { t.Error("DiffModules missed a changed field") }
+		if walkA.Fingerprint() == walkB.Fingerprint() { t.Error("Fingerprint missed a changed field") }
+	}
+}
+
+func TestSemanticDiffReportsFirstDifference(t *testing.T) {
+	buildWalk(&walkA, walkSame, false)
+	buildWalk(&walkB, walkSwitchDest, false)
+	d := ir.DiffModules(&walkA, &walkB, true)
+	if d.InstDiffs != 1 || d.FirstFunc != 2 || d.FirstBlock != 0 || d.FirstField != ir.OKBlock {
+		t.Error("the first difference must name the function, the block and the field kind")
+	}
+}
+
+func TestSemanticDiffIgnoresFunctionOrderAndUnusedConstants(t *testing.T) {
+	buildWalk(&walkA, walkSame, false)
+	buildWalk(&walkB, walkSame, true)
+	if !ir.DiffModules(&walkA, &walkB, false).Equal { t.Error("function order is not a semantic difference") }
+	buildWalk(&walkB, walkSame, false)
+	_ = walkB.AddConst(987654)
+	if walkA.Fingerprint() != walkB.Fingerprint() || !ir.DiffModules(&walkA, &walkB, false).Equal {
+		t.Error("an unused constant is not a semantic difference")
+	}
+}
+
+func TestSemanticFingerprintSurvivesBinaryRoundTrip(t *testing.T) {
+	_ = buildWalkRoundTrip(&walkA, false)
+	n, ok := ir.EncodeBinary(&walkA, walkBin[:])
+	if !ok || !ir.DecodeBinary(walkBin[:n], &walkB) { t.Error("round trip failed") }
+	if walkA.Fingerprint() != walkB.Fingerprint() || !ir.DiffModules(&walkA, &walkB, false).Equal {
+		t.Error("the decoded module must have the same semantics")
+	}
+}
+
+// The binary format v2 does not store FloatConsts. The old DiffModules called such a
+// decoded module equal. The loss must be visible.
+func TestSemanticDiffSeesFloatConstantLostByBinaryFormat(t *testing.T) {
+	_ = buildWalkRoundTrip(&walkA, true)
+	n, ok := ir.EncodeBinary(&walkA, walkBin[:])
+	if !ok || !ir.DecodeBinary(walkBin[:n], &walkB) { t.Error("round trip failed") }
+	if walkA.Fingerprint() == walkB.Fingerprint() || ir.DiffModules(&walkA, &walkB, false).Equal {
+		t.Error("a lost float constant must be reported")
+	}
+}
+
+func buildWalkRoundTrip(m *ir.Module, withFloat bool) u32 {
+	m.Reset("rt", ir.LayoutX64())
+	h := buildWalkHelper(m, "h1", 1)
+	ps := [2]u32{ir.TyI64, ir.TyI64}
+	f := m.AddFunc("f", ps[:], ir.TyI64)
+	b := m.AddBlock(f, ir.HintNone)
+	if withFloat { _ = m.EmitConstFloat(b, ir.TyF64, 1.25) }
+	none := [0]u32{}
+	r := m.EmitCall(b, h, none[:], ir.TyI64)
+	m.EmitRet(b, m.EmitBin(b, ir.BinSub, ir.TyI64, r, m.FuncParamVal(f, 1)))
+	return f
+}

@@ -72,7 +72,8 @@ func main() error with Stdio, Env {
 		vm := r.Alloc[eval.VM]()
 		buf := r.Bytes(32768)
 		buildDemoModule(m)
-		vr := ir.ValidateModule(m)
+		ssa := r.Alloc[ir.SSAWork]()
+		vr, _ := ir.ValidateModuleStrict(m, ssa)
 		if !vr.OK {
 			_ = Stdio.WriteStderr(const []byte("fmir: validation failed\n"))
 			return ErrIO

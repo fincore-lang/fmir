@@ -163,6 +163,10 @@ type Module struct {
 	FloatBounds     [MaxFloatBounds]FloatBound
 	FloatBoundCount u32
 
+	// What the analyses could not decide (see UnknownFact). 0 = everything was decided.
+	Unknowns     [MaxUnknowns]UnknownFact
+	UnknownCount u32
+
 	// Summary verification metrics
 	TotalAsserts       u32
 	DischargedAsserts  u32
@@ -211,6 +215,7 @@ func (m *Module) Reset(name string, layout TargetLayout) {
 	m.LineageCount = 0
 	m.ProofStepCount = 0
 	m.FloatBoundCount = 0
+	m.UnknownCount = 0
 	m.TotalAsserts = 0
 	m.DischargedAsserts = 0
 	m.TrustBoundaries = 0
@@ -729,6 +734,18 @@ func (m *Module) Emit(bid u32, ins Inst) u32 {
 	return idx
 }
 
+// RebuildValDefs recomputes ValDefInst from the instructions. DecodeBinary needs it,
+// because the binary format does not store the table.
+func (m *Module) RebuildValDefs() {
+	for v := u32(0); v < m.ValCount && usize(v) < MaxVals; v++ {
+		m.ValDefInst[v] = 0
+	}
+	for i := u32(0); i < m.InstCount && usize(i) < MaxInsts; i++ {
+		d := m.Insts[i].Dst
+		if d != 0 && d < m.ValCount { m.ValDefInst[d] = i + 1 }
+	}
+}
+
 func (m *Module) addEdge(from u32, to u32) {
 	if from == 0 || to == 0 || from >= m.BlockCount || to >= m.BlockCount {
 		return
@@ -817,41 +834,6 @@ func (m *Module) RecordLineage(funcID u32, instIdx u32, passID u8, assertKind u8
 		Witness:    w,
 	}
 	m.LineageCount++
-}
-
-// Fingerprint computes a deterministic structural 64-bit hash of the module's
-// IR semantics (functions, blocks, instructions, args, and constants).
-// Represents a point `a ∈ IR` for composable HoTT equivalence paths `Id[IR](a, b)`.
-func (m const *Module) Fingerprint() u64 {
-	var h u64 = 14695981039346656037
-	h = HashMix64(h, u64(m.FuncCount))
-	h = HashMix64(h, u64(m.BlockCount))
-	h = HashMix64(h, u64(m.InstCount))
-	h = HashMix64(h, u64(m.ConstCount))
-	for ci := u32(0); ci < m.ConstCount; ci++ {
-		h = HashMix64(h, u64(m.consts[ci]))
-	}
-	for fi := u32(0); fi < m.FuncCount; fi++ {
-		fn := m.Funcs[fi]
-		h = HashMix64(h, u64(fn.BlockStart))
-		h = HashMix64(h, u64(fn.BlockCount))
-		h = HashMix64(h, u64(fn.ParamCount))
-		h = HashMix64(h, u64(fn.RetTypeID))
-	}
-	for bi := u32(1); bi < m.BlockCount; bi++ {
-		blk := m.Blocks[bi]
-		h = HashMix64(h, u64(blk.FuncID))
-		h = HashMix64(h, u64(blk.InstCount))
-		for ii := u32(0); ii < blk.InstCount; ii++ {
-			ins := m.Insts[blk.InstStart+ii]
-			packed := u64(ins.Op) | (u64(ins.Aux) << 8) | (u64(ins.Dst) << 16)
-			h = HashMix64(h, packed)
-			h = HashMix64(h, u64(ins.TypeID))
-			h = HashMix64(h, u64(ins.A)|(u64(ins.B)<<32))
-			h = HashMix64(h, u64(ins.C))
-		}
-	}
-	return h
 }
 
 // RecordProofStep appends a composable equivalence path step `p_i : Id[IR](srcHash, dstHash)`

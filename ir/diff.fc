@@ -1,13 +1,57 @@
 // Semantic Module Diff (`ir/diff.fc`).
-// Mirrors tmir-diff: compares two fMIR modules semantically by function name,
-// opcode sequence, and constants, with an `ignoreProofs` option.
+// Mirrors tmir-diff: compares two fMIR modules field by field with the same walk
+// that Fingerprint uses (`ir/semwalk.fc`), with an `ignoreProofs` option.
+// Functions are matched by name, so their order does not matter.
 package ir pure
 
 type DiffSummary struct {
 	Equal           bool
 	FuncCountDiff   bool
-	InstDiffs       u32
+	GlobalDiffs     u32 // globals, relocations, entry/init function or target layout
+	InstDiffs       u32 // instructions, blocks or function headers that differ
 	ProofOnlyDiffs  u32
+
+	// First difference inside a function (valid when InstDiffs > 0).
+	FirstFunc       u32 // FuncID in module `a`
+	FirstBlock      u32 // block position inside the function
+	FirstInst       u32 // instruction position inside the block
+	FirstField      u8  // OK* kind of the field; OKRaw for a header or block size difference
+}
+
+func (d *DiffSummary) note(fi u32, rel u32, ii u32, kind u8) {
+	if d.InstDiffs == 0 {
+		d.FirstFunc = fi
+		d.FirstBlock = rel
+		d.FirstInst = ii
+		d.FirstField = kind
+	}
+	d.Equal = false
+	d.InstDiffs++
+}
+
+// diffMatchFunc finds the function of `b` that corresponds to a.Funcs[fi]: the one at the
+// same position when the names are equal, otherwise the first one with that name.
+func diffMatchFunc(a const *Module, fi u32, b const *Module) (u32, bool) {
+	if fi >= a.FuncCount { return 0, false }
+	name := a.Strings.Slice(a.Funcs[fi].NameStr)
+	if fi < b.FuncCount && BytesEq(name, b.Strings.Slice(b.Funcs[fi].NameStr)) { return fi, true }
+	for j := u32(0); j < b.FuncCount; j++ {
+		if BytesEq(name, b.Strings.Slice(b.Funcs[j].NameStr)) { return j, true }
+	}
+	return 0, false
+}
+
+func diffSameFuncRef(a const *Module, fa i32, b const *Module, fb i32) bool {
+	if fa < 0 || fb < 0 { return fa < 0 && fb < 0 }
+	if u32(fa) >= a.FuncCount || u32(fb) >= b.FuncCount { return fa == fb && u32(fa) >= a.FuncCount && u32(fb) >= b.FuncCount }
+	j, ok := diffMatchFunc(a, u32(fa), b)
+	return ok && j == u32(fb)
+}
+
+func diffSameField(a const *Module, x const *semField, b const *Module, y const *semField) bool {
+	if x.Kind != y.Kind { return false }
+	if x.Kind == OKFunc { return diffSameFuncRef(a, i32(x.Raw), b, i32(y.Raw)) }
+	return x.Key == y.Key
 }
 
 func DiffModules(a const *Module, b const *Module, ignoreProofs bool) DiffSummary {
@@ -17,58 +61,63 @@ func DiffModules(a const *Module, b const *Module, ignoreProofs bool) DiffSummar
 		res.FuncCountDiff = true
 		return res
 	}
-	for fi := u32(0); fi < a.FuncCount; fi++ {
-		fa := a.Funcs[fi]
-		name := a.Strings.Slice(fa.NameStr)
-		// Match function by name (order-insensitive!)
-		var fbIdx u32 = 0
-		found := false
-		for j := u32(0); j < b.FuncCount; j++ {
-			if BytesEq(name, b.Strings.Slice(b.Funcs[j].NameStr)) {
-				fbIdx = j
-				found = true
-				break
-			}
+	var ta semTypes
+	var tb semTypes
+	if a.GlobalCount != b.GlobalCount || a.GlobalRelocCount != b.GlobalRelocCount ||
+		a.Types.Layout.PtrSize != b.Types.Layout.PtrSize || a.Types.Layout.SliceWords != b.Types.Layout.SliceWords ||
+		!diffSameFuncRef(a, a.EntryFunc, b, b.EntryFunc) || !diffSameFuncRef(a, a.InitFunc, b, b.InitFunc) {
+		res.GlobalDiffs++
+	} else {
+		for gi := u32(0); gi < a.GlobalCount; gi++ {
+			if semGlobal(a, &ta, gi) != semGlobal(b, &tb, gi) { res.GlobalDiffs++ }
 		}
-		if !found {
-			res.Equal = false
-			res.InstDiffs++
+		for ri := u32(0); ri < a.GlobalRelocCount; ri++ {
+			if semReloc(a, ri) != semReloc(b, ri) { res.GlobalDiffs++ }
+		}
+	}
+	if res.GlobalDiffs > 0 { res.Equal = false }
+
+	var taken [MaxFuncs]bool
+	for fi := u32(0); fi < a.FuncCount && usize(fi) < MaxFuncs; fi++ {
+		fj, found := diffMatchFunc(a, fi, b)
+		if !found || usize(fj) >= MaxFuncs || taken[fj] {
+			res.note(fi, 0, 0, OKRaw)
 			continue
 		}
-		fb := b.Funcs[fbIdx]
-		if fa.BlockCount != fb.BlockCount || fa.ParamCount != fb.ParamCount {
-			res.Equal = false
-			res.InstDiffs++
-			continue
+		taken[fj] = true
+		ca := semFuncContext(a, fi)
+		cb := semFuncContext(b, fj)
+		if semFuncHeader(a, &ca, &ta) != semFuncHeader(b, &cb, &tb) {
+			res.note(fi, 0, 0, OKRaw)
+			if ca.BlockCount != cb.BlockCount { continue }
 		}
-		for rel := u32(0); rel < fa.BlockCount; rel++ {
-			ba := a.Blocks[fa.BlockStart+rel]
-			bb := b.Blocks[fb.BlockStart+rel]
-			if ba.InstCount != bb.InstCount {
-				res.Equal = false
-				res.InstDiffs++
+		for rel := u32(0); rel < ca.BlockCount && ca.BlockStart+rel < a.BlockCount && cb.BlockStart+rel < b.BlockCount; rel++ {
+			ba := a.Blocks[ca.BlockStart+rel]
+			bb := b.Blocks[cb.BlockStart+rel]
+			if ba.InstCount != bb.InstCount || (ba.FuncID == fi) != (bb.FuncID == fj) {
+				res.note(fi, rel, 0, OKRaw)
 				continue
 			}
-			for ii := u32(0); ii < ba.InstCount; ii++ {
+			for ii := u32(0); ii < ba.InstCount && ba.InstStart+ii < a.InstCount && bb.InstStart+ii < b.InstCount; ii++ {
 				ia := a.Insts[ba.InstStart+ii]
 				ib := b.Insts[bb.InstStart+ii]
-				if ia.Op != ib.Op || ia.Aux != ib.Aux {
-					res.Equal = false
-					res.InstDiffs++
+				n := semInstFieldCount(a, ia)
+				if n != semInstFieldCount(b, ib) {
+					res.note(fi, rel, ii, OKArgPos)
 					continue
 				}
-				if ia.Op == OpConstInt && ia.A < a.ConstCount && ib.A < b.ConstCount {
-					if a.Const(ia.A) != b.Const(ib.A) {
-						res.Equal = false
-						res.InstDiffs++
-						continue
+				same := true
+				for k := u32(0); k < n && same; k++ {
+					x := semInstField(a, &ca, &ta, ia, k)
+					y := semInstField(b, &cb, &tb, ib, k)
+					if !diffSameField(a, &x, b, &y) {
+						same = false
+						res.note(fi, rel, ii, x.Kind)
 					}
 				}
-				if ia.ProofFlags != ib.ProofFlags {
+				if same && ia.ProofFlags != ib.ProofFlags {
 					res.ProofOnlyDiffs++
-					if !ignoreProofs {
-						res.Equal = false
-					}
+					if !ignoreProofs { res.Equal = false }
 				}
 			}
 		}

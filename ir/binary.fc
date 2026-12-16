@@ -439,6 +439,7 @@ func DecodeBinary(data const []byte, m *Module) bool {
 		ln, _ := getU32(data, &pos)
 		m.Insts[i] = Inst{Op: op, Aux: aux, File: fl, Dst: dst, TypeID: ty, A: a, B: b, C: c, ProofFlags: pf, Line: ln}
 	}
+	m.RebuildValDefs()
 
 	// Proof Lineage
 	lc, _ := getU32(data, &pos)

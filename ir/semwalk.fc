@@ -1,0 +1,425 @@
+// Semantic Field Walk (`ir/semwalk.fc`).
+//
+// The meaning of Inst.A, Inst.B, Inst.C and the Args slice depends on the opcode.
+// OperandKindsOf is the only table that gives this meaning. Fingerprint, DiffModules
+// and the strict SSA validator all read it, so they cannot disagree about which
+// fields are semantic.
+//
+// semInstField returns the semantic fields of one instruction in a fixed order.
+// Each field becomes a 64-bit key that does not depend on arena positions:
+//   value     -> parameter index, or position of the defining instruction
+//   constant  -> the constant itself (i64 value, exact f64 value)
+//   string    -> length and bytes
+//   block     -> position inside the function
+//   type      -> structure, not TypeID
+// A field that the table does not know stays in the walk as a raw number.
+package ir pure
+
+const (
+	OKRaw    u8 = 0  // plain number or unused field, compared as it is
+	OKVal    u8 = 1  // ValueID
+	OKOptVal u8 = 2  // ValueID, 0 = none
+	OKConst  u8 = 3  // index in the integer constant table
+	OKFloat  u8 = 4  // index in FloatConsts
+	OKStr    u8 = 5  // StrID
+	OKBlob   u8 = 6  // blob descriptor index
+	OKBlock  u8 = 7  // BlockID
+	OKFunc   u8 = 8  // FuncID
+	OKGlobal u8 = 9  // GlobalID
+	OKAlloc  u8 = 10 // AllocID, 0 = none
+	OKRegion u8 = 11 // region token ValueID or RegionID
+	OKArgPos u8 = 12 // start of the Args slice
+	OKType   u8 = 13 // TypeID
+	OKOpcode u8 = 14 // Op and Aux
+	OKDst    u8 = 15 // result ValueID with its value type
+
+	ArgsNone   u8 = 0
+	ArgsVals   u8 = 1 // Args[B..B+C) are values
+	ArgsRet    u8 = 2 // Args[A..A+B) are values
+	ArgsSwitch u8 = 3 // Args[C..C+Aux*2) are (value, block) pairs
+
+	semFirstArg      u32 = 6 // fields 0..5 are Op/Aux, Dst, TypeID, A, B, C
+	semTypeDepth     u32 = 3
+	semHashSeed      u64 = 14695981039346656037
+)
+
+type OperandKinds struct {
+	A    u8
+	B    u8
+	C    u8
+	Args u8
+}
+
+// OperandKindsOf returns what A, B, C and Args mean for opcode `op` with sub-opcode `aux`.
+func OperandKindsOf(op u8, aux u8) OperandKinds {
+	if op == OpConstInt { return OperandKinds{A: OKConst} }
+	if op == OpConstFloat { return OperandKinds{A: OKFloat} }
+	if op == OpConstBytes {
+		if aux == 1 { return OperandKinds{A: OKBlob} }
+		return OperandKinds{A: OKStr}
+	}
+	if op == OpUnary || op == OpCast || op == OpCopy || op == OpFatData || op == OpFatMeta || op == OpIsUnique ||
+		op == OpLoad || op == OpAtomicLoad || op == OpFieldAddr || op == OpExtractField || op == OpBorrow ||
+		op == OpBorrowMut || op == OpEndBorrow || op == OpAssume || op == OpSetJmp {
+		return OperandKinds{A: OKVal}
+	}
+	if op == OpBinary || op == OpCmp || op == OpOverflow || op == OpStore || op == OpIndexAddr ||
+		op == OpAtomicStore || op == OpAtomicRMW {
+		return OperandKinds{A: OKVal, B: OKVal}
+	}
+	if op == OpSelect || op == OpCmpXchg { return OperandKinds{A: OKVal, B: OKVal, C: OKVal} }
+	if op == OpInsertField { return OperandKinds{A: OKVal, C: OKVal} }
+	if op == OpFatMake { return OperandKinds{A: OKVal, B: OKVal, C: OKOptVal} }
+	if op == OpZeroInit {
+		if aux == 1 { return OperandKinds{A: OKVal, B: OKVal} }
+		return OperandKinds{A: OKVal}
+	}
+	if op == OpMemCopy {
+		if aux == 0 { return OperandKinds{A: OKVal, B: OKVal, C: OKVal} }
+		return OperandKinds{A: OKVal, B: OKVal}
+	}
+	if op == OpAddrGlobal { return OperandKinds{A: OKGlobal} }
+	if op == OpAlloca || op == OpAllocLinear { return OperandKinds{A: OKAlloc, B: OKOptVal} }
+	if op == OpRegionAlloc { return OperandKinds{A: OKRegion, B: OKOptVal, C: OKAlloc} }
+	if op == OpRegionExit { return OperandKinds{A: OKRegion} }
+	if op == OpDealloc || op == OpRetain || op == OpRelease { return OperandKinds{A: OKVal, B: OKAlloc} }
+	if op == OpBr { return OperandKinds{A: OKBlock} }
+	if op == OpCondBr { return OperandKinds{A: OKVal, B: OKBlock, C: OKBlock} }
+	if op == OpSwitch { return OperandKinds{A: OKVal, B: OKBlock, C: OKArgPos, Args: ArgsSwitch} }
+	if op == OpCall { return OperandKinds{A: OKFunc, B: OKArgPos, Args: ArgsVals} }
+	if op == OpCallIndirect { return OperandKinds{A: OKVal, B: OKArgPos, Args: ArgsVals} }
+	if op == OpDialectOp { return OperandKinds{B: OKArgPos, Args: ArgsVals} }
+	if op == OpSyscall {
+		if aux == 0 { return OperandKinds{A: OKVal, B: OKArgPos, Args: ArgsVals} }
+		return OperandKinds{}
+	}
+	if op == OpReturn {
+		if aux == 1 { return OperandKinds{A: OKVal} }
+		if aux >= 2 { return OperandKinds{A: OKArgPos, Args: ArgsRet} }
+		return OperandKinds{}
+	}
+	if op == OpContStart {
+		if aux == 1 { return OperandKinds{A: OKVal, B: OKVal, C: OKVal} }
+		if aux == 2 { return OperandKinds{A: OKVal, B: OKVal, C: OKOptVal} }
+		return OperandKinds{A: OKFunc, B: OKOptVal, C: OKOptVal}
+	}
+	if op == OpContYield {
+		if aux == 1 { return OperandKinds{A: OKVal, B: OKVal, C: OKVal} }
+		if aux == 0 { return OperandKinds{A: OKOptVal} }
+		return OperandKinds{}
+	}
+	if op == OpContResume || op == OpLongJmp { return OperandKinds{A: OKVal, B: OKOptVal} }
+	if op == OpAssert { return OperandKinds{A: OKVal, B: OKStr} }
+	if op == OpTrustBoundary { return OperandKinds{A: OKStr} }
+	if op == OpFuncAddr { return OperandKinds{A: OKFunc} }
+	return OperandKinds{}
+}
+
+// InstArgs returns the Args slice of `ins` as (start, count, kinds). The second result
+// is false when the slice does not fit in the module's Args table.
+func (m const *Module) InstArgs(ins Inst) (u32, u32, bool) {
+	ak := OperandKindsOf(ins.Op, ins.Aux).Args
+	var start u32 = 0
+	var cnt u32 = 0
+	if ak == ArgsVals { start = ins.B; cnt = ins.C } else if ak == ArgsRet { start = ins.A; cnt = ins.B } else if ak == ArgsSwitch { start = ins.C; cnt = u32(ins.Aux) * 2 }
+	if u64(start)+u64(cnt) > u64(m.ArgCount) || usize(m.ArgCount) > MaxArgs {
+		return start, 0, false
+	}
+	return start, cnt, true
+}
+
+// semMix is stronger than HashMix64: a change in the top bit (the sign of a float)
+// reaches all later bits, so two such changes cannot cancel each other.
+func semMix(h u64, v u64) u64 {
+	x := (h ^ v) * 0x9E3779B97F4A7C15
+	x ^= x >> 32
+	x *= 0xD6E8FEB86659FD93
+	x ^= x >> 29
+	return x + h<<1
+}
+
+func semKey(kind u8, v u64) u64 {
+	return semMix(semHashSeed^u64(kind), v)
+}
+
+func semBytes(b const []byte) u64 {
+	return semMix(Fnv1a64(b), u64(len(b)))
+}
+
+// semFloat maps every f64 to its own key: sign, exponent and the exact 53-bit
+// significand. +0.0 and -0.0 differ. All NaN values share one key.
+func semFloat(x f64) u64 {
+	if x != x { return semKey(OKFloat, 1) }
+	var sign u64 = 0
+	if x < 0.0 || (x == 0.0 && 1.0/x < 0.0) {
+		sign = 1
+		x = -x
+	}
+	if x == 0.0 { return semMix(semKey(OKFloat, 2), sign) }
+	if x*0.5 == x { return semMix(semKey(OKFloat, 3), sign) } // infinity
+	var exp i64 = 0
+	for s := u32(0); s < 1100 && x >= 2.0; s++ { x = x * 0.5; exp++ }
+	for s := u32(0); s < 1100 && x < 1.0; s++ { x = x * 2.0; exp-- }
+	h := semMix(semKey(OKFloat, 4), sign)
+	h = semMix(h, u64(exp))
+	return semMix(h, u64(x*4503599627370496.0))
+}
+
+// semType is the structural key of a type. Below `depth` levels a nested type is
+// represented by kind, scalar width and sign, size and alignment. Every load, store
+// and address step carries its own TypeID or byte offset, so a change deeper inside
+// a nested type that alters behavior is also visible in those instructions.
+func semType(m const *Module, ty u32, depth u32) u64 decreases(depth) {
+	if ty == TyInvalid || ty >= m.Types.TypeCount || usize(ty) >= MaxTypes {
+		return semKey(OKType, u64(ty))
+	}
+	t := m.Types.Types[ty]
+	h := semKey(OKType, u64(t.Kind)<<8|u64(t.CallConv))
+	h = semMix(h, u64(t.CachedSz)|u64(t.CachedAl)<<32)
+	if t.Kind == TKInt || t.Kind == TKFloat || t.Kind == TKEnum {
+		return semMix(semMix(h, u64(t.A)|u64(t.B)<<32), u64(t.C))
+	}
+	if t.Kind == TKFatPtr && t.B == FatDyn { return semMix(h, u64(t.A)|u64(t.B)<<32) }
+	if depth == 0 { return h }
+	if t.Kind == TKPtr || t.Kind == TKFatPtr || t.Kind == TKArray {
+		h = semMix(h, u64(t.B)|u64(t.C)<<32)
+		return semMix(h, semType(m, t.A, depth-1))
+	}
+	if t.Kind == TKClosure {
+		h = semMix(h, semType(m, t.A, depth-1))
+		return semMix(h, semType(m, t.B, depth-1))
+	}
+	if t.Kind == TKStruct {
+		h = semMix(h, semBytes(m.Strings.Slice(t.C)))
+		h = semMix(h, u64(t.B))
+		for k := u32(0); k < t.B && usize(t.A+k) < MaxFields; k++ {
+			f := m.Types.Fields[t.A+k]
+			h = semMix(h, u64(f.Offset))
+			h = semMix(h, semType(m, f.TypeID, depth-1))
+		}
+		return h
+	}
+	if t.Kind == TKFuncSig {
+		h = semMix(h, u64(t.B)|u64(t.D)<<32)
+		for k := u32(0); k < t.B && usize(t.A+k) < MaxSigTypes; k++ {
+			h = semMix(h, semType(m, m.Types.SigTypes[t.A+k], depth-1))
+		}
+		for k := u32(0); k < t.D && usize(t.C+k) < MaxSigTypes; k++ {
+			h = semMix(h, semType(m, m.Types.SigTypes[t.C+k], depth-1))
+		}
+	}
+	return h
+}
+
+// semTypes caches type keys for one walk (0 = not computed yet).
+type semTypes struct {
+	Key [MaxTypes]u64
+}
+
+func (tc *semTypes) of(m const *Module, ty u32) u64 {
+	if usize(ty) >= MaxTypes { return semKey(OKType, u64(ty)) }
+	if tc.Key[ty] == 0 { tc.Key[ty] = semType(m, ty, semTypeDepth) }
+	return tc.Key[ty]
+}
+
+// semFuncCtx holds the bases that make positions relative to one function.
+type semFuncCtx struct {
+	Fi         u32
+	BlockStart u32
+	BlockCount u32
+	ParamStart u32
+	ParamCount u32
+	InstBase   u32
+	AllocBase  u32
+}
+
+func semFuncContext(m const *Module, fi u32) semFuncCtx {
+	fn := m.Funcs[fi]
+	cx := semFuncCtx{Fi: fi, BlockStart: fn.BlockStart, BlockCount: fn.BlockCount, ParamStart: fn.ParamStart, ParamCount: fn.ParamCount}
+	if fn.BlockCount == 0 { return cx }
+	if fn.BlockStart < m.BlockCount { cx.InstBase = m.Blocks[fn.BlockStart].InstStart }
+	for rel := u32(0); rel < fn.BlockCount && fn.BlockStart+rel < m.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount && blk.InstStart+ii < m.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			ok := OperandKindsOf(ins.Op, ins.Aux)
+			var a u32 = 0
+			if ok.A == OKAlloc { a = ins.A } else if ok.B == OKAlloc { a = ins.B } else if ok.C == OKAlloc { a = ins.C }
+			if a != 0 && (cx.AllocBase == 0 || a < cx.AllocBase) { cx.AllocBase = a }
+		}
+	}
+	return cx
+}
+
+// semValue names a value by its parameter index or by the position of its definition.
+// ValDefInst counts only while that instruction still defines the value, so two
+// different values never get the same key. Any other value keeps its raw ID.
+func semValue(m const *Module, cx const *semFuncCtx, v u32) u64 {
+	if v == 0 { return semKey(OKVal, 0) }
+	if v < m.ValCount && usize(v) < MaxVals {
+		d := m.ValDefInst[v]
+		if d != 0 && d <= m.InstCount && m.Insts[d-1].Dst == v {
+			return semMix(semKey(OKVal, 1), u64(d-1)-u64(cx.InstBase))
+		}
+		for k := u32(0); k < cx.ParamCount && cx.ParamStart+k < m.ParamCount; k++ {
+			if m.ParamVals[cx.ParamStart+k] == v { return semMix(semKey(OKVal, 2), u64(k)) }
+		}
+	}
+	return semMix(semKey(OKVal, 3), u64(v))
+}
+
+func semOperand(m const *Module, cx const *semFuncCtx, tc *semTypes, kind u8, v u32) u64 {
+	if kind == OKVal || kind == OKOptVal { return semValue(m, cx, v) }
+	if kind == OKConst && v < m.ConstCount { return semKey(kind, u64(m.consts[v])) }
+	if kind == OKFloat && v < m.FloatCount { return semFloat(m.FloatConsts[v]) }
+	if kind == OKStr && v < m.Strings.StrCount { return semKey(kind, semBytes(m.Strings.Slice(v))) }
+	if kind == OKBlob && v < m.BlobCount { return semKey(kind, u64(m.BlobOff[v])|u64(m.BlobLen[v])<<32) }
+	if kind == OKBlock && v >= cx.BlockStart && v < cx.BlockStart+cx.BlockCount { return semKey(kind, u64(v-cx.BlockStart)) }
+	if kind == OKType { return tc.of(m, v) }
+	if kind == OKAlloc && v != 0 && v >= cx.AllocBase {
+		h := semKey(kind, u64(v-cx.AllocBase)+1)
+		if v < m.AllocCount && usize(v) < MaxAllocs {
+			h = semMix(h, u64(m.Allocs[v].ElemCount))
+			h = semMix(h, tc.of(m, m.Allocs[v].TypeID))
+		}
+		return h
+	}
+	if kind == OKRegion && v != 0 && v < m.ValCount {
+		d := m.ValDefInst[v]
+		isTok := d != 0 && d <= m.InstCount && m.Insts[d-1].Dst == v && m.Insts[d-1].Op == OpRegionEnter
+		if isTok || isFuncParamVal(m, cx.Fi, v) { return semValue(m, cx, v) }
+	}
+	if kind == OKRaw { return semKey(kind, u64(v)) }
+	if kind == OKFunc && v < m.FuncCount {
+		return semMix(semKey(kind, u64(v)), semBytes(m.Strings.Slice(m.Funcs[v].NameStr)))
+	}
+	// Index out of range, or a FuncID/GlobalID: the caller compares those by definition.
+	return semMix(semKey(kind, 0), u64(v)+1)
+}
+
+// semField is one semantic field: Kind is OK*, Raw is the stored number, Key is comparable
+// between modules for every kind except OKFunc.
+type semField struct {
+	Kind u8
+	Raw  u32
+	Key  u64
+}
+
+// semInstFieldCount returns how many semantic fields `ins` has.
+func semInstFieldCount(m const *Module, ins Inst) u32 {
+	_, cnt, _ := m.InstArgs(ins)
+	return semFirstArg + cnt
+}
+
+// semInstField returns semantic field `k` of `ins`, k < semInstFieldCount.
+// File, Line and ProofFlags are not semantic and are not part of the walk.
+func semInstField(m const *Module, cx const *semFuncCtx, tc *semTypes, ins Inst, k u32) semField {
+	if k == 0 {
+		v := u32(ins.Op) | u32(ins.Aux)<<8
+		return semField{Kind: OKOpcode, Raw: v, Key: semKey(OKOpcode, u64(v))}
+	}
+	if k == 1 {
+		h := semMix(semKey(OKDst, 0), semValue(m, cx, ins.Dst))
+		if ins.Dst != 0 && ins.Dst < m.ValCount { h = semMix(h, tc.of(m, m.ValType[ins.Dst])) }
+		return semField{Kind: OKDst, Raw: ins.Dst, Key: h}
+	}
+	if k == 2 { return semField{Kind: OKType, Raw: ins.TypeID, Key: tc.of(m, ins.TypeID)} }
+	ok := OperandKindsOf(ins.Op, ins.Aux)
+	start, cnt, inRange := m.InstArgs(ins)
+	if k < semFirstArg {
+		var kind u8 = ok.A
+		var v u32 = ins.A
+		if k == 4 { kind = ok.B; v = ins.B } else if k == 5 { kind = ok.C; v = ins.C }
+		if kind == OKArgPos && inRange { return semField{Kind: kind, Raw: v, Key: semKey(kind, 0)} }
+		return semField{Kind: kind, Raw: v, Key: semOperand(m, cx, tc, kind, v)}
+	}
+	ai := k - semFirstArg
+	if ai >= cnt { return semField{} }
+	var ak u8 = OKVal
+	if ok.Args == ArgsSwitch && (ai&1) == 1 { ak = OKBlock }
+	av := m.Args[start+ai]
+	return semField{Kind: ak, Raw: av, Key: semOperand(m, cx, tc, ak, av)}
+}
+
+// semFuncHeader covers the parts of a function that are outside its instructions.
+func semFuncHeader(m const *Module, cx const *semFuncCtx, tc *semTypes) u64 {
+	fn := m.Funcs[cx.Fi]
+	h := semMix(semHashSeed, semBytes(m.Strings.Slice(fn.NameStr)))
+	h = semMix(h, u64(fn.BlockCount)|u64(fn.ParamCount)<<32)
+	h = semMix(h, tc.of(m, fn.RetTypeID))
+	h = semMix(h, tc.of(m, fn.SigTypeID))
+	var exp u64 = 0
+	if fn.IsExport { exp = 1 }
+	h = semMix(h, u64(fn.CallConv)|exp<<8)
+	if fn.BlockCount == 0 { return h }
+	h = semMix(h, u64(fn.EntryBlock)-u64(fn.BlockStart))
+	for k := u32(0); k < fn.ParamCount && fn.ParamStart+k < m.ParamCount; k++ {
+		h = semMix(h, tc.of(m, m.ParamTypes[fn.ParamStart+k]))
+		h = semMix(h, semValue(m, cx, m.ParamVals[fn.ParamStart+k]))
+	}
+	return h
+}
+
+func semGlobal(m const *Module, tc *semTypes, gi u32) u64 {
+	g := m.Globals[gi]
+	h := semMix(semHashSeed, semBytes(m.Strings.Slice(g.NameStr)))
+	h = semMix(h, tc.of(m, g.TypeID))
+	var fl u64 = 0
+	if g.IsMut { fl |= 1 }
+	if g.IsExport { fl |= 2 }
+	h = semMix(h, u64(g.AddrSpace)|fl<<32)
+	if g.InitConst == 0 { return semMix(h, 0) }
+	return semMix(h, semBytes(m.Strings.Slice(g.InitConst-1)))
+}
+
+func semReloc(m const *Module, ri u32) u64 {
+	r := m.GlobalRelocs[ri]
+	h := semMix(semHashSeed, u64(r.GlobalID)|u64(r.Offset)<<32)
+	h = semMix(h, u64(r.Addend))
+	if r.Kind == GRelocFunc && r.Target < m.FuncCount {
+		return semMix(semMix(h, u64(r.Kind)), semBytes(m.Strings.Slice(m.Funcs[r.Target].NameStr)))
+	}
+	if r.Kind == GRelocStr && r.Target < m.Strings.StrCount {
+		return semMix(semMix(h, u64(r.Kind)), semBytes(m.Strings.Slice(r.Target)))
+	}
+	return semMix(semMix(h, u64(r.Kind)), u64(r.Target)+1)
+}
+
+// Fingerprint computes a deterministic 64-bit hash of the module's IR semantics:
+// globals, functions, blocks and every semantic field of every instruction.
+// Represents a point `a ∈ IR` for composable HoTT equivalence paths `Id[IR](a, b)`.
+// In per-function streaming mode it covers the active function and the names of its
+// callees. The module-level tables do not change while one function is compiled, and
+// hashing them for each function would make the cost quadratic.
+func (m const *Module) Fingerprint() u64 {
+	var tc semTypes
+	h := semMix(semHashSeed, u64(m.FuncCount)|u64(m.GlobalCount)<<32)
+	h = semMix(h, u64(m.BlockCount)|u64(m.GlobalRelocCount)<<32)
+	h = semMix(h, u64(u32(m.EntryFunc))|u64(u32(m.InitFunc))<<32)
+	h = semMix(h, u64(m.Types.Layout.PtrSize)|u64(m.Types.Layout.SliceWords)<<32)
+	streaming := m.StreamFunc >= 0
+	if !streaming {
+		for gi := u32(0); gi < m.GlobalCount; gi++ { h = semMix(h, semGlobal(m, &tc, gi)) }
+		for ri := u32(0); ri < m.GlobalRelocCount; ri++ { h = semMix(h, semReloc(m, ri)) }
+	}
+	var covered u32 = 0
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		if streaming && m.Funcs[fi].BlockCount == 0 { continue }
+		cx := semFuncContext(m, fi)
+		h = semMix(h, semFuncHeader(m, &cx, &tc))
+		for rel := u32(0); rel < cx.BlockCount && cx.BlockStart+rel < m.BlockCount; rel++ {
+			blk := m.Blocks[cx.BlockStart+rel]
+			h = semMix(h, u64(blk.InstCount)|(u64(blk.FuncID)-u64(fi))<<32)
+			covered++
+			for ii := u32(0); ii < blk.InstCount && blk.InstStart+ii < m.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				n := semInstFieldCount(m, ins)
+				for k := u32(0); k < n; k++ {
+					h = semMix(h, semInstField(m, &cx, &tc, ins, k).Key)
+				}
+			}
+		}
+	}
+	// Blocks that no function's slice covers are malformed IR, but must not be invisible.
+	return semMix(h, u64(covered))
+}
