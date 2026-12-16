@@ -24,6 +24,8 @@ const (
 	BodyHeader  = "fmir.body.1\x00"
 	InstHeader  = "fmir.inst.1\x00"
 	ProofHeader = "fmir.proof.1\x00"
+
+	clauseEffects u8 = 1
 )
 
 // Blob is an output buffer. Full means that the object is too large; its bytes are not valid.
@@ -84,7 +86,11 @@ func (e const *Encoder) pred(g const *Graph, b *Blob, p u32, depth u32) decrease
 
 func (e const *Encoder) ty(g const *Graph, b *Blob, t u32) {
 	k := g.KindOf(t)
-	b.u8(k)
+	if k == TKFn && g.Types[t].Excl != 0 { b.u8(tkFnWithout); b.u32(g.Types[t].Excl); b.u8(TKNone) } else { b.u8(k) }
+	if k >= TKBuf {
+		b.u32(e.nb.Num[g.Types[t].Pred])
+		if k == TKBuf { b.u8(u8(g.Types[t].Len)) }
+	}
 	if k == TKArray {
 		b.u8(g.KindOf(g.Types[t].Elem))
 		b.u32(g.Types[t].Len)
@@ -129,7 +135,11 @@ func (e *Encoder) Spec(g const *Graph, f u32, b *Blob) {
 	b.u32(fn.ParamCount)
 	for k := u32(0); k < fn.ParamCount; k++ { e.ty(g, b, g.TypeOf(g.Param(f, k))) }
 	e.ty(g, b, fn.Result)
-	b.u32(0) // number of further contract clauses (effects, bounds); none in this version
+	// Further clauses: their number, then kind and content. A pure function has none.
+	if fn.Effects == 0 { b.u32(0); return }
+	b.u32(1)
+	b.u8(clauseEffects)
+	b.u32(fn.Effects)
 }
 
 func (e const *Encoder) depOf(callee u32) (u32, bool) {
@@ -144,7 +154,7 @@ func (e *Encoder) collect(g const *Graph, r u32, depth u32) decreases(depth) {
 	id := g.Regions[r].First
 	for at := u32(0); at < g.NodeCount && id != 0; at++ {
 		n := g.Nodes[id]
-		if n.Op == NCall || n.Op == NFuncRef {
+		if hasCallee(n.Op) {
 			if _, seen := e.depOf(n.Callee); !seen && usize(e.depCount) < MaxFuncs {
 				e.deps[e.depCount] = n.Callee
 				e.depCount++
@@ -152,8 +162,9 @@ func (e *Encoder) collect(g const *Graph, r u32, depth u32) decreases(depth) {
 		} else if n.Op == NIf {
 			e.collect(g, n.Then, depth-1)
 			e.collect(g, n.Else, depth-1)
-		} else if n.Op == NLoop {
+		} else if n.Op == NLoop || hasBody(n.Op) {
 			e.collect(g, n.Then, depth-1)
+			if n.Op == NCase { e.collect(g, n.Else, depth-1) }
 		}
 		id = n.Next
 	}
@@ -171,7 +182,7 @@ func (e const *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decrea
 		b.u32(e.num(n.B))
 		b.u32(e.num(n.C))
 		b.u32(n.Imm)
-		if n.Op == NCall || n.Op == NFuncRef {
+		if hasCallee(n.Op) {
 			d, _ := e.depOf(n.Callee)
 			b.u32(d)
 		}
@@ -184,15 +195,19 @@ func (e const *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decrea
 		} else if n.Op == NLoop {
 			for k := u32(0); k < n.ArgCount; k++ { e.ty(g, b, g.TypeOf(g.Args[n.ArgStart+n.ArgCount+k])) }
 			e.region(g, b, n.Then, depth-1)
-		} else if n.Op == NIf {
+		} else if n.Op == NIf || n.Op == NCase {
 			e.region(g, b, n.Then, depth-1)
 			e.region(g, b, n.Else, depth-1)
+		} else if hasBody(n.Op) {
+			e.region(g, b, n.Then, depth-1)
 		}
 		id = n.Next
 	}
 }
 
-func hasArgs(op u8) bool { return op == NCall || op == NCallInd || op == NLoop || op == NNext || op == NDatalog }
+func hasCallee(op u8) bool { return op == NCall || op == NFuncRef || op == NStart || op == NDefer }
+
+func hasArgs(op u8) bool { return op == NStart || op == NCall || op == NCallInd || op == NLoop || op == NNext || op == NDatalog }
 
 // Body writes the canonical body of `f`. `specs` holds the spec ID of every function. After
 // the call e.deps lists the functions behind the dependency positions.
@@ -353,13 +368,26 @@ func (d *Decoder) ty(g *Graph, b const []byte) u32 {
 	}
 	if k == TKRef { return TRef }
 	if k == TKRel { return g.Rel(d.u32(b)) }
-	if k == TKFn {
+	if k == TKRegion { return g.Of(TKRegion, 0, 0) }
+	if k >= TKBuf && k <= TKQueue {
+		token := d.local(d.u32(b))
+		var flag u32 = 0
+		if k == TKBuf { flag = u32(d.u8(b)) }
+		if flag > 1 { d.ok = false }
+		return g.Of(k, token, flag)
+	}
+	if k == TKFn || k == tkFnWithout {
+		var excl u32 = 0
+		if k == tkFnWithout {
+			excl = d.u32(b)
+			if excl == 0 || d.u8(b) != TKNone { d.ok = false }
+		}
 		r := d.plain(b)
 		n := d.u32(b)
 		var ps [64]u32
 		if n > 64 { d.ok = false; return TNone }
 		for i := u32(0); i < n; i++ { ps[i] = d.plain(b) }
-		return g.Fn(ps[:n], r)
+		return g.FnWithout(ps[:n], r, excl)
 	}
 	d.ok = false
 	return TNone
@@ -422,7 +450,32 @@ func (d *Decoder) region(g *Graph, b const []byte, r u32, targets const []u32, d
 			if !x && !y { return false } // both branches leave: this `if` ends the region
 			continue
 		}
-		if op == NCall || op == NFuncRef {
+		if hasBody(op) {
+			if mode != 0 || n.B != 0 || n.C != 0 { d.ok = false; return false }
+			f := g.Regions[r].Func
+			n.Then = g.newRegion(f)
+			node := g.add(r, n, ty)
+			if node == 0 { d.ok = false; return false }
+			if ty != TNone { d.bind(g.Result(node)) }
+			var tokenTy u32 = TU8
+			if op == NRegion { tokenTy = g.Of(TKRegion, 0, 0) }
+			if op == NPrompt { tokenTy = g.Of(TKPrompt, n.A, 0) }
+			g.Nodes[node].Token = g.newValue(f, tokenTy)
+			d.bind(g.Nodes[node].Token)
+			x := d.region(g, b, n.Then, targets, depth-1)
+			y := false
+			if op == NCase {
+				pair := [2]u32{g.newValue(f, TU8), g.newValue(f, g.Of(TKCont, g.Types[g.TypeOf(n.A)].Pred, 0))}
+				d.bind(pair[0])
+				d.bind(pair[1])
+				g.Nodes[node].ArgStart = g.withArgs(pair[:])
+				g.Nodes[node].Else = g.newRegion(f)
+				y = d.region(g, b, g.Nodes[node].Else, targets, depth-1)
+			}
+			if !x && !y { return false }
+			continue
+		}
+		if hasCallee(op) {
 			dep := d.u32(b)
 			if usize(dep) >= len(targets) { d.ok = false; return false }
 			n.Callee = targets[dep]
@@ -478,7 +531,15 @@ func (d *Decoder) Function(g *Graph, name const []byte, spec const []byte, body 
 	if usize(np) > MaxArgs { return false }
 	for k := u32(0); k < np && d.ok; k++ { d.bind(g.AddParam(f, d.ty(g, spec))) }
 	g.SetResult(f, d.ty(g, spec))
-	if d.u32(spec) != 0 || d.pos != len(spec) || !d.ok { return false }
+	clauses := d.u32(spec)
+	var effects u32 = 0
+	if clauses == 1 {
+		if d.u8(spec) != clauseEffects { return false }
+		effects = d.u32(spec)
+		if effects == 0 { return false } // a pure function has no clause
+	}
+	g.SetEffects(f, effects)
+	if clauses > 1 || d.pos != len(spec) || !d.ok { return false }
 	d.header(body, BodyHeader)
 	_ = d.id(body)
 	nd := d.u32(body)

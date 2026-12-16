@@ -24,6 +24,7 @@ const (
 	TrapInit       u8 = 10 // refined carried value at the start of a loop
 	TrapNext       u8 = 11 // refined carried value of `next`
 	TrapBreak      u8 = 12 // refined result of `break`
+	// 13 to 15: see machine.fc
 
 	sigYield u8 = 0
 	sigRet   u8 = 1
@@ -333,7 +334,7 @@ func (in *Interp) region(g const *Graph, f u32, base u32, r u32, depth u32) (u64
 			}
 		} else if op == NDatalog {
 			v, ok = in.solve(g, base, &n, f, id)
-		} else {
+		} else if op >= NRegion { ok = in.stop(RunInvalid, TrapNone, f, id) } else { // Machine runs tasks
 			var c u64 = 0
 			if n.C != 0 { c = in.slots[base+g.Values[n.C].Local] }
 			v, ok = in.memory(&n, a, b, c, f, id)

@@ -30,6 +30,11 @@ const (
 	EDepth        u8 = 13
 	ENode         u8 = 14 // unknown operation, overflow rule or constant
 	ERule         u8 = 15 // Datalog rule with a wrong relation, arity or unbound variable
+	EPrompt       u8 = 16 // a value of another prompt or region
+	ELinear       u8 = 17 // a step or a task is used twice, or on one path only
+	EAbandon      u8 = 18 // a step or a task is not used
+	EBorrow       u8 = 19 // use of a buffer that is lent
+	EEffect       u8 = 20 // an effect that the contract or a function type does not allow
 
 	MaxErrors usize = 32
 
@@ -53,6 +58,8 @@ type Check struct {
 	ErrorCount u32
 	Buf        [8192]byte
 	BufLen     usize
+
+	lin        Linear
 
 	// Scratch
 	vis        [MaxValues]u8
@@ -168,6 +175,12 @@ func (c *Check) predType(g const *Graph, p u32, selfTy u32, depth u32) (u32, boo
 func (c *Check) scalarType(g const *Graph, ty u32) bool {
 	k := g.KindOf(ty)
 	if k == TKU8 || k == TKBool || k == TKRef { return true }
+	if k == TKStep || k == TKCont {
+		t := g.Types[ty].Pred
+		if g.KindOf(g.TypeOf(t)) != TKPrompt { return c.fail(g, EType, t, "is not a prompt") }
+		return c.use(g, t)
+	}
+	if k >= TKRegion { return c.fail(g, EEscape, 0, "a region, a buffer, a prompt and a queue cannot leave their place as a result or a carried value") }
 	if k == TKRel {
 		if g.Types[ty].Len == 0 || g.Types[ty].Len > MaxArity { return c.fail(g, EType, 0, "a relation has between 1 and 4 columns") }
 		return true
@@ -207,8 +220,12 @@ func (c *Check) useAs(g const *Graph, v u32, want u32) bool {
 	if g.KindOf(ty) == TKArray {
 		return c.fail(g, EEscape, v, "is a local array; only `read` and `write` can use it, passing it on is not supported")
 	}
-	if g.SameRep(ty, want) { return true }
 	k := g.KindOf(want)
+	if g.SameRep(ty, want) {
+		if k == TKFn && (g.Types[want].Excl & ^g.Types[ty].Excl) != 0 { return c.fail(g, EEffect, v, "can have an effect that is excluded here") }
+		return true
+	}
+	if (k == TKStep || k == TKCont) && g.KindOf(ty) == k { return c.fail(g, EPrompt, v, "belongs to another prompt") }
 	if k == TKU8 { return c.fail2(g, v, "must have type u8, it has type ", ty) }
 	if k == TKBool { return c.fail2(g, v, "must have type bool, it has type ", ty) }
 	if k == TKRef { return c.fail2(g, v, "must have type ref, it has type ", ty) }
@@ -229,7 +246,7 @@ func (c *Check) fail2(g const *Graph, v u32, what string, ty u32) bool {
 func (c *Check) useArray(g const *Graph, v u32) bool {
 	if !c.use(g, v) { return false }
 	k := g.KindOf(g.TypeOf(v))
-	if k != TKArray && k != TKRef { return c.fail(g, EOperand, v, "must be a local array or a ref") }
+	if k != TKArray && k != TKRef && k != TKBuf { return c.fail(g, EOperand, v, "must be a local array, a buffer or a ref") }
 	return true
 }
 
@@ -251,6 +268,10 @@ func (c *Check) args(g const *Graph, n const *Node, callee u32, fnTy u32) bool {
 	if fnTy != TNone { want = g.Types[fnTy].Len } else { want = g.Funcs[callee].ParamCount }
 	if n.ArgCount != want || u64(n.ArgStart)+u64(n.ArgCount) > u64(g.ArgCount) { return c.fail(g, EArgCount, 0, "wrong number of arguments") }
 	for k := u32(0); k < n.ArgCount; k++ {
+		if fnTy == TNone && g.KindOf(g.TypeOf(g.Param(callee, k))) >= TKRegion {
+			if !c.placed(g, n, callee, k, 0) { return false }
+			continue
+		}
 		var ty u32 = TNone
 		if fnTy != TNone { ty = g.Args[g.Types[fnTy].Pred+k] } else { ty = g.Erase(g.TypeOf(g.Param(callee, k))) }
 		if ty == TNone { ty = TU8 }
@@ -258,6 +279,137 @@ func (c *Check) args(g const *Graph, n const *Node, callee u32, fnTy u32) bool {
 		if !c.useAs(g, g.Args[n.ArgStart+k], ty) { return false }
 	}
 	return true
+}
+
+// placed checks an argument whose type depends on a region. Parameter `k` gets argument k-first;
+// `start` gives the first two itself.
+func (c *Check) placed(g const *Graph, n const *Node, callee u32, k u32, first u32) bool {
+	v := g.Args[n.ArgStart+k-first]
+	if !c.use(g, v) { return false }
+	want := g.Types[g.TypeOf(g.Param(callee, k))]
+	have := g.Types[g.TypeOf(v)]
+	if want.Kind != have.Kind { return c.fail(g, EOperand, v, "must be a region, a buffer or a right to suspend, as the function says") }
+	if want.Kind == TKRegion { return true }
+	if want.Kind == TKSusp && first != 0 { return c.fail(g, EOperand, v, "is the right of another task") }
+	// The region of the parameter is an earlier parameter: compare with its argument.
+	j := g.Values[want.Pred].Local
+	var region u32 = 0
+	if first != 0 && j == 0 { region = g.Types[g.TypeOf(n.A)].Pred } else { region = g.Args[n.ArgStart+j-first] }
+	if have.Pred != region { return c.fail(g, EPrompt, v, "is in another region") }
+	if want.Kind == TKBuf && want.Len == 0 && have.Len != 0 { return c.fail(g, EBorrow, v, "is a view, and the function can write") }
+	return true
+}
+
+// start checks the function of a task: region, right to suspend, then the arguments.
+func (c *Check) start(g const *Graph, n const *Node) bool {
+	if !c.useKind(g, n.A, TKPrompt) { return false }
+	if n.Callee >= g.FuncCount { return c.fail(g, EOperand, 0, "callee does not exist") }
+	f := n.Callee
+	if n.ArgCount+2 != g.Funcs[f].ParamCount { return c.fail(g, EArgCount, 0, "wrong number of arguments") }
+	if g.KindOf(g.TypeOf(g.Param(f, 0))) != TKRegion || g.KindOf(g.TypeOf(g.Param(f, 1))) != TKSusp || g.Types[g.TypeOf(g.Param(f, 1))].Pred != g.Param(f, 0) { return c.fail(g, EOperand, 0, "a task needs the parameters region and susp(region) first") }
+	if g.Erase(g.Funcs[f].Result) != TU8 { return c.fail(g, EOperand, 0, "the result of a task must be u8") }
+	for k := u32(2); k < g.Funcs[f].ParamCount; k++ {
+		ty := g.Erase(g.TypeOf(g.Param(f, k)))
+		if g.KindOf(ty) >= TKRegion { if !c.placed(g, n, f, k, 2) { return false } } else if !c.useAs(g, g.Args[n.ArgStart+k-2], ty) { return false }
+	}
+	return c.dstOf(g, n, TKStep, n.A)
+}
+
+func (c *Check) useKind(g const *Graph, v u32, kind u8) bool {
+	if !c.use(g, v) { return false }
+	if g.KindOf(g.TypeOf(v)) == kind { return true }
+	if kind == TKRegion { return c.fail(g, EOperand, v, "must be a region") }
+	if kind == TKPrompt { return c.fail(g, EOperand, v, "must be a prompt") }
+	if kind == TKSusp { return c.fail(g, EOperand, v, "must be the right to suspend a task") }
+	if kind == TKStep { return c.fail(g, EOperand, v, "must be a step") }
+	if kind == TKCont { return c.fail(g, EOperand, v, "must be a suspended task") }
+	return c.fail(g, EOperand, v, "must be a queue of tasks")
+}
+
+func (c *Check) dstOf(g const *Graph, n const *Node, kind u8, token u32) bool {
+	t := g.Types[g.TypeOf(n.Dst)]
+	if t.Kind == kind && t.Pred == token && t.Len == 0 { return true }
+	if t.Kind == kind { return c.fail(g, EPrompt, 0, "the result belongs to another prompt or region") }
+	return c.fail(g, EType, 0, "result has the wrong type")
+}
+
+// taskOf checks that `v` is a suspended task of prompt `p`.
+func (c *Check) taskOf(g const *Graph, v u32, p u32) bool {
+	if !c.useKind(g, v, TKCont) { return false }
+	if g.Types[g.TypeOf(v)].Pred != p { return c.fail(g, EPrompt, v, "belongs to another prompt") }
+	return true
+}
+
+// taskNode checks the operations of stage A6 without regions.
+func (c *Check) taskNode(g const *Graph, n const *Node) bool {
+	op := n.Op
+	if op == NStart { return c.start(g, n) }
+	if op == NRegionBuf {
+		if n.Imm == 0 || n.Imm > MaxPayload { return c.fail(g, ENode, 0, "a buffer has between 1 and 65535 bytes") }
+		return c.useKind(g, n.A, TKRegion) && c.dstOf(g, n, TKBuf, n.A)
+	}
+	if op == NDefer {
+		if !c.useKind(g, n.A, TKRegion) || !c.useAs(g, n.B, TU8) { return false }
+		if n.Callee >= g.FuncCount { return c.fail(g, EOperand, 0, "callee does not exist") }
+		q := g.Funcs[n.Callee]
+		if q.ParamCount != 1 || g.Erase(g.TypeOf(g.Param(n.Callee, 0))) != TU8 || g.Erase(q.Result) != TU8 { return c.fail(g, EOperand, 0, "a deferred function has type fn(u8) -> u8") }
+		if (q.Effects & EffYield) != 0 { return c.fail(g, EEffect, 0, "a deferred function must not have the effect Yield") }
+		return true
+	}
+	if op == NSuspend { return c.useKind(g, n.A, TKSusp) && c.useAs(g, n.B, TU8) && c.dstIs(g, TU8) }
+	if op == NResume { return c.useKind(g, n.A, TKPrompt) && c.taskOf(g, n.B, n.A) && c.useAs(g, n.C, TU8) && c.dstOf(g, n, TKStep, n.A) }
+	if op == NDispose { return c.useKind(g, n.A, TKPrompt) && c.taskOf(g, n.B, n.A) }
+	if op == NLive { return c.useKind(g, n.A, TKPrompt) && c.dstIs(g, TU8) }
+	if op == NQueue {
+		if n.Imm == 0 || n.Imm > MaxTasks { return c.fail(g, ENode, 0, "a queue has between 1 and 255 places") }
+		return c.useKind(g, n.A, TKPrompt) && c.dstOf(g, n, TKQueue, n.A)
+	}
+	if op == NPut { return c.useKind(g, n.A, TKQueue) && c.taskOf(g, n.B, g.Types[g.TypeOf(n.A)].Pred) }
+	if op == NTake { return c.useKind(g, n.A, TKQueue) && c.dstOf(g, n, TKCont, g.Types[g.TypeOf(n.A)].Pred) }
+	if op == NCount { return c.useKind(g, n.A, TKQueue) && c.dstIs(g, TU8) }
+	if op == NHost {
+		if n.Mode >= 5 { return c.fail(g, ENode, 0, "a host operation has the effect FileRead, FileWrite, Net, Clock or MMIO") }
+		return c.useAs(g, n.A, TU8) && c.dstIs(g, TU8)
+	}
+	return c.fail(g, ENode, 0, "unknown operation")
+}
+
+// opened checks a node with a token and a region that runs in line.
+func (c *Check) opened(g const *Graph, id u32, at place, depth u32) u8 decreases(depth) {
+	if depth == 0 { _ = c.fail(g, EDepth, 0, "regions are nested too deep"); return endNone }
+	n := g.Nodes[id]
+	ty := g.TypeOf(n.Dst)
+	var token u8 = TKU8
+	if n.Op == NRegion { token = TKRegion }
+	if n.Op == NPrompt {
+		token = TKPrompt
+		if n.Imm == 0 || n.Imm > MaxTasks { _ = c.fail(g, ENode, 0, "a prompt has between 1 and 255 tasks"); return endNone }
+		if !c.useKind(g, n.A, TKRegion) { return endNone }
+	}
+	if n.Op == NCase && !c.useKind(g, n.A, TKStep) { return endNone }
+	if n.Dst != 0 && !c.scalarType(g, ty) { return endNone }
+	v := n.Token
+	if v == 0 || v >= g.ValueCount || g.Values[v].Func != c.fn || c.vis[v] != visNone || g.KindOf(g.TypeOf(v)) != token { _ = c.fail(g, EStructure, v, "is not a new value of the right type"); return endNone }
+	if token == TKPrompt && g.Types[g.TypeOf(v)].Pred != n.A { _ = c.fail(g, EPrompt, v, "has another region"); return endNone }
+	mark := c.openTop
+	c.open(v)
+	end := c.region(g, n.Then, place{inIf: true, ifTy: ty, loop: at.loop}, depth-1)
+	c.closeTo(mark)
+	if end == endNone || n.Op != NCase { return end }
+	if n.ArgCount != 0 || u64(n.ArgStart)+2 > u64(g.ArgCount) { _ = c.fail(g, EStructure, 0, "the values of the second branch are missing"); return endNone }
+	for k := u32(0); k < 2; k++ {
+		q := g.Args[n.ArgStart+k]
+		if q == 0 || q >= g.ValueCount || g.Values[q].Func != c.fn || c.vis[q] != visNone { _ = c.fail(g, EStructure, q, "has a second definition"); return endNone }
+		t := g.Types[g.TypeOf(q)]
+		if (k == 0 && t.Kind != TKU8) || (k == 1 && (t.Kind != TKCont || t.Pred != g.Types[g.TypeOf(n.A)].Pred)) { _ = c.fail(g, EType, q, "has the wrong type"); return endNone }
+		c.open(q)
+	}
+	c.node = id
+	other := c.region(g, n.Else, place{inIf: true, ifTy: ty, loop: at.loop}, depth-1)
+	c.closeTo(mark)
+	if other == endNone { return endNone }
+	if end == endYield || other == endYield { return endYield }
+	return endAway
 }
 
 func (c *Check) datalog(g const *Graph, n const *Node) bool {
@@ -347,8 +499,8 @@ func (c *Check) region(g const *Graph, r u32, at place, depth u32) u8 decreases(
 			return endNone
 		}
 		op := n.Op
-		noDst := op == NWrite || op == NStore || op == NGlobalStore || op == NYield || op == NRet || op == NNext || op == NBreak
-		if op != NIf && op != NLoop && noDst != (n.Dst == 0) { _ = c.fail(g, EStructure, 0, "result is missing or not allowed"); return endNone }
+		noDst := op == NDefer || op == NDispose || op == NPut || op == NWrite || op == NStore || op == NGlobalStore || op == NYield || op == NRet || op == NNext || op == NBreak
+		if op != NIf && op != NLoop && !hasBody(op) && noDst != (n.Dst == 0) { _ = c.fail(g, EStructure, 0, "result is missing or not allowed"); return endNone }
 		if op == NIf {
 			ty := g.TypeOf(n.Dst)
 			if !c.useAs(g, n.A, TBool) { return endNone }
@@ -360,6 +512,14 @@ func (c *Check) region(g const *Graph, r u32, at place, depth u32) u8 decreases(
 			if y == endNone { return endNone }
 			c.node = id
 			if x == endAway && y == endAway {
+				if n.Dst != 0 { _ = c.fail(g, EStructure, 0, "no branch gives the result"); return endNone }
+				end = endAway
+			}
+		} else if hasBody(op) {
+			x := c.opened(g, id, at, depth-1)
+			c.node = id
+			if x == endNone { return endNone }
+			if x == endAway {
 				if n.Dst != 0 { _ = c.fail(g, EStructure, 0, "no branch gives the result"); return endNone }
 				end = endAway
 			}
@@ -449,6 +609,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 		ok := g.Types[ty].Len == fn.ParamCount && g.Types[ty].Elem == g.Erase(fn.Result)
 		for k := u32(0); k < fn.ParamCount && ok; k++ { ok = g.Args[g.Types[ty].Pred+k] == g.Erase(g.TypeOf(g.Param(n.Callee, k))) }
 		if !ok { return c.fail(g, EType, 0, "the function has another type") }
+		if (fn.Effects & g.Types[ty].Excl) != 0 { return c.fail(g, EEffect, 0, "the function has an effect that the type excludes") }
 		return true
 	}
 	if op == NCallInd {
@@ -488,6 +649,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 		return c.useAs(g, n.A, TRef)
 	}
 	if op == NDatalog { return c.datalog(g, n) }
+	if op >= NRegion { return c.taskNode(g, n) }
 	return c.fail(g, ENode, 0, "unknown operation")
 }
 
@@ -509,11 +671,30 @@ func (c *Check) function(g const *Graph, f u32) bool {
 	// A parameter type can refer to earlier parameters, the result type to all of them.
 	for k := u32(0); k < fn.ParamCount; k++ {
 		p := g.Param(f, k)
+		if pk := g.KindOf(g.TypeOf(p)); pk == TKRegion { c.open(p); continue } else if pk == TKBuf || pk == TKSusp {
+			r := g.Types[g.TypeOf(p)].Pred
+			if !c.use(g, r) { return false }
+			if g.KindOf(g.TypeOf(r)) != TKRegion { return c.fail(g, EType, r, "must be a region") }
+			c.open(p)
+			continue
+		} else if pk > TKRegion { return c.fail(g, EEscape, 0, "a prompt, a step, a task and a queue stay in the function of their prompt") }
 		if !c.scalarType(g, g.TypeOf(p)) { return false }
 		c.open(p)
 	}
 	if !c.scalarType(g, fn.Result) { return false }
-	return c.region(g, fn.Body, place{}, MaxDepth) != endNone
+	if c.region(g, fn.Body, place{}, MaxDepth) == endNone || !c.tasks(g, f) { return false }
+	c.node = 0
+	if more := g.effectsOf(f) & ^fn.Effects; more != 0 {
+		for i := u32(0); i < EffCount; i++ {
+			if (more & (u32(1) << i)) == 0 { continue }
+			var b [160]byte
+			n := usize(0)
+			ir.BufAppendStr(b[:], &n, "the contract does not state the effect ")
+			ir.BufAppendStr(b[:], &n, EffectName(i))
+			return c.fail(g, EEffect, 0, string(b[:n]))
+		}
+	}
+	return true
 }
 
 // Validate checks every function of `g`. The result and the messages are in `c`.

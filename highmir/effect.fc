@@ -1,0 +1,116 @@
+// Effects of functions (`highmir/effect.fc`), stage A6.1.
+//
+// The contract of a function states its effects as a set. No clause in the spec means Pure.
+// Validate checks that the body has no other effect. A function type can exclude effects:
+// then only functions whose contracts do not have them become values of this type.
+//
+//   Alloc        an object without a region
+//   State        a global cell, or an object behind a reference
+//   RegionAlloc  memory in a region of the caller
+//   RegionState  a buffer of the caller
+//   Yield        the function can suspend the task that runs it
+//   the others   `host` operations
+//
+// Memory in a region that the function opens itself has no effect: nothing can see it after
+// the region. A task that the function starts and finishes itself does not give Yield.
+package highmir pure
+
+const (
+	EffFileRead  u32 = 1
+	EffFileWrite u32 = 2
+	EffNet       u32 = 4
+	EffClock     u32 = 8
+	EffMMIO      u32 = 16
+	EffAlloc     u32 = 32
+	EffYield     u32 = 64
+	EffState     u32 = 128
+	EffRegionAlloc u32 = 256
+	EffRegionState u32 = 512
+	EffAll       u32 = 1023
+	EffCount     u32 = 10
+	effHost      u32 = 31
+)
+
+func EffectName(i u32) string {
+	if i == 0 { return "FileRead" }
+	if i == 1 { return "FileWrite" }
+	if i == 2 { return "Net" }
+	if i == 3 { return "Clock" }
+	if i == 4 { return "MMIO" }
+	if i == 5 { return "Alloc" }
+	if i == 6 { return "Yield" }
+	if i == 7 { return "State" }
+	if i == 8 { return "RegionAlloc" }
+	return "RegionState"
+}
+
+// isLocal reports whether the region or buffer token `t` belongs to a region of this function.
+func (g const *Graph) isLocal(t u32, f u32) bool { return t != 0 && g.Values[t].Local >= g.Funcs[f].ParamCount }
+
+// effectOf is the effect of one node, with the stated effects of callees.
+func (g const *Graph) effectOf(n const *Node, f u32) u32 {
+	op := n.Op
+	if op == NNewBuf || op == NNewObj { return EffAlloc }
+	if op == NLoad || op == NStore || op == NSlice || op == NGlobalLoad || op == NGlobalStore { return EffState }
+	if op == NRead || op == NWrite {
+		ty := g.TypeOf(n.A)
+		if g.KindOf(ty) == TKArray { return 0 }
+		if g.KindOf(ty) == TKBuf && g.isLocal(g.Types[ty].Pred, f) { return 0 }
+		if g.KindOf(ty) == TKBuf { return EffRegionState }
+		return EffState
+	}
+	if op == NRegionBuf {
+		if g.isLocal(n.A, f) { return 0 }
+		return EffRegionAlloc
+	}
+	if op == NSuspend { return EffYield }
+	if op == NHost { return u32(1) << n.Mode }
+	if op == NCallInd { return EffAll & ^g.Types[g.TypeOf(n.A)].Excl }
+	if n.Callee >= g.FuncCount { return 0 }
+	if op == NCall || op == NDefer || op == NStart {
+		e := g.Funcs[n.Callee].Effects
+		if op == NStart { e = e & ^EffYield } // the prompt handles it
+		if g.onlyLocal(n, f) { e = e & ^(EffRegionAlloc | EffRegionState) }
+		return e
+	}
+	return 0
+}
+
+// onlyLocal: every region that the call passes was opened by this function.
+func (g const *Graph) onlyLocal(n const *Node, f u32) bool {
+	if n.Op == NStart { return g.isLocal(g.Types[g.TypeOf(n.A)].Pred, f) }
+	if n.Op == NDefer { return true } // its argument is a number
+	for k := u32(0); k < n.ArgCount; k++ {
+		v := g.Args[n.ArgStart+k]
+		if g.KindOf(g.TypeOf(v)) == TKRegion && !g.isLocal(v, f) { return false }
+	}
+	return true
+}
+
+// effectsOf adds the effects of all nodes of `f`.
+func (g const *Graph) effectsOf(f u32) u32 {
+	var e u32 = 0
+	for id := u32(1); id < g.NodeCount; id++ {
+		n := g.Nodes[id]
+		if g.Regions[n.In].Func == f { e |= g.effectOf(&n, f) }
+	}
+	return e
+}
+
+// SetEffects states the effects of `f`.
+func (g *Graph) SetEffects(f u32, set u32) { if f < g.FuncCount { g.Funcs[f].Effects = set; g.Funcs[f].Stated = true } }
+
+// InferEffects states the smallest effects for every function without SetEffects. Call it
+// after the last node. Parse does it for functions without a clause.
+func (g *Graph) InferEffects() {
+	for f := u32(0); f < g.FuncCount; f++ { if !g.Funcs[f].Stated { g.Funcs[f].Effects = 0 } }
+	for round := u32(0); round <= g.FuncCount*EffCount; round++ {
+		changed := false
+		for f := u32(0); f < g.FuncCount; f++ {
+			if g.Funcs[f].Stated { continue }
+			e := g.Funcs[f].Effects | g.effectsOf(f)
+			if e != g.Funcs[f].Effects { g.Funcs[f].Effects = e; changed = true }
+		}
+		if !changed { break }
+	}
+}

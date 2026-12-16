@@ -1,0 +1,320 @@
+// Use of tasks and loans (`highmir/linear.fc`), stage A6.
+//
+// This pass runs after the types are correct. It checks on every path:
+//   - a step and a suspended task are used exactly once (case, resume, dispose, put), or are
+//     passed on as a carried value or a result
+//   - a buffer that was given to a task is not used by its owner while the task can still run
+//
+// A loan starts with `start` and ends in the `done` branch of the same task, after its
+// `dispose`, or at the end of the prompt. A request is not the end of a loan: the task can use
+// the buffer after it. A task that goes through a queue loses its name, so its loans end with
+// the prompt. A view can be lent and read by its owner at the same time, but not written.
+package highmir pure
+
+const (
+	maxLinear usize = 4096
+	maxUndo   usize = 65536
+
+	undoUsed  u8 = 1
+	undoLoan  u8 = 2
+
+	loanNone  u32 = 0
+	loanWrite u32 = 1 // the task can write
+	loanRead  u32 = 2
+)
+
+type loanOf struct {
+	kind   u32
+	task   u32 // start node of the task; 0 = several, or unknown
+	prompt u32 // token; the loan ends at the latest with it
+}
+
+type undoRec struct {
+	kind u8
+	v    u32
+	loan loanOf
+}
+
+// change is the state of one value at the end of a branch, or at a `break`.
+type change struct {
+	v    u32
+	used bool
+	loan loanOf
+	loop u32
+}
+
+type Linear struct {
+	list   [maxLinear]u32 // visible steps and tasks, in the order of their definition
+	listN  u32
+	index  [MaxValues]u32
+	used   [MaxValues]bool
+	task   [MaxValues]u32 // of a step or a task: the start node, 0 = unknown
+	loan   [MaxValues]loanOf // of a buffer
+	order  [MaxValues]u32
+	clock  u32
+	undo   [maxUndo]undoRec
+	undoN  u32
+	kept   [maxUndo]change // of finished branches
+	keptN  u32
+	leaks  [maxLinear]change // loans at `break`
+	leakN  u32
+	full   bool
+}
+
+// inLoop describes the innermost loop.
+type loopState struct {
+	node  u32
+	low   u32 // first step or task that belongs to an iteration
+	mark  u32 // undo position at the head
+	order u32 // values defined before the loop are below
+}
+
+func isLinear(g const *Graph, v u32) bool {
+	k := g.KindOf(g.TypeOf(v))
+	return k == TKStep || k == TKCont
+}
+
+func (w *Linear) save(kind u8, v u32) {
+	if usize(w.undoN) >= maxUndo { w.full = true; return }
+	w.undo[w.undoN] = undoRec{kind: kind, v: v, loan: w.loan[v]}
+	w.undoN++
+}
+
+func (w *Linear) setLoan(v u32, l loanOf) {
+	w.save(undoLoan, v)
+	w.loan[v] = l
+}
+
+func (w *Linear) back(mark u32) {
+	for w.undoN > mark {
+		w.undoN--
+		u := w.undo[w.undoN]
+		if u.kind == undoUsed { w.used[u.v] = false } else { w.loan[u.v] = u.loan }
+	}
+}
+
+// keep records the state of every value that changed after `mark`, and returns to `mark`.
+func (w *Linear) keep(mark u32) (u32, u32) {
+	from := w.keptN
+	for i := mark; i < w.undoN; i++ {
+		v := w.undo[i].v
+		if usize(w.keptN) >= maxUndo { w.full = true; break }
+		w.kept[w.keptN] = change{v: v, used: w.used[v], loan: w.loan[v]}
+		w.keptN++
+	}
+	w.back(mark)
+	return from, w.keptN
+}
+
+func (w *Linear) define(g const *Graph, v u32, task u32) {
+	if v == 0 { return }
+	w.loan[v] = loanOf{}
+	w.used[v] = false
+	w.task[v] = task
+	w.clock++
+	w.order[v] = w.clock
+	if !isLinear(g, v) { return }
+	if usize(w.listN) >= maxLinear { w.full = true; return }
+	w.index[v] = w.listN
+	w.list[w.listN] = v
+	w.listN++
+}
+
+// consume uses a step or a task. Values below `low` belong outside the current loop.
+func (c *Check) consume(g const *Graph, v u32, low u32) bool {
+	w := &c.lin
+	if v == 0 || !isLinear(g, v) { return true }
+	if w.used[v] { return c.fail(g, ELinear, v, "was already used: a step and a suspended task can be used only once") }
+	if w.index[v] < low { return c.fail(g, ELinear, v, "belongs outside the loop, and the next iteration would use it again") }
+	w.save(undoUsed, v)
+	w.used[v] = true
+	return true
+}
+
+// left requires that every step and task from `low` on was used.
+func (c *Check) left(g const *Graph, low u32) bool {
+	for i := low; i < c.lin.listN; i++ {
+		v := c.lin.list[i]
+		if !c.lin.used[v] { return c.fail(g, EAbandon, v, "is abandoned here: finish the task, resume it or dispose of it") }
+	}
+	return true
+}
+
+// returnLoans ends the loans of one task, or of all tasks of prompt `token`.
+func (c *Check) returnLoans(g const *Graph, task u32, token u32) {
+	w := &c.lin
+	for v := u32(1); v < g.ValueCount; v++ {
+		l := w.loan[v]
+		if g.Values[v].Func != c.fn || l.kind == loanNone { continue }
+		if (task != 0 && l.task == task) || (token != 0 && l.prompt == token) { w.setLoan(v, loanOf{}) }
+	}
+}
+
+// lend checks the buffers of a call. For `start` they stay lent.
+func (c *Check) lend(g const *Graph, n const *Node, id u32, first u32) bool {
+	w := &c.lin
+	for k := u32(0); k < n.ArgCount; k++ {
+		v := g.Args[n.ArgStart+k]
+		if g.KindOf(g.TypeOf(v)) != TKBuf { continue }
+		want := loanRead
+		if g.Types[g.TypeOf(g.Param(n.Callee, k+first))].Len == 0 { want = loanWrite }
+		if !c.mayUse(g, v, want == loanWrite) { return false }
+		for j := u32(0); j < k; j++ {
+			if g.Args[n.ArgStart+j] == v && (want == loanWrite || g.Types[g.TypeOf(g.Param(n.Callee, j+first))].Len == 0) { return c.fail(g, EBorrow, v, "is passed twice, and one of the two can write") }
+		}
+	}
+	if n.Op != NStart { return true }
+	for k := u32(0); k < n.ArgCount; k++ {
+		v := g.Args[n.ArgStart+k]
+		if g.KindOf(g.TypeOf(v)) != TKBuf { continue }
+		l := loanOf{kind: loanRead, task: id, prompt: n.A}
+		if g.Types[g.TypeOf(g.Param(n.Callee, k+first))].Len == 0 { l.kind = loanWrite } else if w.loan[v].kind != loanNone {
+			if w.loan[v].prompt != n.A { return c.fail(g, EBorrow, v, "is read by tasks of two prompts") }
+			l.task = 0 // the loan ends with the prompt, not with the first reader
+		}
+		w.setLoan(v, l)
+	}
+	return true
+}
+
+func (c *Check) mayUse(g const *Graph, v u32, write bool) bool {
+	if g.KindOf(g.TypeOf(v)) != TKBuf { return true }
+	if write && g.Types[g.TypeOf(v)].Len != 0 { return c.fail(g, EBorrow, v, "is a view: it can only be read") }
+	l := c.lin.loan[v].kind
+	if l == loanWrite { return c.fail(g, EBorrow, v, "is lent to a task that can still use it; a request is not the end of the task") }
+	if l == loanRead && write { return c.fail(g, EBorrow, v, "is read by a task that can still run, so it cannot be written") }
+	return true
+}
+
+// join combines the states of two branches that both reach the code after them.
+func (c *Check) join(g const *Graph, a0 u32, a1 u32, b0 u32, b1 u32, outer u32) bool {
+	w := &c.lin
+	for side := u32(0); side < 2; side++ {
+		from := a0
+		to := a1
+		if side == 1 { from = b0; to = b1 }
+		for i := from; i < to; i++ {
+			x := w.kept[i]
+			if !x.used || !isLinear(g, x.v) || w.index[x.v] >= outer { continue }
+			other := false
+			lo := b0
+			hi := b1
+			if side == 1 { lo = a0; hi = a1 }
+			for k := lo; k < hi && !other; k++ { other = w.kept[k].v == x.v && w.kept[k].used }
+			if !other { return c.fail(g, ELinear, x.v, "is used in only one of two branches") }
+		}
+	}
+	// A loan stays if it stays on one path.
+	for i := a0; i < a1; i++ {
+		x := w.kept[i]
+		if x.used { w.used[x.v] = true; w.save(undoUsed, x.v) } else if x.loan.kind != loanNone { w.setLoan(x.v, x.loan) } else {
+			other := w.loan[x.v]
+			for k := b0; k < b1; k++ { if w.kept[k].v == x.v { other = w.kept[k].loan } }
+			w.setLoan(x.v, other)
+		}
+	}
+	for i := b0; i < b1; i++ { if w.kept[i].loan.kind != loanNone { w.setLoan(w.kept[i].v, w.kept[i].loan) } }
+	return true
+}
+
+func (w *Linear) apply(from u32, to u32) {
+	for i := from; i < to; i++ {
+		x := w.kept[i]
+		if x.used { w.save(undoUsed, x.v); w.used[x.v] = true } else { w.setLoan(x.v, x.loan) }
+	}
+}
+
+func (c *Check) tasksIn(g const *Graph, r u32, in loopState, depth u32) bool decreases(depth) {
+	if depth == 0 { return c.fail(g, EDepth, 0, "regions are nested too deep") }
+	w := &c.lin
+	top := w.listN
+	id := g.Regions[r].First
+	for at := u32(0); at < g.NodeCount && id != 0; at++ {
+		n := g.Nodes[id]
+		op := n.Op
+		c.node = id
+		if w.full { return c.fail(g, EFull, 0, "too many tasks or loans in one function") }
+		if op == NYield || op == NBreak || op == NRet { if !c.consume(g, n.A, in.low) { return false } }
+		if op == NNext {
+			l := g.Nodes[in.node]
+			for k := u32(0); k < n.ArgCount; k++ {
+				v := g.Args[n.ArgStart+k]
+				if !c.consume(g, v, in.low) { return false }
+				if isLinear(g, v) && w.task[v] != w.task[g.Args[l.ArgStart+l.ArgCount+k]] { return c.fail(g, ELinear, v, "is another task than the carried one; use a queue for several tasks") }
+			}
+		}
+		if op == NNext || op == NBreak {
+			for i := in.mark; i < w.undoN; i++ {
+				u := w.undo[i]
+				if u.kind != undoLoan || w.order[u.v] > in.order || w.loan[u.v].kind == loanNone { continue }
+				if op == NNext { if u.loan.kind == loanNone { return c.fail(g, EBorrow, u.v, "is still lent at the end of an iteration, and the next one can use it") } } else if usize(w.leakN) < maxLinear {
+					w.leaks[w.leakN] = change{v: u.v, loan: w.loan[u.v], loop: in.node}
+					w.leakN++
+				} else { w.full = true }
+			}
+			return c.left(g, in.low)
+		}
+		if op == NYield { return c.left(g, top) }
+		if op == NRet { return c.left(g, 0) }
+		if op == NRead && !c.mayUse(g, n.A, false) { return false }
+		if op == NWrite && !c.mayUse(g, n.A, true) { return false }
+		if op == NCall && !c.lend(g, &n, id, 0) { return false }
+		if op == NStart && !c.lend(g, &n, id, 2) { return false }
+		if (op == NResume || op == NPut || op == NDispose) && !c.consume(g, n.B, in.low) { return false }
+		var task u32 = 0
+		if op == NStart { task = id }
+		if op == NResume { task = w.task[n.B] }
+		if op == NDispose && w.task[n.B] != 0 { c.returnLoans(g, w.task[n.B], 0) }
+		outer := w.listN
+		if op == NIf || op == NCase {
+			if op == NCase && !c.consume(g, n.A, in.low) { return false }
+			mark := w.undoN
+			kept := w.keptN
+			if op == NCase && w.task[n.A] != 0 { c.returnLoans(g, w.task[n.A], 0) } // it is done
+			if !c.tasksIn(g, n.Then, in, depth-1) { return false }
+			w.listN = outer
+			a0, a1 := w.keep(mark)
+			if op == NCase { for k := u32(0); k < 2; k++ { w.define(g, g.Args[n.ArgStart+k], w.task[n.A]) } }
+			if !c.tasksIn(g, n.Else, in, depth-1) { return false }
+			c.node = g.Regions[n.Else].Last
+			if op == NCase && endsWithYield(g, n.Else) && !c.left(g, outer) { return false } // the task of this branch
+			c.node = id
+			w.listN = outer
+			b0, b1 := w.keep(mark)
+			x := endsWithYield(g, n.Then)
+			y := endsWithYield(g, n.Else)
+			if x && y { if !c.join(g, a0, a1, b0, b1, outer) { return false } } else if x { w.apply(a0, a1) } else { w.apply(b0, b1) }
+			w.keptN = kept
+		} else if op == NRegion || op == NPrompt {
+			if !c.tasksIn(g, n.Then, in, depth-1) { return false }
+			w.listN = outer
+			if op == NPrompt { c.returnLoans(g, 0, n.Token) }
+		} else if op == NLoop {
+			for k := u32(0); k < n.ArgCount; k++ { if !c.consume(g, g.Args[n.ArgStart+k], in.low) { return false } }
+			inner := loopState{node: id, low: outer, mark: w.undoN, order: w.clock}
+			for k := u32(0); k < n.ArgCount; k++ { w.define(g, g.Args[n.ArgStart+n.ArgCount+k], w.task[g.Args[n.ArgStart+k]]) }
+			leaks := w.leakN
+			if !c.tasksIn(g, n.Then, inner, depth-1) { return false }
+			w.listN = outer
+			w.back(inner.mark)
+			for i := leaks; i < w.leakN; i++ { if w.leaks[i].loop == id { w.setLoan(w.leaks[i].v, w.leaks[i].loan) } }
+			w.leakN = leaks
+		}
+		w.define(g, n.Dst, task)
+		id = n.Next
+	}
+	return true
+}
+
+// tasks checks one function with correct types.
+func (c *Check) tasks(g const *Graph, f u32) bool {
+	w := &c.lin
+	w.listN = 0
+	w.undoN = 0
+	w.keptN = 0
+	w.leakN = 0
+	w.clock = 0
+	w.full = false
+	for v := u32(1); v < g.ValueCount; v++ { if g.Values[v].Func == f { w.loan[v] = loanOf{}; w.used[v] = false; w.task[v] = 0; w.order[v] = 0 } }
+	return c.tasksIn(g, g.Funcs[f].Body, loopState{}, MaxDepth)
+}

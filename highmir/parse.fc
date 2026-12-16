@@ -209,9 +209,45 @@ func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
 		if !p.want(t, '>', "expected -> before the result type") { return 0, false }
 		r, okR := p.plain(t)
 		if !okR { return 0, false }
-		return g.Fn(ps[:n], r), true
+		var excl u32 = 0
+		if p.isWord(t, "without") {
+			p.next(t)
+			e, okE := p.effects(t)
+			if !okE { return 0, false }
+			excl = e
+		}
+		return g.FnWithout(ps[:n], r, excl), true
+	}
+	if p.isWord(t, "region") { p.next(t); return g.Of(TKRegion, 0, 0), true }
+	for k := TKBuf; k <= TKQueue; k++ {
+		for flag := u32(0); flag < 2; flag++ {
+			if (flag == 1 && k != TKBuf) || !p.isWord(t, tokenTypeName(k, flag)) { continue }
+			p.next(t)
+			if !p.want(t, '(', "expected ( before the region or the prompt") { return 0, false }
+			v, ok := p.value(t)
+			if !ok || !p.want(t, ')', "expected ) after the region or the prompt") { return 0, false }
+			return g.Of(k, v, flag), true
+		}
 	}
 	return p.scalar(t)
+}
+
+// effects parses [A, B, ...] in the order of EffectName.
+func (p *Parser) effects(t const []byte) (u32, bool) {
+	if !p.want(t, '[', "expected [ before the effects") { return 0, false }
+	var set u32 = 0
+	var from u32 = 0
+	for at := u32(0); at <= EffCount && !p.isPunct(']'); at++ {
+		if at > 0 && !p.want(t, ',', "expected , between effects") { return 0, false }
+		found := false
+		for i := from; i < EffCount && !found; i++ {
+			if p.isWord(t, EffectName(i)) { set |= u32(1) << i; from = i + 1; found = true }
+		}
+		if !found { return 0, p.fail("expected an effect, in their fixed order") }
+		p.next(t)
+	}
+	p.next(t)
+	return set, true
 }
 
 func (p *Parser) plain(t const []byte) (u32, bool) {
@@ -346,6 +382,123 @@ func (p *Parser) loop(g *Graph, t const []byte, r u32, ty u32, depth u32) bool d
 	return p.want(t, '{', "expected { before the loop body") && p.region(g, t, g.Then(node), depth-1)
 }
 
+func (p *Parser) times(t const []byte) (u32, bool) {
+	if !p.isWord(t, "x") { return 0, p.fail("expected x before the number") }
+	p.next(t)
+	return p.number(t)
+}
+
+// fresh checks that the next value is new.
+func (p *Parser) fresh(t const []byte) bool {
+	if p.tok.kind != tkVal || p.tok.num != p.count { return p.fail("values must be numbered in the order of their definition") }
+	p.next(t)
+	return true
+}
+
+// task parses the operations of stage A6. `ty` is TNone for a statement.
+func (p *Parser) task(g *Graph, t const []byte, r u32, op u8, ty u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return p.fail("regions are nested too deep") }
+	p.next(t)
+	n := Node{Op: op}
+	if op == NHost {
+		found := false
+		for i := u32(0); i < EffCount && !found; i++ { if p.isWord(t, EffectName(i)) { n.Mode = u8(i); found = true } }
+		if !found { return p.fail("expected the effect of the host operation") }
+		p.next(t)
+		k, ok := p.number(t)
+		if !ok || !p.want(t, ',', "expected , before the argument") { return false }
+		a, okA := p.value(t)
+		if !okA { return false }
+		n.Imm = k
+		n.A = a
+		return p.bind(g.value(g.add(r, n, ty)))
+	}
+	if op != NRegion {
+		a, ok := p.value(t)
+		if !ok { return false }
+		n.A = a
+	}
+	if op == NPrompt || op == NRegionBuf || op == NQueue {
+		k, ok := p.times(t)
+		if !ok { return false }
+		n.Imm = k
+	}
+	if hasBody(op) {
+		var tokenTy u32 = TU8
+		if op == NRegion { tokenTy = g.Of(TKRegion, 0, 0) }
+		if op == NPrompt {
+			tokenTy = g.Of(TKPrompt, n.A, 0)
+			if !p.isWord(t, "as") { return p.fail("expected as before the name of the prompt") }
+			p.next(t)
+		}
+		if op == NCase {
+			if !p.isWord(t, "done") { return p.fail("expected done") }
+			p.next(t)
+		}
+		n.Then = g.newRegion(g.Regions[r].Func)
+		node := g.add(r, n, ty)
+		if node == 0 { return p.fail("a graph table is full") }
+		// The number of the token comes after the number of the result.
+		if ty != TNone && !p.bind(g.Result(node)) { return false }
+		if !p.fresh(t) { return false }
+		g.Nodes[node].Token = g.newValue(g.Regions[r].Func, tokenTy)
+		if !p.bind(g.Nodes[node].Token) { return false }
+		if !p.want(t, '{', "expected { before the body") || !p.region(g, t, n.Then, depth-1) { return false }
+		if op != NCase { return true }
+		if !p.isWord(t, "else") { return p.fail("expected else") }
+		p.next(t)
+		if !p.fresh(t) { return false }
+		f := g.Regions[r].Func
+		var pair [2]u32
+		pair[0] = g.newValue(f, TU8)
+		if !p.bind(pair[0]) || !p.want(t, ',', "expected , before the task") || !p.fresh(t) { return false }
+		pair[1] = g.newValue(f, g.Of(TKCont, g.Types[g.TypeOf(n.A)].Pred, 0))
+		if !p.bind(pair[1]) { return false }
+		g.Nodes[node].ArgStart = g.withArgs(pair[:])
+		g.Nodes[node].Else = g.newRegion(f)
+		return p.want(t, '{', "expected { before the body") && p.region(g, t, g.Nodes[node].Else, depth-1)
+	}
+	if op == NStart || op == NDefer {
+		if !p.want(t, ',', "expected , before the function") { return false }
+		if p.tok.kind != tkFunc || p.tok.a == p.tok.b { return p.fail("expected a function name, for example @f") }
+		na := p.tok.a
+		nb := p.tok.b
+		p.next(t)
+		if !p.want(t, '(', "expected ( after the function name") { return false }
+		var vs [64]u32
+		k, ok := p.values(t, vs[:], ')')
+		if !ok { return false }
+		if op == NDefer {
+			if k != 1 { return p.fail("a deferred function has one argument") }
+			n.B = vs[0]
+		} else {
+			n.ArgStart = g.withArgs(vs[:k])
+			n.ArgCount = u32(k)
+		}
+		id := g.add(r, n, ty)
+		if usize(p.callN) >= 4096 || id == 0 { return p.fail("too many calls") }
+		p.callNode[p.callN] = id
+		p.callA[p.callN] = na
+		p.callB[p.callN] = nb
+		p.callN++
+		return ty == TNone || p.bind(g.value(id))
+	}
+	if op == NSuspend || op == NResume || op == NDispose || op == NPut {
+		if !p.want(t, ',', "expected , between operands") { return false }
+		b, ok := p.value(t)
+		if !ok { return false }
+		n.B = b
+	}
+	if op == NResume {
+		if !p.want(t, ',', "expected , before the value") { return false }
+		c, ok := p.value(t)
+		if !ok { return false }
+		n.C = c
+	}
+	v := g.value(g.add(r, n, ty))
+	return ty == TNone || p.bind(v)
+}
+
 func (p *Parser) binary(t const []byte) (u32, u32, bool) {
 	a, okA := p.value(t)
 	if !okA || !p.want(t, ',', "expected , between operands") { return 0, 0, false }
@@ -377,6 +530,11 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		return p.want(t, '{', "expected { after else") && p.region(g, t, g.Else(node), depth-1)
 	}
 	if p.isWord(t, "loop") { return p.loop(g, t, r, ty, depth-1) }
+	for op := NRegion; op <= NHost; op++ {
+		if !p.isWord(t, OpName(op)) { continue }
+		if (op == NDefer || op == NDispose || op == NPut) != (ty == TNone) && !hasBody(op) { return p.fail("the operation needs a result, or has none") }
+		return p.task(g, t, r, op, ty, depth-1)
+	}
 	if ty == TNone {
 		if p.isWord(t, "next") {
 			p.next(t)
@@ -585,6 +743,12 @@ func (p *Parser) function(g *Graph, t const []byte) bool {
 	rt, okR := p.ty(g, t)
 	if !okR { return false }
 	g.SetResult(f, rt)
+	if p.isWord(t, "effects") {
+		p.next(t)
+		e, okE := p.effects(t)
+		if !okE { return false }
+		g.SetEffects(f, e)
+	}
 	return p.want(t, '{', "expected { before the function body") && p.region(g, t, g.Body(f), MaxDepth*2)
 }
 
@@ -606,5 +770,6 @@ func Parse(text const []byte, g *Graph, p *Parser) bool {
 		g.Nodes[p.callNode[i]].Callee = f
 	}
 	if g.Full { return p.fail("a graph table is full") }
+	g.InferEffects()
 	return true
 }

@@ -41,6 +41,17 @@ const (
 	TKFn      u8 = 6 // function value: result Elem, Len parameter types at Args[Pred..]
 	TKRel     u8 = 7 // finite relation with Len columns
 
+	// Types of stage A6. Pred is a token: the ValueID of a region or a prompt. A token is
+	// different from every other token, so a value of one prompt has no type of another.
+	TKRegion  u8 = 8  // the right to use a region
+	TKBuf     u8 = 9  // buffer in region Pred; Len = 1: only for reading
+	TKPrompt  u8 = 10 // prompt in region Pred
+	TKSusp    u8 = 11 // the right to suspend the current task; region Pred
+	TKStep    u8 = 12 // result of start or resume in prompt Pred; must be used once
+	TKCont    u8 = 13 // suspended task of prompt Pred; must be used once
+	TKQueue   u8 = 14 // queue of suspended tasks of prompt Pred
+	tkFnWithout u8 = 64 // only in canonical bytes: TKFn with excluded effects
+
 	// Predicate nodes
 	PSelf  u8 = 1 // the refined value
 	PValue u8 = 2 // a parameter or a value that is visible where the type is used (A = ValueID)
@@ -101,6 +112,25 @@ const (
 	// ArgCount input relations and then the arities of the Imm derived relations.
 	NDatalog u8 = 34
 
+	// Regions, tasks and effects (stage A6). Token is a value that the node defines for its
+	// body, Args[ArgStart..] of NCase are the values of its second region.
+	NRegion    u8 = 35 // Dst = yield of Then; Token = the region
+	NRegionBuf u8 = 36 // Dst = new buffer of Imm bytes in region A
+	NDefer     u8 = 37 // at the end of region A call Callee(B), the last one first
+	NPrompt    u8 = 38 // Dst = yield of Then; Token = a prompt in region A for up to Imm live tasks
+	NStart     u8 = 39 // Dst = step: run Callee(region, right, Args...) until it suspends or ends
+	NSuspend   u8 = 40 // give B to the owner of the prompt; Dst = value of the next resume
+	NCase      u8 = 41 // step A: done -> Then with Token = its result; else Else(request, task)
+	NResume    u8 = 42 // Dst = step: continue task B of prompt A with value C
+	NDispose   u8 = 43 // end task B of prompt A: release its regions, the innermost first
+	NLive      u8 = 44 // Dst = number of live tasks of prompt A
+	NQueue     u8 = 45 // Dst = empty queue for Imm tasks of prompt A
+	NPut       u8 = 46 // append task B to queue A; a full queue traps
+	NTake      u8 = 47 // Dst = first task of queue A; an empty queue traps
+	NCount     u8 = 48 // Dst = number of tasks in queue A
+	NHost      u8 = 49 // Dst = host operation Imm(A) with effect bit Mode
+
+	MaxTasks     u32   = 255
 	MaxRules     usize = 1024
 	MaxAtoms     usize = 4096
 	MaxArity     u32   = 4
@@ -124,6 +154,7 @@ type Type struct {
 	Elem u32 // array element or refined base
 	Len  u32
 	Pred u32
+	Excl u32 // TKFn: effects that its functions do not have
 }
 
 type Pred struct {
@@ -154,6 +185,8 @@ type Node struct {
 	Rules    u32 // NDatalog: first rule and number of rules
 	RuleCnt  u32
 	Out      u32
+	Token    u32
+	In       u32 // region of the node
 	Next     u32 // next node of the region, 0 = last
 }
 
@@ -188,6 +221,8 @@ type Func struct {
 	ParamCount u32 // the parameters are the values with Local 0..ParamCount-1
 	FirstParam u32
 	ValCount   u32
+	Effects    u32 // see effect.fc
+	Stated     bool
 }
 
 // Graph holds one module. Index 0 of every table except Funcs is reserved.
@@ -276,12 +311,15 @@ func (g *Graph) Rel(arity u32) u32 {
 
 // Fn returns a function type. Refined types are replaced by their base: the callee checks
 // its own refinements.
-func (g *Graph) Fn(params const []u32, result u32) u32 {
+func (g *Graph) Fn(params const []u32, result u32) u32 { return g.FnWithout(params, result, 0) }
+
+// FnWithout is a function type that excludes effects.
+func (g *Graph) FnWithout(params const []u32, result u32, excl u32) u32 {
 	start := g.ArgCount
 	if usize(start)+len(params) > MaxArgs { g.Full = true; return TNone }
 	for i := usize(0); i < len(params); i++ { g.Args[start+u32(i)] = g.Erase(params[i]) }
 	g.ArgCount += u32(len(params))
-	return g.addType(Type{Kind: TKFn, Elem: g.Erase(result), Len: u32(len(params)), Pred: start})
+	return g.addType(Type{Kind: TKFn, Elem: g.Erase(result), Len: u32(len(params)), Pred: start, Excl: excl})
 }
 
 // SameRep compares the representation of two types.
@@ -293,6 +331,7 @@ func (g const *Graph) SameRep(a u32, b u32) bool {
 	y := g.Types[b]
 	if x.Kind != y.Kind || x.Len != y.Len { return false }
 	if x.Kind == TKRel { return true }
+	if x.Kind >= TKRegion { return x.Pred == y.Pred }
 	if x.Kind != TKFn || x.Elem != y.Elem { return false }
 	for i := u32(0); i < x.Len; i++ {
 		if g.Args[x.Pred+i] != g.Args[y.Pred+i] { return false }
@@ -392,6 +431,7 @@ func (g *Graph) add(r u32, n Node, ty u32) u32 {
 		n.Dst = g.newValue(g.Regions[r].Func, ty)
 		if n.Dst == 0 { return 0 }
 	}
+	n.In = r
 	id := g.NodeCount
 	g.NodeCount++
 	g.Nodes[id] = n
@@ -526,3 +566,64 @@ func (g *Graph) CallIndirect(r u32, fn u32, args const []u32) u32 {
 	start := g.withArgs(args)
 	return g.value(g.add(r, Node{Op: NCallInd, A: fn, ArgStart: start, ArgCount: u32(len(args))}, ty))
 }
+
+// Of returns the type of `kind` for a token. `flag` is 1 for a buffer that is only read.
+func (g *Graph) Of(kind u8, token u32, flag u32) u32 {
+	for i := u32(4); i < g.TypeCount; i++ {
+		if g.Types[i].Kind == kind && g.Types[i].Pred == token && g.Types[i].Len == flag { return i }
+	}
+	return g.addType(Type{Kind: kind, Pred: token, Len: flag})
+}
+
+// body adds node `n` with a region and a token of type `tokenTy`.
+func (g *Graph) body(r u32, n Node, ty u32, tokenTy u32) u32 {
+	if r >= g.RegionCount { g.Full = true; return 0 }
+	f := g.Regions[r].Func
+	n.Then = g.newRegion(f)
+	node := g.add(r, n, ty)
+	if node == 0 { return 0 }
+	g.Nodes[node].Token = g.newValue(f, tokenTy)
+	return node
+}
+
+func (g const *Graph) Token(node u32) u32 { return g.Nodes[node].Token }
+
+// Region opens a region around Then(node). Prompt does the same for a prompt.
+func (g *Graph) Region(r u32, ty u32) u32 { return g.body(r, Node{Op: NRegion}, ty, g.Of(TKRegion, 0, 0)) }
+func (g *Graph) Prompt(r u32, region u32, tasks u32, ty u32) u32 { return g.body(r, Node{Op: NPrompt, A: region, Imm: tasks}, ty, g.Of(TKPrompt, region, 0)) }
+func (g *Graph) RegionBuf(r u32, region u32, bytes u32) u32 { return g.value(g.add(r, Node{Op: NRegionBuf, A: region, Imm: bytes}, g.Of(TKBuf, region, 0))) }
+func (g *Graph) Defer(r u32, region u32, callee u32, v u32) { _ = g.add(r, Node{Op: NDefer, A: region, Callee: callee, B: v}, TNone) }
+
+func (g *Graph) Start(r u32, prompt u32, callee u32, args const []u32) u32 {
+	start := g.withArgs(args)
+	return g.value(g.add(r, Node{Op: NStart, A: prompt, Callee: callee, ArgStart: start, ArgCount: u32(len(args))}, g.Of(TKStep, prompt, 0)))
+}
+
+func (g *Graph) Suspend(r u32, right u32, req u32) u32 { return g.value(g.add(r, Node{Op: NSuspend, A: right, B: req}, TU8)) }
+
+// Case takes a step apart. Token(node) is the result of a finished task; Request and Task are
+// the values of the other region.
+func (g *Graph) Case(r u32, step u32, ty u32) u32 {
+	prompt := g.Types[g.TypeOf(step)].Pred
+	node := g.body(r, Node{Op: NCase, A: step}, ty, TU8)
+	if node == 0 { return 0 }
+	f := g.Regions[r].Func
+	g.Nodes[node].Else = g.newRegion(f)
+	pair := [2]u32{g.newValue(f, TU8), g.newValue(f, g.Of(TKCont, prompt, 0))}
+	g.Nodes[node].ArgStart = g.withArgs(pair[:])
+	return node
+}
+
+func (g const *Graph) Request(node u32) u32 { return g.Args[g.Nodes[node].ArgStart] }
+func (g const *Graph) Task(node u32) u32 { return g.Args[g.Nodes[node].ArgStart+1] }
+func (g *Graph) Resume(r u32, prompt u32, task u32, v u32) u32 { return g.value(g.add(r, Node{Op: NResume, A: prompt, B: task, C: v}, g.Of(TKStep, prompt, 0))) }
+func (g *Graph) Dispose(r u32, prompt u32, task u32) { _ = g.add(r, Node{Op: NDispose, A: prompt, B: task}, TNone) }
+func (g *Graph) Live(r u32, prompt u32) u32 { return g.value(g.add(r, Node{Op: NLive, A: prompt}, TU8)) }
+func (g *Graph) Queue(r u32, prompt u32, tasks u32) u32 { return g.value(g.add(r, Node{Op: NQueue, A: prompt, Imm: tasks}, g.Of(TKQueue, prompt, 0))) }
+func (g *Graph) Put(r u32, queue u32, task u32) { _ = g.add(r, Node{Op: NPut, A: queue, B: task}, TNone) }
+func (g *Graph) Take(r u32, queue u32) u32 { return g.value(g.add(r, Node{Op: NTake, A: queue}, g.Of(TKCont, g.Types[g.TypeOf(queue)].Pred, 0))) }
+func (g *Graph) Count(r u32, queue u32) u32 { return g.value(g.add(r, Node{Op: NCount, A: queue}, TU8)) }
+func (g *Graph) Host(r u32, kind u8, port u32, v u32) u32 { return g.value(g.add(r, Node{Op: NHost, Mode: kind, Imm: port, A: v}, TU8)) }
+
+// hasBody: the node has one region that runs in line, with a token.
+func hasBody(op u8) bool { return op == NRegion || op == NPrompt || op == NCase }

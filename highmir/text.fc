@@ -74,6 +74,21 @@ func OpName(op u8) string {
 	if op == NNext { return "next" }
 	if op == NBreak { return "break" }
 	if op == NDatalog { return "datalog" }
+	if op == NRegion { return "region" }
+	if op == NRegionBuf { return "region_buf" }
+	if op == NDefer { return "defer" }
+	if op == NPrompt { return "prompt" }
+	if op == NStart { return "start" }
+	if op == NSuspend { return "suspend" }
+	if op == NCase { return "case" }
+	if op == NResume { return "resume" }
+	if op == NDispose { return "dispose" }
+	if op == NLive { return "live" }
+	if op == NQueue { return "queue" }
+	if op == NPut { return "put" }
+	if op == NTake { return "take" }
+	if op == NCount { return "count" }
+	if op == NHost { return "host" }
 	return "unknown"
 }
 
@@ -106,6 +121,13 @@ func (nb *Numbering) region(g const *Graph, r u32, depth u32) decreases(depth) {
 		} else if n.Op == NLoop {
 			for k := u32(0); k < n.ArgCount; k++ { nb.Num[g.Args[n.ArgStart+n.ArgCount+k]] = nb.next; nb.next++ }
 			nb.region(g, n.Then, depth-1)
+		} else if hasBody(n.Op) {
+			if n.Token != 0 { nb.Num[n.Token] = nb.next; nb.next++ }
+			nb.region(g, n.Then, depth-1)
+			if n.Op == NCase {
+				for k := u32(0); k < 2; k++ { nb.Num[g.Args[n.ArgStart+k]] = nb.next; nb.next++ }
+				nb.region(g, n.Else, depth-1)
+			}
 		}
 		id = n.Next
 	}
@@ -226,6 +248,15 @@ func (p *Printer) ty(g const *Graph, out []byte, t u32) {
 		}
 		p.str(out, ") -> ")
 		p.base(out, g.Types[t].Elem)
+		if g.Types[t].Excl != 0 { p.str(out, " without "); p.effects(out, g.Types[t].Excl) }
+		return
+	}
+	if k == TKRegion { p.str(out, "region"); return }
+	if k >= TKBuf {
+		p.str(out, tokenTypeName(k, g.Types[t].Len))
+		p.str(out, "(")
+		p.val(out, g.Types[t].Pred)
+		p.str(out, ")")
 		return
 	}
 	if k == TKU8 { p.str(out, "u8") } else if k == TKBool { p.str(out, "bool") } else if k == TKArray {
@@ -238,6 +269,76 @@ func (p *Printer) ty(g const *Graph, out []byte, t u32) {
 		if g.Types[t].Elem == TBool { p.str(out, "bool") } else { p.str(out, "u8") }
 		p.str(out, " | ")
 		p.pred(g, out, g.Types[t].Pred, MaxDepth)
+		p.str(out, "}")
+	}
+}
+
+func tokenTypeName(kind u8, flag u32) string {
+	if kind == TKBuf && flag != 0 { return "view" }
+	if kind == TKBuf { return "buf" }
+	if kind == TKPrompt { return "prompt" }
+	if kind == TKSusp { return "susp" }
+	if kind == TKStep { return "step" }
+	if kind == TKCont { return "cont" }
+	return "queue"
+}
+
+func (p *Printer) effects(out []byte, set u32) {
+	p.str(out, "[")
+	first := true
+	for i := u32(0); i < EffCount; i++ {
+		if (set & (u32(1) << i)) == 0 { continue }
+		if !first { p.str(out, ", ") }
+		p.str(out, EffectName(i))
+		first = false
+	}
+	p.str(out, "]")
+}
+
+// task prints the operations of stage A6.
+func (p *Printer) task(g const *Graph, out []byte, n const *Node, level u32, depth u32) decreases(depth) {
+	if depth == 0 { p.full = true; return }
+	op := n.Op
+	if op == NHost {
+		p.str(out, " ")
+		p.str(out, EffectName(u32(n.Mode)))
+		p.str(out, " ")
+		p.num(out, n.Imm)
+		p.str(out, ", ")
+		p.val(out, n.A)
+		return
+	}
+	if op == NRegion {
+		p.str(out, " ")
+		p.val(out, n.Token)
+	} else {
+		p.str(out, " ")
+		p.val(out, n.A)
+	}
+	if op == NPrompt || op == NRegionBuf || op == NQueue { p.str(out, " x "); p.num(out, n.Imm) }
+	if op == NStart || op == NDefer {
+		p.str(out, ", @")
+		if p.pos+len(g.Name(n.Callee)) <= len(out) { ir.BufAppendBytes(out, &p.pos, g.Name(n.Callee)) } else { p.full = true }
+		p.str(out, "(")
+		if op == NDefer { p.val(out, n.B) } else { p.list(g, out, n.ArgStart, n.ArgCount) }
+		p.str(out, ")")
+	} else {
+		if n.B != 0 { p.str(out, ", "); p.val(out, n.B) }
+		if n.C != 0 { p.str(out, ", "); p.val(out, n.C) }
+	}
+	if !hasBody(op) { return }
+	if op == NPrompt { p.str(out, " as "); p.val(out, n.Token) }
+	if op == NCase { p.str(out, " done "); p.val(out, n.Token) }
+	p.str(out, " {\n")
+	p.region(g, out, n.Then, level+1, depth-1)
+	p.indent(out, level)
+	p.str(out, "}")
+	if op == NCase {
+		p.str(out, " else ")
+		p.list(g, out, n.ArgStart, 2)
+		p.str(out, " {\n")
+		p.region(g, out, n.Else, level+1, depth-1)
+		p.indent(out, level)
 		p.str(out, "}")
 	}
 }
@@ -335,6 +436,8 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			p.region(g, out, n.Else, level+1, depth-1)
 			p.indent(out, level)
 			p.str(out, "}")
+		} else if op >= NRegion {
+			p.task(g, out, &n, level, depth-1)
 		} else {
 			if n.Mode == ModeWrap { p.str(out, ".wrap") } else if n.Mode == ModeTrap { p.str(out, ".trap") }
 			if n.A != 0 { p.str(out, " "); p.val(out, n.A) }
@@ -363,6 +466,7 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 		}
 		p.str(out, ") -> ")
 		p.ty(g, out, g.Funcs[f].Result)
+		if g.Funcs[f].Effects != 0 { p.str(out, " effects "); p.effects(out, g.Funcs[f].Effects) }
 		p.str(out, " {\n")
 		p.region(g, out, g.Funcs[f].Body, 1, MaxDepth)
 		p.str(out, "}\n")
@@ -399,12 +503,13 @@ func (c *Comparer) sameType(a const *Graph, b const *Graph, x u32, y u32) bool {
 	if k == TKArray { return a.Types[x].Len == b.Types[y].Len && a.Types[x].Elem == b.Types[y].Elem }
 	if k == TKRel { return a.Types[x].Len == b.Types[y].Len }
 	if k == TKFn {
-		if a.Types[x].Len != b.Types[y].Len || a.Types[x].Elem != b.Types[y].Elem { return false }
+		if a.Types[x].Len != b.Types[y].Len || a.Types[x].Elem != b.Types[y].Elem || a.Types[x].Excl != b.Types[y].Excl { return false }
 		for i := u32(0); i < a.Types[x].Len; i++ {
 			if a.Args[a.Types[x].Pred+i] != b.Args[b.Types[y].Pred+i] { return false }
 		}
 		return true
 	}
+	if k >= TKBuf { return a.Types[x].Len == b.Types[y].Len && c.sameVal(a.Types[x].Pred, b.Types[y].Pred) }
 	if k == TKRefined { return a.Types[x].Elem == b.Types[y].Elem && c.samePred(a, b, a.Types[x].Pred, b.Types[y].Pred, MaxDepth) }
 	return true
 }
@@ -457,6 +562,10 @@ func (c *Comparer) sameRegion(a const *Graph, b const *Graph, r u32, s u32, dept
 			}
 			if !c.sameRegion(a, b, n.Then, o.Then, depth-1) { return false }
 		}
+		if hasBody(n.Op) {
+			if !c.sameVal(n.Token, o.Token) || !c.sameType(a, b, a.TypeOf(n.Token), b.TypeOf(o.Token)) || !c.sameRegion(a, b, n.Then, o.Then, depth-1) { return false }
+			if n.Op == NCase && (!c.sameVal(a.Args[n.ArgStart], b.Args[o.ArgStart]) || !c.sameVal(a.Args[n.ArgStart+1], b.Args[o.ArgStart+1]) || !c.sameRegion(a, b, n.Else, o.Else, depth-1)) { return false }
+		}
 		if n.Op == NDatalog && !sameRules(a, b, &n, &o) { return false }
 		if n.Op == NIf && (!c.sameRegion(a, b, n.Then, o.Then, depth-1) || !c.sameRegion(a, b, n.Else, o.Else, depth-1)) { return false }
 		x = n.Next
@@ -476,7 +585,7 @@ func Equal(a const *Graph, b const *Graph, c *Comparer) bool {
 		for k := u32(0); k < a.Funcs[f].ParamCount; k++ {
 			if !c.sameType(a, b, a.TypeOf(a.Param(f, k)), b.TypeOf(b.Param(f, k))) { return false }
 		}
-		if !c.sameType(a, b, a.Funcs[f].Result, b.Funcs[f].Result) { return false }
+		if a.Funcs[f].Effects != b.Funcs[f].Effects || !c.sameType(a, b, a.Funcs[f].Result, b.Funcs[f].Result) { return false }
 		if !c.sameRegion(a, b, a.Funcs[f].Body, b.Funcs[f].Body, MaxDepth) { return false }
 	}
 	return true

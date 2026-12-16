@@ -54,6 +54,8 @@ type Lowering struct {
 	// Bytes of OpAlloca for each function: objects and local arrays, and other slots.
 	FrameObjects [MaxFuncs]u32
 	FrameSlots   [MaxFuncs]u32
+	StackBytes   u32 // stack of one task, 0 = 4096
+	Tasks        taskWork
 }
 
 // frameSlot is storage in a caller for planned site `site` at call `node`.
@@ -65,7 +67,7 @@ type frameSlot struct {
 
 func lowType(g const *Graph, ty u32) u32 {
 	if g.Erase(ty) == TBool { return ir.TyBool }
-	if g.KindOf(ty) == TKRef || g.KindOf(ty) == TKFn { return ir.TyI64 }
+	if g.KindOf(ty) == TKRef || g.KindOf(ty) == TKFn || g.KindOf(ty) >= TKRegion { return ir.TyI64 }
 	return ir.TyU8
 }
 
@@ -178,7 +180,14 @@ func (lw *Lowering) slots(g const *Graph, m *ir.Module, pl const *Plan, r u32, d
 		} else if n.Op == NLoop {
 			if n.Dst != 0 { lw.newSlot(g, m, n.Dst) }
 			for k := u32(0); k < n.ArgCount; k++ { lw.newSlot(g, m, g.Args[n.ArgStart+n.ArgCount+k]) }
+			outer := lw.Tasks.loop
+			lw.Tasks.loop = id
 			if !lw.slots(g, m, pl, n.Then, depth-1) { return false }
+			lw.Tasks.loop = outer
+		} else if n.Op >= NRegion {
+			if !lw.taskSlots(g, m, &n, id) { return false }
+			if hasBody(n.Op) && !lw.slots(g, m, pl, n.Then, depth-1) { return false }
+			if n.Op == NCase && !lw.slots(g, m, pl, n.Else, depth-1) { return false }
 		} else if n.Op == NCallInd {
 			if pl.Active { lw.newSlot(g, m, n.Dst) }
 		} else if n.Op == NAlloc {
@@ -304,8 +313,9 @@ func (lw *Lowering) events(m *ir.Module, head u32) {
 
 // memory translates operations on objects, cells and function values.
 func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const *Node, id u32) (u32, bool) {
-	if !pl.Active { return 0, false }
 	op := n.Op
+	// A buffer of a region needs no plan.
+	if !pl.Active && g.KindOf(g.TypeOf(n.A)) != TKBuf { return 0, false }
 	a := lw.low[n.A]
 	b := lw.at(m)
 	if op == NNil { return b.num(m, 0), true }
@@ -403,11 +413,13 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			if out != 0 { lw.save(g, m, out, a) }
 			return true
 		} else if op == NRet {
+			lw.unwind(g, m, 0, false)
 			lw.enter(g, m, g.Funcs[f].Result, a, "refined function result")
 			if lw.token != 0 { _ = lw.emit(m, ir.Inst{Op: ir.OpRegionExit, A: lw.token}, ir.TyVoid) }
 			m.EmitRet(lw.block, a)
 			return true
 		} else if op == NBreak {
+			lw.unwind(g, m, lw.Tasks.atLoop[level], false)
 			lb := lw.loops[level]
 			if d := g.Nodes[lb.node].Dst; d != 0 {
 				lw.enter(g, m, g.TypeOf(d), a, "refined result of a loop")
@@ -416,6 +428,7 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			lw.jump(m, lb.exit)
 			return true
 		} else if op == NNext {
+			lw.unwind(g, m, lw.Tasks.atLoop[level], false)
 			lb := lw.loops[level]
 			l := g.Nodes[lb.node]
 			// The predicates speak about the new values, so the old ones are put back after.
@@ -467,12 +480,13 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			v = a
 		} else if op == NCall {
 			v = lw.call(g, m, pl, &n, id, n.Callee)
+			if canSuspend(g, n.Callee) { lw.cancelled(g, m, f) }
 		} else if op == NAlloc {
 			v = lw.slot[n.Dst]
 			_ = lw.emit(m, ir.Inst{Op: ir.OpZeroInit, A: v, B: g.Types[g.TypeOf(n.Dst)].Len}, ir.TyVoid)
-		} else if op == NRead && g.TypeOf(n.A) != TRef {
+		} else if op == NRead && g.KindOf(g.TypeOf(n.A)) == TKArray {
 			v = lw.emit(m, ir.Inst{Op: ir.OpLoad, A: lw.elemAddr(g, m, &n)}, lowType(g, g.TypeOf(n.Dst)))
-		} else if op == NWrite && g.TypeOf(n.A) != TRef {
+		} else if op == NWrite && g.KindOf(g.TypeOf(n.A)) == TKArray {
 			addr := lw.elemAddr(g, m, &n)
 			_ = lw.emit(m, ir.Inst{Op: ir.OpStore, TypeID: lowType(g, g.TypeOf(n.C)), A: addr, B: lw.low[n.C]}, ir.TyVoid)
 		} else if op == NIf {
@@ -516,10 +530,20 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 				c := g.Args[n.ArgStart+n.ArgCount+k]
 				lw.low[c] = lw.restore(g, m, c)
 			}
+			lw.Tasks.atLoop[level+1] = lw.Tasks.openedN
 			lw.loops[level+1] = loopBlocks{node: id, header: header, exit: exit}
 			if !lw.region(g, m, pl, f, n.Then, 0, level+1, depth-1) { return false }
 			lw.block = exit
 			if n.Dst != 0 { v = lw.restore(g, m, n.Dst) }
+		} else if hasBody(op) {
+			x, ends, ok := lw.inlineBody(g, m, pl, f, &n, id, level, depth-1)
+			if !ok { return false }
+			if ends { return true }
+			v = x
+		} else if op >= NRegion {
+			x, ok := lw.taskNode(g, m, f, &n, id)
+			if !ok { return false }
+			v = x
 		} else if op == NCallInd && pl.Active {
 			x, ok := lw.indirect(g, m, pl, f, &n, id)
 			if !ok { return false }
@@ -555,6 +579,8 @@ func LowerPlanned(g const *Graph, pl const *Plan, m *ir.Module, lw *Lowering, na
 	lw.low[0] = 0
 	m.Reset(name, ir.LayoutX64())
 	if !Validate(g, &lw.Check) { return false }
+	lw.Tasks.Used = lw.usesTasks(g)
+	if lw.Tasks.Used && pl.Active { lw.Error = "a memory plan and tasks in one graph have no translation yet"; return false }
 	// Every function gets its FuncID first, so that calls can refer to later functions.
 	for f := u32(0); f < g.FuncCount; f++ {
 		fn := g.Funcs[f]
@@ -568,7 +594,7 @@ func LowerPlanned(g const *Graph, pl const *Plan, m *ir.Module, lw *Lowering, na
 		for k := u32(0); k <= fn.ParamCount; k++ {
 			ty := fn.Result
 			if k < fn.ParamCount { ty = g.TypeOf(g.Param(f, k)) }
-			simple := g.Erase(ty) == TU8 || g.Erase(ty) == TBool
+			simple := g.Erase(ty) == TU8 || g.Erase(ty) == TBool || g.KindOf(ty) >= TKRegion
 			if !simple && (!pl.Active || (g.KindOf(ty) != TKRef && g.KindOf(ty) != TKFn)) { lw.Error = "only u8 and bool parameters and results have a translation without a plan"; return false }
 		}
 		for k := u32(0); k < fn.ParamCount; k++ { ptys[k] = lowType(g, g.TypeOf(g.Param(f, k))) }
@@ -592,11 +618,15 @@ func LowerPlanned(g const *Graph, pl const *Plan, m *ir.Module, lw *Lowering, na
 		}
 		m.RegionInitBytes = (pl.ArenaBytes + 4095) & ^u32(4095)
 	}
+	if lw.Tasks.Used && !lw.prepareTasks(g, m) { return false }
 	for f := u32(0); f < g.FuncCount; f++ {
 		fn := g.Funcs[f]
 		lw.fid = f
 		lw.token = 0
 		lw.extraN = 0
+		lw.Tasks.openedN = 0
+		lw.Tasks.deferN = 0
+		lw.Tasks.loop = 0
 		lw.block = m.AddBlock(f, ir.HintNone)
 		if pl.Active && pl.Skip[f] {
 			_ = lw.emit(m, ir.Inst{Op: ir.OpUnreachable}, ir.TyVoid)

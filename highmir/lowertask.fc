@@ -1,0 +1,498 @@
+// Lowering of regions and tasks (`highmir/lowertask.fc`), stage A6.
+//
+// A task runs on its own stack with the fiber instructions OpContStart, OpContYield and
+// OpContResume. All memory is static; nothing is allocated while the program runs:
+//   prompt       -> frame: live tasks, newest task
+//   queue        -> frame: first place, number of tasks, places
+//   region_buf   -> frame of its function, in the object format of plan.fc
+//   task         -> one place in the global fmir.tasks: header, then stack
+// The number of places is the limit of the prompt times the number of tasks that can run the
+// prompt at the same time.
+//
+// Task header: +0 fiber state (80 bytes; +24 is 0 when it is done, +32 the request), +80
+// result, +88 cancelled, +96 next older task, +104 prompt, +112 in use, +120 arguments.
+//
+// dispose sets `cancelled` and continues the task. Behind each suspend, and behind each call
+// of a function that can suspend, the code looks at the flag. If it is set, the function
+// leaves its regions from the inside to the outside and returns. So cleanup has one form for
+// all exits, and no table is needed at run time.
+package highmir pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	TaskHeader  u32 = 192
+	taskArgs    u32 = 8
+	PortBytes   u32 = 1024
+	maxRunning  u32 = 4096
+)
+
+// opened is a region or a prompt around the current node.
+type openedAt struct {
+	node u32
+	low  u32 // address of the prompt
+}
+
+type deferAt struct {
+	token u32
+	node  u32
+	flag  u32 // slots
+	arg   u32
+}
+
+type taskWork struct {
+	Used    bool // the graph has regions or tasks
+	Active  [MaxFuncs]u32 // how many times a function can be active together
+	poolOf  [MaxValues]u32 // prompt token -> offset in fmir.tasks
+	countOf [MaxValues]u32
+	nodeOf  [MaxValues]u32 // prompt token -> node
+	Entry   [MaxFuncs]u32 // task function -> its entry for OpContStart, plus 1
+	opened  [MaxDepth * 2]openedAt
+	openedN u32
+	atLoop  [MaxDepth + 1]u32 // openedN at the head of the loop
+	defers  [1024]deferAt
+	deferN  u32
+	loop    u32
+	loopOf  [MaxValues]u32 // loop node around the region of a token
+	store   [MaxNodes]u32 // address of a buffer, prompt or queue
+	fnTask    u32
+	fnFinish  u32
+	fnDispose u32
+	fnClose   u32
+	fnPort    u32
+	Global  u32 // fmir.tasks
+	HasPort bool
+	Port    u32 // fmir.port: number of bytes, then the bytes
+	Bytes   u32 // size of fmir.tasks
+	Places  u32 // all places
+}
+
+func (lw *Lowering) usesTasks(g const *Graph) bool {
+	for i := u32(1); i < g.NodeCount; i++ { if g.Nodes[i].Op >= NRegion { return true } }
+	for f := u32(0); f < g.FuncCount; f++ {
+		for k := u32(0); k < g.Funcs[f].ParamCount; k++ { if g.KindOf(g.TypeOf(g.Param(f, k))) >= TKRegion { return true } }
+	}
+	return false
+}
+
+// countPlaces finds how many times each function can be active in different tasks.
+func (lw *Lowering) countPlaces(g const *Graph) bool {
+	w := &lw.Tasks
+	for f := u32(0); f < g.FuncCount; f++ { w.Active[f] = 1 }
+	var cap [MaxFuncs]u32
+	for round := u32(0); round <= g.FuncCount+1; round++ {
+		for f := u32(0); f < g.FuncCount; f++ { cap[f] = 0 }
+		for i := u32(1); i < g.NodeCount; i++ {
+			n := g.Nodes[i]
+			if n.Op != NCall && n.Op != NStart && n.Op != NDefer { continue }
+			k := w.Active[g.Regions[n.In].Func]
+			if n.Op == NStart { k = k * g.Nodes[w.nodeOf[n.A]].Imm }
+			cap[n.Callee] += k
+			if k > maxRunning || cap[n.Callee] > maxRunning { lw.Error = "tasks of recursive functions have no bound"; return false }
+		}
+		changed := false
+		for f := u32(0); f < g.FuncCount; f++ {
+			k := cap[f]
+			if k == 0 { k = 1 }
+			if k != w.Active[f] { w.Active[f] = k; changed = true }
+		}
+		if !changed { return true }
+	}
+	lw.Error = "tasks of recursive functions have no bound"
+	return false
+}
+
+// prepareTasks adds the globals and the functions of the runtime.
+func (lw *Lowering) prepareTasks(g const *Graph, m *ir.Module) bool {
+	w := &lw.Tasks
+	w.Bytes = 0
+	w.Places = 0
+	w.HasPort = false
+	for i := u32(1); i < g.NodeCount; i++ { if g.Nodes[i].Op == NPrompt { w.nodeOf[g.Nodes[i].Token] = i } }
+	if !lw.countPlaces(g) { return false }
+	if lw.StackBytes == 0 { lw.StackBytes = 4096 }
+	stride := TaskHeader + ((lw.StackBytes + 15) & ^u32(15))
+	host := false
+	for i := u32(1); i < g.NodeCount; i++ {
+		n := g.Nodes[i]
+		if n.Op == NHost {
+			if u32(1)<<n.Mode != EffMMIO { lw.Error = "only host operations with the effect MMIO have a translation"; return false }
+			host = true
+		}
+		if n.Op != NPrompt { continue }
+		k := n.Imm * w.Active[g.Regions[n.In].Func]
+		if k > maxRunning || u64(w.Bytes)+u64(k)*u64(stride) > 0x7FFFFFFF { lw.Error = "too many tasks"; return false }
+		w.poolOf[n.Token] = w.Bytes
+		w.countOf[n.Token] = k
+		w.Bytes += k * stride
+		w.Places += k
+	}
+	for f := u32(0); f < g.FuncCount; f++ { w.Entry[f] = 0 }
+	if w.Places > 0 {
+		w.Global = m.AddGlobal("fmir.tasks", m.Types.InternArray(ir.TyI64, w.Bytes/8), ir.AddrGeneric, true, false)
+		w.fnTask = emitTask(m, stride)
+		w.fnFinish = emitFinish(m)
+		w.fnDispose = emitDispose(m, w.fnFinish)
+		w.fnClose = emitClose(m, w.fnDispose)
+	}
+	w.HasPort = host
+	if host {
+		w.Port = m.AddGlobal("fmir.port", m.Types.InternArray(ir.TyI64, PortBytes/8+1), ir.AddrGeneric, true, false)
+		w.fnPort = emitPort(m, w.Port)
+	}
+	for i := u32(1); i < g.NodeCount; i++ {
+		n := g.Nodes[i]
+		if n.Op != NStart || w.Entry[n.Callee] != 0 { continue }
+		if n.ArgCount > taskArgs { lw.Error = "a task has up to 8 arguments"; return false }
+		w.Entry[n.Callee] = emitBody(g, m, n.Callee) + 1
+	}
+	return true
+}
+
+// emitBody adds the first function of a task: arguments from the header, result into it.
+func emitBody(g const *Graph, m *ir.Module, f u32) u32 {
+	var none [1]u32
+	e := m.AddFunc("fmir.body", none[:0], ir.TyVoid)
+	b := build{fid: e, block: m.AddBlock(e, ir.HintNone)}
+	env := b.op(m, ir.Inst{Op: ir.OpClosureEnv}, ir.TyRawPtr)
+	t := b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastPtrToInt, A: env}, ir.TyI64)
+	var args [64]u32
+	n := g.Funcs[f].ParamCount
+	for k := u32(0); k < n && k < 64; k++ {
+		if k < 2 { args[k] = b.num(m, 0); continue }
+		x := b.get(m, t, 120+(k-2)*8, ir.TyI64)
+		ty := lowType(g, g.TypeOf(g.Param(f, k)))
+		if ty != ir.TyI64 { x = b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, A: x}, ty) }
+		args[k] = x
+	}
+	start := m.ArgCount
+	for k := u32(0); k < n && k < 64; k++ { _ = m.AddArg(args[k]) }
+	r := b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: f, B: start, C: n}, ir.TyU8)
+	b.set(m, t, 80, ir.TyI64, b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, A: r}, ir.TyI64))
+	b.done(m)
+	return e
+}
+
+// emitTask adds task(prompt, limit, first place, places) -> task.
+func emitTask(m *ir.Module, stride u32) u32 {
+	tys := [4]u32{ir.TyI64, ir.TyI64, ir.TyI64, ir.TyI64}
+	f := m.AddFunc("fmir.task", tys[:], ir.TyI64)
+	b := build{fid: f, block: m.AddBlock(f, ir.HintNone)}
+	look := m.AddBlock(f, ir.HintLoopHeader)
+	more := m.AddBlock(f, ir.HintNone)
+	found := m.AddBlock(f, ir.HintNone)
+	p := m.FuncParamVal(f, 0)
+	slot := b.op(m, ir.Inst{Op: ir.OpAlloca, TypeID: ir.TyI64}, m.Types.InternPtr(ir.TyI64, ir.AddrStack, true))
+	live := b.get(m, p, 0, ir.TyI64)
+	b.must(m, m.EmitCmp(b.block, ir.CmpULt, live, m.FuncParamVal(f, 1)), ir.AssertBounds, "the prompt is full")
+	b.put(m, slot, m.FuncParamVal(f, 2))
+	end := b.bin(m, ir.BinAdd, m.FuncParamVal(f, 2), b.bin(m, ir.BinMul, m.FuncParamVal(f, 3), b.num(m, i64(stride))))
+	b.jump(m, look)
+	b.block = look
+	t := b.take(m, slot)
+	b.must(m, m.EmitCmp(b.block, ir.CmpULt, t, end), ir.AssertBounds, "no place for a task")
+	b.fork(m, b.isZero(m, b.get(m, t, 112, ir.TyI64)), found, more)
+	b.block = more
+	b.put(m, slot, b.bin(m, ir.BinAdd, t, b.num(m, i64(stride))))
+	b.jump(m, look)
+	b.block = found
+	b.set(m, t, 112, ir.TyI64, b.num(m, 1))
+	b.set(m, t, 88, ir.TyI64, b.num(m, 0))
+	b.set(m, t, 104, ir.TyI64, p)
+	b.set(m, t, 96, ir.TyI64, b.get(m, p, 8, ir.TyI64))
+	b.set(m, p, 8, ir.TyI64, t)
+	b.set(m, p, 0, ir.TyI64, b.bin(m, ir.BinAdd, live, b.num(m, 1)))
+	m.EmitRet(b.block, t)
+	return f
+}
+
+// emitFinish adds finish(task): its place is free again.
+func emitFinish(m *ir.Module) u32 {
+	tys := [1]u32{ir.TyI64}
+	f := m.AddFunc("fmir.finish", tys[:], ir.TyVoid)
+	b := build{fid: f, block: m.AddBlock(f, ir.HintNone)}
+	look := m.AddBlock(f, ir.HintLoopHeader)
+	more := m.AddBlock(f, ir.HintNone)
+	found := m.AddBlock(f, ir.HintNone)
+	t := m.FuncParamVal(f, 0)
+	// `slot` holds the address of the word that may point to the task.
+	slot := b.op(m, ir.Inst{Op: ir.OpAlloca, TypeID: ir.TyI64}, m.Types.InternPtr(ir.TyI64, ir.AddrStack, true))
+	p := b.get(m, t, 104, ir.TyI64)
+	b.put(m, slot, b.bin(m, ir.BinAdd, p, b.num(m, 8)))
+	b.jump(m, look)
+	b.block = look
+	at := b.take(m, slot)
+	x := b.get(m, at, 0, ir.TyI64)
+	b.must(m, m.EmitCmp(b.block, ir.CmpNe, x, b.num(m, 0)), ir.AssertLinear, "the task was already finished")
+	b.fork(m, m.EmitCmp(b.block, ir.CmpEq, x, t), found, more)
+	b.block = more
+	b.put(m, slot, b.bin(m, ir.BinAdd, x, b.num(m, 96)))
+	b.jump(m, look)
+	b.block = found
+	b.set(m, at, 0, ir.TyI64, b.get(m, t, 96, ir.TyI64))
+	b.set(m, p, 0, ir.TyI64, b.bin(m, ir.BinSub, b.get(m, p, 0, ir.TyI64), b.num(m, 1)))
+	b.set(m, t, 112, ir.TyI64, b.num(m, 0))
+	b.done(m)
+	return f
+}
+
+// emitDispose adds dispose(task): the task runs only its cleanup.
+func emitDispose(m *ir.Module, finish u32) u32 {
+	tys := [1]u32{ir.TyI64}
+	f := m.AddFunc("fmir.dispose", tys[:], ir.TyVoid)
+	b := build{fid: f, block: m.AddBlock(f, ir.HintNone)}
+	t := m.FuncParamVal(f, 0)
+	b.set(m, t, 88, ir.TyI64, b.num(m, 1))
+	r := b.op(m, ir.Inst{Op: ir.OpContResume, Aux: 1, A: t, B: b.num(m, 0)}, ir.TyI64)
+	b.must(m, b.isZero(m, r), ir.AssertLinear, "cleanup must not suspend")
+	b.call(m, finish, t)
+	b.done(m)
+	return f
+}
+
+// emitClose adds close(prompt): dispose of all its tasks, the newest first.
+func emitClose(m *ir.Module, dispose u32) u32 {
+	tys := [1]u32{ir.TyI64}
+	f := m.AddFunc("fmir.close", tys[:], ir.TyVoid)
+	b := build{fid: f, block: m.AddBlock(f, ir.HintNone)}
+	look := m.AddBlock(f, ir.HintLoopHeader)
+	one := m.AddBlock(f, ir.HintNone)
+	out := m.AddBlock(f, ir.HintLoopExit)
+	b.jump(m, look)
+	b.block = look
+	t := b.get(m, m.FuncParamVal(f, 0), 8, ir.TyI64)
+	b.fork(m, b.isZero(m, t), out, one)
+	b.block = one
+	b.call(m, dispose, t)
+	b.jump(m, look)
+	b.block = out
+	b.done(m)
+	return f
+}
+
+// emitPort adds port(value): the device model appends the value to the global fmir.port.
+func emitPort(m *ir.Module, global u32) u32 {
+	tys := [1]u32{ir.TyI64}
+	f := m.AddFunc("fmir.port", tys[:], ir.TyVoid)
+	b := build{fid: f, block: m.AddBlock(f, ir.HintNone)}
+	p := b.pools(m, global)
+	n := b.get(m, p, 0, ir.TyI64)
+	b.set(m, b.bin(m, ir.BinAdd, p, b.bin(m, ir.BinAnd, n, b.num(m, i64(PortBytes)-1))), 8, ir.TyU8, m.FuncParamVal(f, 0))
+	b.set(m, p, 0, ir.TyI64, b.bin(m, ir.BinAdd, n, b.num(m, 1)))
+	b.done(m)
+	return f
+}
+
+// control allocates `words` slots for the runtime and returns their address.
+func (lw *Lowering) control(m *ir.Module, words u32) u32 {
+	p := lw.storage(m, words*8)
+	lw.FrameObjects[lw.fid] -= words * 8
+	lw.FrameSlots[lw.fid] += words * 8
+	return p
+}
+
+// taskSlots allocates the frame memory of one node. The caller visits its regions.
+func (lw *Lowering) taskSlots(g const *Graph, m *ir.Module, n const *Node, id u32) bool {
+	w := &lw.Tasks
+	op := n.Op
+	if hasBody(op) && n.Dst != 0 { lw.newSlot(g, m, n.Dst) }
+	if op == NRegion { w.loopOf[n.Token] = w.loop }
+	if op == NPrompt { w.store[id] = lw.control(m, 2) }
+	if op == NQueue { w.store[id] = lw.control(m, n.Imm+2) }
+	if op == NRegionBuf || op == NDefer {
+		if !g.isLocal(n.A, lw.fid) { lw.Error = "memory in a region of the caller has no translation yet"; return false }
+		if w.loopOf[n.A] != w.loop { lw.Error = "a buffer or a deferred call in a loop needs a region inside the loop"; return false }
+	}
+	if op == NRegionBuf { w.store[id] = lw.storage(m, ObjHeader+((n.Imm+7) & ^u32(7))) }
+	if op == NDefer {
+		if w.deferN >= 1024 { lw.Error = "too many deferred calls"; return false }
+		p := lw.control(m, 2)
+		w.defers[w.deferN] = deferAt{token: n.A, node: id, flag: p}
+		w.deferN++
+	}
+	return len(lw.Error) == 0
+}
+
+// unwind leaves the regions and prompts above `mark`, the innermost first.
+func (lw *Lowering) unwind(g const *Graph, m *ir.Module, mark u32, cancel bool) {
+	w := &lw.Tasks
+	for i := w.openedN; i > mark; i-- {
+		n := g.Nodes[w.opened[i-1].node]
+		b := lw.at(m)
+		if n.Op == NPrompt {
+			if cancel { b.call(m, w.fnClose, w.opened[i-1].low) } else { b.must(m, b.isZero(m, b.get(m, w.opened[i-1].low, 0, ir.TyI64)), ir.AssertLinear, "a queue with tasks is abandoned") }
+			continue
+		}
+		for k := w.deferN; k > 0; k-- {
+			d := w.defers[k-1]
+			if d.token != n.Token { continue }
+			run := m.AddBlock(lw.fid, ir.HintNone)
+			skip := m.AddBlock(lw.fid, ir.HintNone)
+			b = lw.at(m)
+			b.fork(m, b.isZero(m, b.get(m, d.flag, 0, ir.TyI64)), skip, run)
+			b.block = run
+			b.set(m, d.flag, 0, ir.TyI64, b.num(m, 0))
+			start := m.ArgCount
+			_ = m.AddArg(b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, A: b.get(m, d.flag, 8, ir.TyI64)}, ir.TyU8))
+			_ = b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: g.Nodes[d.node].Callee, B: start, C: 1}, ir.TyU8)
+			b.jump(m, skip)
+			lw.block = skip
+		}
+	}
+}
+
+// cancelled continues after a suspend: a disposed task cleans up and returns.
+func (lw *Lowering) cancelled(g const *Graph, m *ir.Module, f u32) {
+	b := lw.at(m)
+	gone := m.AddBlock(f, ir.HintNone)
+	on := m.AddBlock(f, ir.HintNone)
+	cur := b.op(m, ir.Inst{Op: ir.OpContYield, Aux: 2}, ir.TyI64)
+	b.fork(m, b.isZero(m, b.get(m, cur, 88, ir.TyI64)), on, gone)
+	lw.block = gone
+	lw.unwind(g, m, 0, true)
+	m.EmitRet(lw.block, m.EmitConstInt(lw.block, lowType(g, g.Funcs[f].Result), 0))
+	lw.block = on
+}
+
+func canSuspend(g const *Graph, f u32) bool {
+	for k := u32(0); k < g.Funcs[f].ParamCount; k++ { if g.KindOf(g.TypeOf(g.Param(f, k))) == TKSusp { return true } }
+	return false
+}
+
+func (lw *Lowering) byte(m *ir.Module, x u32) u32 { return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, A: x}, ir.TyU8) }
+
+// inlineBody translates region, prompt and case. `ends` is true when nothing comes after it.
+func (lw *Lowering) inlineBody(g const *Graph, m *ir.Module, pl const *Plan, f u32, n const *Node, id u32, level u32, depth u32) (u32, bool, bool) decreases(depth) {
+	if depth == 0 || lw.Tasks.openedN >= MaxDepth*2 { return 0, false, false }
+	w := &lw.Tasks
+	b := lw.at(m)
+	x := endsWithYield(g, n.Then)
+	if n.Op == NCase {
+		s := lw.low[n.A]
+		done := m.AddBlock(f, ir.HintNone)
+		waits := m.AddBlock(f, ir.HintNone)
+		y := endsWithYield(g, n.Else)
+		var join u32 = 0
+		if x || y { join = m.AddBlock(f, ir.HintIfMerge) }
+		if waits == 0 || ((x || y) && join == 0) { lw.Error = "Low-MIR block table is full"; return 0, false, false }
+		b.fork(m, b.isZero(m, b.get(m, s, 24, ir.TyI64)), done, waits)
+		lw.block = done
+		b = lw.at(m)
+		lw.low[n.Token] = lw.byte(m, b.get(m, s, 80, ir.TyI64))
+		b.call(m, w.fnFinish, s)
+		if !lw.region(g, m, pl, f, n.Then, n.Dst, level, depth-1) { return 0, false, false }
+		if x { lw.jump(m, join) }
+		lw.block = waits
+		b = lw.at(m)
+		lw.low[g.Args[n.ArgStart]] = lw.byte(m, b.get(m, s, 32, ir.TyI64))
+		lw.low[g.Args[n.ArgStart+1]] = s
+		if !lw.region(g, m, pl, f, n.Else, n.Dst, level, depth-1) { return 0, false, false }
+		if y { lw.jump(m, join) }
+		if join == 0 { return 0, true, true }
+		lw.block = join
+	} else {
+		at := openedAt{node: id}
+		if n.Op == NPrompt {
+			at.low = w.store[id]
+			b.set(m, at.low, 0, ir.TyI64, b.num(m, 0))
+			b.set(m, at.low, 8, ir.TyI64, b.num(m, 0))
+			lw.low[n.Token] = at.low
+		} else {
+			for k := u32(0); k < w.deferN; k++ { if w.defers[k].token == n.Token { b.set(m, w.defers[k].flag, 0, ir.TyI64, b.num(m, 0)) } }
+			lw.low[n.Token] = b.num(m, 0)
+		}
+		w.opened[w.openedN] = at
+		w.openedN++
+		if !lw.region(g, m, pl, f, n.Then, n.Dst, level, depth-1) { return 0, false, false }
+		if x { lw.unwind(g, m, w.openedN-1, false) }
+		w.openedN--
+		if !x { return 0, true, true }
+	}
+	if n.Dst == 0 { return 0, false, true }
+	v := lw.restore(g, m, n.Dst)
+	lw.enter(g, m, g.TypeOf(n.Dst), v, "refined result of a region")
+	return v, false, true
+}
+
+// taskNode translates the other operations.
+func (lw *Lowering) taskNode(g const *Graph, m *ir.Module, f u32, n const *Node, id u32) (u32, bool) {
+	w := &lw.Tasks
+	b := lw.at(m)
+	op := n.Op
+	a := lw.low[n.A]
+	if op == NRegionBuf {
+		p := w.store[id]
+		_ = b.op(m, ir.Inst{Op: ir.OpZeroInit, A: b.ptr(m, p), B: ObjHeader + ((n.Imm + 7) & ^u32(7))}, ir.TyVoid)
+		b.set(m, p, 0, ir.TyU16, b.num(m, i64(n.Imm)))
+		b.set(m, p, 2, ir.TyU8, b.num(m, 1))
+		return p, true
+	}
+	if op == NDefer {
+		for k := u32(0); k < w.deferN; k++ {
+			if w.defers[k].node != id { continue }
+			b.set(m, w.defers[k].flag, 8, ir.TyI64, lw.widen(m, lw.low[n.B]))
+			b.set(m, w.defers[k].flag, 0, ir.TyI64, b.num(m, 1))
+		}
+		return 0, true
+	}
+	if op == NStart {
+		start := m.ArgCount
+		_ = m.AddArg(a)
+		_ = m.AddArg(b.num(m, i64(g.Nodes[w.nodeOf[n.A]].Imm)))
+		_ = m.AddArg(b.bin(m, ir.BinAdd, b.pools(m, w.Global), b.num(m, i64(w.poolOf[n.A]))))
+		_ = m.AddArg(b.num(m, i64(w.countOf[n.A])))
+		t := b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: w.fnTask, B: start, C: 4}, ir.TyI64)
+		for k := u32(0); k < n.ArgCount; k++ {
+			v := g.Args[n.ArgStart+k]
+			x := lw.low[v]
+			if lowType(g, g.TypeOf(v)) != ir.TyI64 { x = lw.widen(m, x) }
+			b.set(m, t, 120+k*8, ir.TyI64, x)
+		}
+		fn := b.op(m, ir.Inst{Op: ir.OpFuncAddr, A: w.Entry[n.Callee] - 1}, ir.TyRawPtr)
+		var none [1]u32
+		sig := m.Types.AddFuncSig(none[:0], none[:0], 0)
+		clo := b.op(m, ir.Inst{Op: ir.OpFatMake, A: fn, B: b.ptr(m, t)}, m.Types.InternClosure(sig, ir.TyRawPtr))
+		top := b.bin(m, ir.BinAdd, t, b.num(m, i64(TaskHeader+((lw.StackBytes+15) & ^u32(15)))))
+		_ = b.op(m, ir.Inst{Op: ir.OpContStart, Aux: 1, A: t, B: top, C: clo}, ir.TyI64)
+		return t, true
+	}
+	if op == NResume {
+		_ = b.op(m, ir.Inst{Op: ir.OpContResume, Aux: 1, A: lw.low[n.B], B: lw.widen(m, lw.low[n.C])}, ir.TyI64)
+		return lw.low[n.B], true
+	}
+	if op == NDispose { b.call(m, w.fnDispose, lw.low[n.B]); return 0, true }
+	if op == NSuspend {
+		r := b.op(m, ir.Inst{Op: ir.OpContYield, Aux: 1, A: b.num(m, 1), B: lw.widen(m, lw.low[n.B]), C: b.num(m, 0)}, ir.TyI64)
+		lw.cancelled(g, m, f)
+		return lw.byte(m, r), true
+	}
+	if op == NLive { return lw.byte(m, b.get(m, a, 0, ir.TyI64)), true }
+	if op == NCount { return lw.byte(m, b.get(m, a, 8, ir.TyI64)), true }
+	if op == NQueue {
+		b.set(m, w.store[id], 0, ir.TyI64, b.num(m, 0))
+		b.set(m, w.store[id], 8, ir.TyI64, b.num(m, 0))
+		w.countOf[n.Dst] = n.Imm
+		return w.store[id], true
+	}
+	if op == NPut || op == NTake {
+		room := b.num(m, i64(w.countOf[n.A]))
+		first := b.get(m, a, 0, ir.TyI64)
+		count := b.get(m, a, 8, ir.TyI64)
+		if op == NPut {
+			b.must(m, m.EmitCmp(b.block, ir.CmpULt, count, room), ir.AssertBounds, "the queue is full")
+			at := b.bin(m, ir.BinURem, b.bin(m, ir.BinAdd, first, count), room)
+			b.set(m, b.bin(m, ir.BinAdd, a, b.bin(m, ir.BinMul, at, b.num(m, 8))), 16, ir.TyI64, lw.low[n.B])
+			b.set(m, a, 8, ir.TyI64, b.bin(m, ir.BinAdd, count, b.num(m, 1)))
+			return 0, true
+		}
+		b.must(m, m.EmitCmp(b.block, ir.CmpNe, count, b.num(m, 0)), ir.AssertBounds, "the queue is empty")
+		t := b.get(m, b.bin(m, ir.BinAdd, a, b.bin(m, ir.BinMul, first, b.num(m, 8))), 16, ir.TyI64)
+		b.set(m, a, 0, ir.TyI64, b.bin(m, ir.BinURem, b.bin(m, ir.BinAdd, first, b.num(m, 1)), room))
+		b.set(m, a, 8, ir.TyI64, b.bin(m, ir.BinSub, count, b.num(m, 1)))
+		return t, true
+	}
+	if op == NHost { b.call(m, w.fnPort, lw.widen(m, a)); return a, true }
+	return 0, false
+}
