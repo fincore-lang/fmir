@@ -37,6 +37,12 @@ func (lw *Lowering) bound(m *ir.Module, op u8, a u32, b u32, why string) { lw.as
 
 func (lw *Lowering) idx(g const *Graph, m *ir.Module, v u32) u32 { return lw.wide(m, lw.low[v], g.Erase(g.TypeOf(v))) }
 
+// element is the address of element `i`. In Low-MIR a step of 0 bytes would mean another size.
+func (lw *Lowering) element(m *ir.Module, p u32, i u32, each u64) u32 {
+	if each == 0 { return p }
+	return lw.emit(m, ir.Inst{Op: ir.OpIndexAddr, A: p, B: i, C: u32(each)}, ir.TyRawPtr)
+}
+
 // walk follows the path of node `n` from step `from` on. It checks every index.
 func (lw *Lowering) walk(g const *Graph, m *ir.Module, n const *Node, from u32, at far) far {
 	for k := from; k < n.ArgCount; k++ {
@@ -50,7 +56,7 @@ func (lw *Lowering) walk(g const *Graph, m *ir.Module, n const *Node, from u32, 
 		i := lw.idx(g, m, step)
 		lw.bound(m, ir.CmpULt, i, lw.num(m, i64(g.Types[at.ty].Len)), "array index out of bounds")
 		at.ty = g.Types[at.ty].Elem
-		at.p = lw.emit(m, ir.Inst{Op: ir.OpIndexAddr, A: at.p, B: i, C: u32(g.SizeIn(at.ty, lw.lay))}, ir.TyRawPtr)
+		at.p = lw.element(m, at.p, i, g.SizeIn(at.ty, lw.lay))
 	}
 	at.ty = g.Unfold(at.ty)
 	return at
@@ -331,7 +337,7 @@ func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const
 			} else {
 				i := lw.idx(g, m, g.Args[n.ArgStart])
 				lw.bound(m, ir.CmpULt, i, lw.address(m, lw.leaf[a+1]), "slice index out of bounds")
-				p := lw.emit(m, ir.Inst{Op: ir.OpIndexAddr, A: lw.pointer(m, lw.leaf[a]), B: i, C: u32(g.SizeIn(elem, lw.lay))}, ir.TyRawPtr)
+				p := lw.element(m, lw.pointer(m, lw.leaf[a]), i, g.SizeIn(elem, lw.lay))
 				at = lw.walk(g, m, n, 1, far{p: p, ty: elem})
 			}
 		}
