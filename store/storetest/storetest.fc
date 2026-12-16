@@ -1,0 +1,166 @@
+// Package storetest has the tests that every store.Store backend must pass.
+package storetest pure
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/samples"
+	"github.com/fincore-lang/fmir/store"
+)
+
+// Bench is the memory of the tests. It belongs in a global variable.
+type Bench struct {
+	W  store.Work
+	W2 store.Work
+	G  highmir.Graph
+	G2 highmir.Graph
+	P  highmir.Parser
+	C  highmir.Comparer
+}
+
+func main() const []byte { return const []byte("main") }
+
+// user calls @min. The two versions of @min have one spec and different bodies.
+const User = "func @user(%0: u8, %1: u8) -> u8 {\n  %2: u8 = call @min(%0, %1)\n  ret %2\n}\n"
+const MinA = "func @min(%0: u8, %1: u8) -> u8 {\n  %2: bool = ult %0, %1\n  %3: u8 = if %2 {\n    yield %0\n  } else {\n    yield %1\n  }\n  ret %3\n}\n"
+const MinB = "func @min(%0: u8, %1: u8) -> u8 {\n  %2: bool = ule %1, %0\n  %3: u8 = if %2 {\n    yield %1\n  } else {\n    yield %0\n  }\n  ret %3\n}\n"
+
+func (b *Bench) parse(g *highmir.Graph, first string, second string) bool {
+	var text [4096]byte
+	n := usize(0)
+	x := const []byte(first)
+	y := const []byte(second)
+	for i := usize(0); i < len(x) && n < len(text); i++ { text[n] = x[i]; n++ }
+	for i := usize(0); i < len(y) && n < len(text); i++ { text[n] = y[i]; n++ }
+	return highmir.Parse(text[:n], g, &b.P)
+}
+
+// Samples publishes every sample under its own head and loads it again.
+func Samples[S store.Store](t *testing.T, s *S, b *Bench) {
+	for i := u32(0); i < samples.Count; i++ {
+		x := samples.Get(i)
+		if !highmir.Parse(const []byte(x.Text), &b.G, &b.P) { t.Error(x.Name) }
+		if _, e := store.PublishGraph[S](s, &b.W, &b.G, const []byte(x.Name)); e != store.Ok { t.Error(store.ErrorText(e)); return }
+	}
+	LoadSamples[S](t, s, b)
+}
+
+// LoadSamples checks that the store holds all samples with their identities.
+func LoadSamples[S store.Store](t *testing.T, s *S, b *Bench) {
+	for i := u32(0); i < samples.Count; i++ {
+		x := samples.Get(i)
+		if !highmir.Parse(const []byte(x.Text), &b.G, &b.P) || !highmir.Validate(&b.G, &b.W2.Check) || !b.W2.Ids.Compute(&b.G) { t.Error(x.Name) }
+		if e := store.LoadHead[S](s, &b.W, const []byte(x.Name), &b.G2); e != store.Ok { t.Error(store.ErrorText(e)); return }
+		if !highmir.Equal(&b.G, &b.G2, &b.C) { t.Error("the loaded graph differs") }
+		for f := u32(0); f < b.G.FuncCount; f++ {
+			if !highmir.SameId(&b.W.Ids.Spec[f], &b.W2.Ids.Spec[f]) || !highmir.SameId(&b.W.Ids.Body[f], &b.W2.Ids.Body[f]) || !highmir.SameId(&b.W.Ids.Inst[f], &b.W2.Ids.Inst[f]) {
+				t.Error("the loaded graph has other identities")
+			}
+		}
+	}
+}
+
+// Snapshots replaces an implementation and checks that both versions stay readable.
+func Snapshots[S store.Store](t *testing.T, s *S, b *Bench) {
+	if !b.parse(&b.G, User, MinA) || !b.parse(&b.G2, User, MinB) { t.Error("parse") }
+	one, e1 := store.PublishGraph[S](s, &b.W, &b.G, main())
+	userBody := b.W.Ids.Body[0]
+	userInst := b.W.Ids.Inst[0]
+	two, e2 := store.PublishGraph[S](s, &b.W, &b.G2, main())
+	if e1 != store.Ok || e2 != store.Ok || one == two { t.Error("publish") }
+	if !highmir.SameId(&userBody, &b.W.Ids.Body[0]) || highmir.SameId(&userInst, &b.W.Ids.Inst[0]) { t.Error("a new implementation must keep the body and change the instance of the user") }
+	if p, ok := s.GetParent(two); !ok || p != one { t.Error("the new snapshot must name its parent") }
+	if h, ok := s.GetHead(main()); !ok || h != two { t.Error("the head must be the new snapshot") }
+	if store.LoadGraph[S](s, &b.W, one, &b.G2) != store.Ok || !highmir.Equal(&b.G, &b.G2, &b.C) { t.Error("the old snapshot must stay readable") }
+	if store.LoadHead[S](s, &b.W, const []byte("nothing"), &b.G2) != store.NotFound || store.LoadGraph[S](s, &b.W, 99999, &b.G2) != store.NotFound { t.Error("missing snapshot") }
+
+	// Two names for one instance: the calls keep the name that they used.
+	if !b.parse(&b.G, "func @a(%0: u8) -> u8 {\n  ret %0\n}\nfunc @b(%0: u8) -> u8 {\n  ret %0\n}\n", "func @c(%0: u8) -> u8 {\n  %1: u8 = call @b(%0)\n  ret %1\n}\n") { t.Error("parse") }
+	if _, e := store.PublishGraph[S](s, &b.W, &b.G, const []byte("alias")); e != store.Ok { t.Error("alias") }
+	if store.LoadHead[S](s, &b.W, const []byte("alias"), &b.G2) != store.Ok || !highmir.Equal(&b.G, &b.G2, &b.C) { t.Error("the call of an alias must keep its name") }
+}
+
+// Rejected checks that a graph without identities or with errors changes nothing.
+func Rejected[S store.Store](t *testing.T, s *S, b *Bench) {
+	if !b.parse(&b.G, User, MinA) { t.Error("parse") }
+	before, _ := store.PublishGraph[S](s, &b.W, &b.G, const []byte("keep"))
+	b.G.Nodes[b.G.Regions[b.G.Body(1)].First].B = 0
+	if _, e := store.PublishGraph[S](s, &b.W, &b.G, const []byte("keep")); e != store.NotValid { t.Error("an invalid graph must be refused") }
+	if h, _ := s.GetHead(const []byte("keep")); h != before { t.Error("a refused graph must not move the head") }
+	if s.PutLink(&b.W.Ids.Body[0], store.RoleSpec, 9, &b.W.Ids.Spec[0]) { t.Error("a write needs a transaction") }
+}
+
+func bytesAre(a const []byte, s string) bool {
+	b := const []byte(s)
+	if len(a) != len(b) { return false }
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != b[i] { return false }
+	}
+	return true
+}
+
+// Derived adds facts and proofs and checks that no identity changes.
+func Derived[S store.Store](t *testing.T, s *S, b *Bench) {
+	if !b.parse(&b.G, User, MinA) { t.Error("parse") }
+	head := const []byte("derived")
+	snap, _ := store.PublishGraph[S](s, &b.W, &b.G, head)
+	body := b.W.Ids.Body[1]
+	spec := b.W.Ids.Spec[1]
+	inst := b.W.Ids.Inst[1]
+	an := const []byte("interval")
+	if store.PutDerived[S](s, &body, store.DerivedFacts, an, 1, const []byte("old")) != store.Ok { t.Error("fact") }
+	if store.PutDerived[S](s, &body, store.DerivedFacts, an, 2, const []byte("other version")) != store.Ok { t.Error("fact") }
+	if store.PutDerived[S](s, &body, store.DerivedFacts, an, 1, const []byte("new")) != store.Ok { t.Error("fact") }
+	if store.PutDerived[S](s, &body, store.DerivedPlan, an, 1, const []byte("")) != store.Ok { t.Error("plan") }
+	var out [64]byte
+	n, ok := s.GetDerived(&body, store.DerivedFacts, an, 1, out[:])
+	if !ok || !bytesAre(out[:n], "new") { t.Error("the new result must replace the old one") }
+	n, ok = s.GetDerived(&body, store.DerivedFacts, an, 2, out[:])
+	if !ok || !bytesAre(out[:n], "other version") { t.Error("each version of an analysis has its own result") }
+	n, ok = s.GetDerived(&body, store.DerivedPlan, an, 1, out[:])
+	if !ok || n != 0 { t.Error("an empty result is a result") }
+
+	as := [3][32]byte{inst, body, inst}
+	p := highmir.Proof{Logic: const []byte("bv-rup 1"), Subject: spec, Claim: const []byte("result <= a"), Assumptions: as[:], Certificate: const []byte("cert")}
+	var id [32]byte
+	var got [32]byte
+	if store.PutProof[S](s, &b.W, p, &id) != store.Ok || store.PutProof[S](s, &b.W, p, &got) != store.Ok || !highmir.SameId(&id, &got) { t.Error("proof") }
+	if !store.FindProof[S](s, &b.W, p.Logic, &spec, p.Claim, &got) || !highmir.SameId(&id, &got) { t.Error("the proof must be found") }
+	if store.FindProof[S](s, &b.W, p.Logic, &spec, const []byte("result < a"), &got) || store.FindProof[S](s, &b.W, const []byte("bv-rup 2"), &spec, p.Claim, &got) { t.Error("another claim or logic needs its own proof") }
+	var a0 [32]byte
+	var a1 [32]byte
+	if !s.GetLink(&id, store.RoleAssumption, 0, &a0) || !s.GetLink(&id, store.RoleAssumption, 1, &a1) || s.GetLink(&id, store.RoleAssumption, 2, &got) || highmir.CompareId(&a0, &a1) >= 0 { t.Error("the assumptions are a sorted set") }
+	p.Subject = id
+	if store.PutProof[S](s, &b.W, p, &got) != store.NotFound { t.Error("a proof needs a stored subject") }
+
+	if h, _ := s.GetHead(head); h != snap || store.LoadHead[S](s, &b.W, head, &b.G2) != store.Ok { t.Error("the snapshot must not change") }
+	if !highmir.SameId(&b.W.Ids.Body[1], &body) || !highmir.SameId(&b.W.Ids.Spec[1], &spec) || !highmir.SameId(&b.W.Ids.Inst[1], &inst) { t.Error("facts and proofs must not change an identity") }
+}
+
+// ChangedContract: i < n becomes i <= n. The old proof does not serve the new contract.
+func ChangedContract[S store.Store](t *testing.T, s *S, b *Bench) {
+	lt := "func @at(%0: u8, %1: {u8 | ult(self, %0)}) -> u8 {\n  ret %1\n}\n"
+	le := "func @at(%0: u8, %1: {u8 | ule(self, %0)}) -> u8 {\n  ret %1\n}\n"
+	if !b.parse(&b.G, lt, "") || !b.parse(&b.G2, le, "") { t.Error("parse") }
+	head := const []byte("contract")
+	_, e1 := store.PublishGraph[S](s, &b.W, &b.G, head)
+	old := b.W.Ids.Spec[0]
+	var none [0][32]byte
+	p := highmir.Proof{Logic: const []byte("bv-rup 1"), Subject: old, Claim: const []byte("index in range"), Assumptions: none[:], Certificate: const []byte("c")}
+	var id [32]byte
+	if e1 != store.Ok || store.PutProof[S](s, &b.W, p, &id) != store.Ok { t.Error("publish") }
+	_, e2 := store.PublishGraph[S](s, &b.W, &b.G2, head)
+	now := b.W.Ids.Spec[0]
+	if e2 != store.Ok || highmir.SameId(&old, &now) { t.Error("another public predicate must give another spec") }
+	if store.FindProof[S](s, &b.W, p.Logic, &now, p.Claim, &id) { t.Error("the new contract has no proof yet") }
+	if !store.FindProof[S](s, &b.W, p.Logic, &old, p.Claim, &id) { t.Error("the old proof stays with the old contract") }
+}
+
+// All runs the tests that need only one open store.
+func All[S store.Store](t *testing.T, s *S, b *Bench) {
+	Samples[S](t, s, b)
+	Snapshots[S](t, s, b)
+	Rejected[S](t, s, b)
+	Derived[S](t, s, b)
+	ChangedContract[S](t, s, b)
+}

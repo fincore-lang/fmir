@@ -1,0 +1,28 @@
+package store_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/store"
+	"github.com/fincore-lang/fmir/store/storetest"
+)
+
+var m store.Memory
+var m2 store.Memory
+var b storetest.Bench
+
+func TestMemoryStoreMeetsTheInterface(t *testing.T) {
+	m.Init()
+	storetest.All[store.Memory](t, &m, &b)
+}
+
+func TestExportBetweenStores(t *testing.T) {
+	m.Init()
+	m2.Init()
+	storetest.Derived[store.Memory](t, &m, &b)
+	if store.Export[store.Memory, store.Memory](&m, &m2, &b.W, &b.G, const []byte("derived")) != store.Ok { t.Error("export") }
+	spec := b.W.Ids.Spec[1]
+	var id [32]byte
+	if store.LoadHead[store.Memory](&m2, &b.W, const []byte("derived"), &b.G2) != store.Ok || !highmir.Equal(&b.G, &b.G2, &b.C) { t.Error("the exported graph differs") }
+	if !store.FindProof[store.Memory](&m2, &b.W, const []byte("bv-rup 1"), &spec, const []byte("result <= a"), &id) { t.Error("the proof must be exported") }
+}

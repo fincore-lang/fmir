@@ -1,0 +1,156 @@
+package sqlite_test with Globals, FFI, FS
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/host/sqlite"
+	"github.com/fincore-lang/fmir/store"
+	"github.com/fincore-lang/fmir/store/storetest"
+)
+
+var db sqlite.DB
+var db2 sqlite.DB
+var b storetest.Bench
+
+// path returns <dir>/<name>.
+func path(buf []byte, dir string, name string) const []byte {
+	n := formatTo(buf, "%s/%s", dir, name)
+	return buf[:n]
+}
+
+func opened(t *testing.T, d *sqlite.DB, p const []byte) bool with FFI {
+	if d.Open(p) { return true }
+	t.Error("cannot open the database")
+	return false
+}
+
+func TestSQLiteStoreMeetsTheInterface(t *testing.T) with FFI {
+	if !opened(t, &db, const []byte(":memory:")) { return }
+	storetest.All[sqlite.DB](t, &db, &b)
+	db.Close()
+}
+
+func TestIdentitiesSurviveRestartAndExport(t *testing.T, fs FS) with FFI {
+	var dirBuf [256]byte
+	dir, err := fs.MkdirTemp("fmir-store-", dirBuf[:])
+	if err != nil { t.Error("temp dir"); return }
+	var p1 [300]byte
+	var p2 [300]byte
+	f1 := path(p1[:], dir, "a.db")
+	f2 := path(p2[:], dir, "b.db")
+	if !opened(t, &db, f1) { return }
+	storetest.Samples[sqlite.DB](t, &db, &b)
+	storetest.Derived[sqlite.DB](t, &db, &b)
+	db.Close()
+
+	// A new connection reads only what is in the file.
+	if !opened(t, &db, f1) || !opened(t, &db2, f2) { return }
+	storetest.LoadSamples[sqlite.DB](t, &db, &b)
+	if store.Export[sqlite.DB, sqlite.DB](&db, &db2, &b.W, &b.G, const []byte("derived")) != store.Ok { t.Error("export") }
+	spec := b.W.Ids.Spec[1]
+	var id [32]byte
+	if !store.FindProof[sqlite.DB](&db2, &b.W, const []byte("bv-rup 1"), &spec, const []byte("result <= a"), &id) { t.Error("the proof must be exported") }
+	heads := [4]string{"min", "clamp10", "triangle", "flags"}
+	for i := usize(0); i < 4; i++ {
+		h := const []byte(heads[i])
+		if store.Export[sqlite.DB, sqlite.DB](&db, &db2, &b.W, &b.G, h) != store.Ok { t.Error("export"); return }
+	}
+	db2.Close()
+	if !opened(t, &db2, f2) { return }
+	for i := usize(0); i < 4; i++ {
+		h := const []byte(heads[i])
+		if store.LoadHead[sqlite.DB](&db, &b.W, h, &b.G) != store.Ok || store.LoadHead[sqlite.DB](&db2, &b.W2, h, &b.G2) != store.Ok { t.Error("load"); return }
+		if !highmir.Equal(&b.G, &b.G2, &b.C) { t.Error("the exported graph differs") }
+		for f := u32(0); f < b.G.FuncCount; f++ {
+			if !highmir.SameId(&b.W.Ids.Spec[f], &b.W2.Ids.Spec[f]) || !highmir.SameId(&b.W.Ids.Body[f], &b.W2.Ids.Body[f]) || !highmir.SameId(&b.W.Ids.Inst[f], &b.W2.Ids.Inst[f]) { t.Error("the export changed an identity") }
+		}
+	}
+	db.Close()
+	db2.Close()
+	_ = fs.RemoveAll(dir)
+}
+
+// intact checks through a second connection that `main` is still snapshot `snap` with graph b.G.
+func intact(t *testing.T, p const []byte, snap u64) with FFI {
+	if !opened(t, &db2, p) { return }
+	if h, ok := db2.GetHead(const []byte("main")); !ok || h != snap { t.Error("the head moved") }
+	if store.LoadHead[sqlite.DB](&db2, &b.W2, const []byte("main"), &b.G2) != store.Ok || !highmir.Equal(&b.G, &b.G2, &b.C) { t.Error("the previous snapshot is damaged") }
+	if _, ok := db2.GetParent(snap + 1); ok { t.Error("a part of the failed snapshot is visible") }
+	db2.Close()
+}
+
+func TestFailedTransactionKeepsThePreviousSnapshot(t *testing.T, fs FS) with FFI {
+	var dirBuf [256]byte
+	dir, err := fs.MkdirTemp("fmir-store-", dirBuf[:])
+	if err != nil { t.Error("temp dir"); return }
+	var pb [300]byte
+	p := path(pb[:], dir, "a.db")
+	if !opened(t, &db, p) { return }
+	if !highmir.Parse(const []byte(storetest.MinA), &b.G, &b.P) { t.Error("parse") }
+	snap, e := store.PublishGraph[sqlite.DB](&db, &b.W, &b.G, const []byte("main"))
+	if e != store.Ok { t.Error("publish"); return }
+
+	// 1. Each write of the second publication fails once, also the commit.
+	var failures i32 = 0
+	for k := i32(0); k < 64; k++ {
+		if !highmir.Parse(const []byte(storetest.MinB), &b.G2, &b.P) { t.Error("parse") }
+		db.FailAfter = k
+		_, e2 := store.PublishGraph[sqlite.DB](&db, &b.W, &b.G2, const []byte("main"))
+		db.FailAfter = -1
+		if e2 == store.Ok { break }
+		if e2 != store.BackendFailed { t.Error("wrong error") }
+		failures++
+		intact(t, p, snap)
+	}
+	if failures < 6 || failures == 64 { t.Error("the test must fail at every write and then succeed") }
+	next, _ := db.GetHead(const []byte("main"))
+	if next == snap { t.Error("the publication without a failure must move the head") }
+	db.Close()
+
+	// 2. The connection ends in the middle of a transaction.
+	if !highmir.Parse(const []byte(storetest.MinB), &b.G, &b.P) || !opened(t, &db, p) { return }
+	if !db.Begin() { t.Error("begin") }
+	s3, ok := db.NewSnapshot(next)
+	var zero [32]byte
+	var none [0]byte
+	if !ok || !db.PutObject(store.KindSpec, &zero, const []byte("partial")) || !db.PutBinding(s3, 0, const []byte("x"), &zero, none[:]) || !db.SetHead(const []byte("main"), s3) { t.Error("partial write") }
+	db.Close()
+	intact(t, p, next)
+	if !opened(t, &db, p) { return }
+	if _, found := db.GetObject(&zero, store.KindSpec, pb[:]); found { t.Error("a partial object is visible") }
+
+	// 3. A real error of SQLite: the file may not grow.
+	if !db.Exec("PRAGMA max_page_count = 1;\x00") { t.Error("pragma") }
+	failed := false
+	var big [65536]byte
+	for i := u32(0); i < 8 && !failed; i++ {
+		zero[0] = byte(i + 1)
+		failed = store.PutDerived[sqlite.DB](&db, &zero, store.DerivedPlan, const []byte("big"), i, big[:]) == store.BackendFailed
+	}
+	if !failed || len(db.Error()) == 0 { t.Error("a full database must be reported") }
+	db.Close()
+	intact(t, p, next)
+	_ = fs.RemoveAll(dir)
+}
+
+func TestStoredObjectsAreImmutableAndChecked(t *testing.T, fs FS) with FFI {
+	if !opened(t, &db, const []byte(":memory:")) { return }
+	if !highmir.Parse(const []byte(storetest.MinA), &b.G, &b.P) { t.Error("parse") }
+	_, e := store.PublishGraph[sqlite.DB](&db, &b.W, &b.G, const []byte("main"))
+	if e != store.Ok { t.Error("publish") }
+	if db.Exec("UPDATE objects SET data = x'00';\x00") || db.Exec("DELETE FROM links;\x00") || db.Exec("UPDATE bindings SET name = 'x';\x00") || db.Exec("DELETE FROM snapshots;\x00") { t.Error("source tables must refuse changes") }
+	// Damage behind the triggers is found by the hash.
+	if !db.Exec("DROP TRIGGER objects_u; UPDATE objects SET data = data || x'00' WHERE kind = 2;\x00") { t.Error("sql") }
+	if store.LoadHead[sqlite.DB](&db, &b.W, const []byte("main"), &b.G2) != store.Damaged { t.Error("changed bytes must be found") }
+	db.Close()
+
+	var dirBuf [256]byte
+	dir, err := fs.MkdirTemp("fmir-store-", dirBuf[:])
+	if err != nil { t.Error("temp dir"); return }
+	var pb [300]byte
+	p := path(pb[:], dir, "v.db")
+	if !opened(t, &db, p) || !db.Exec("PRAGMA user_version = 7;\x00") { return }
+	db.Close()
+	if db.Open(p) { t.Error("another format version must be refused") }
+	_ = fs.RemoveAll(dir)
+}
