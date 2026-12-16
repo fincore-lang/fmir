@@ -348,7 +348,7 @@ func (g const *Graph) indexOf(v u32) (u64, bool) {
 func (g const *Graph) needsArea(n const *Node) bool {
 	if n.Op != NElem && n.Op != NWithElem { return false }
 	k, known := g.indexOf(n.B)
-	return !known || k >= u64(g.Types[g.TypeOf(n.A)].Len)
+	return (!known || k >= u64(g.Types[g.TypeOf(n.A)].Len)) && g.Leaves(g.TypeOf(n.A)) > 0
 }
 
 // dynamic puts the array into memory and uses the address of the element.
@@ -357,7 +357,14 @@ func (lw *Lowering) dynamic(g const *Graph, m *ir.Module, n const *Node) (u32, b
 	elem := g.Types[ty].Elem
 	idx := lw.wide(m, lw.low[n.B], g.Erase(g.TypeOf(n.B)))
 	lw.assertTrue(m, lw.cmp(m, ir.CmpULt, idx, lw.num(m, i64(g.Types[ty].Len))), ir.AssertBounds, "array index out of bounds")
-	if g.Leaves(elem) == 0 || g.Leaves(ty) == 0 { return lw.leafN, true } // nothing to move
+	if g.Leaves(ty) == 0 {
+		// Nothing to move. An array without elements stopped above; its element needs a value.
+		if n.Op == NWithElem { return lw.leafN, true }
+		at, ok := lw.leaves(g.Leaves(elem))
+		for k := u32(0); ok && k < g.Leaves(elem); k++ { lw.leaf[at+k] = m.EmitConstInt(lw.block, lowInt2(g.LeafType(elem, k), lw.lay.Word), 0) }
+		if !ok { return 0, false }
+		return lw.part(g, elem, at), true
+	}
 	p := lw.slot[n.Dst]
 	lw.spill(g, m, ty, lw.low[n.A], p)
 	q := lw.emit(m, ir.Inst{Op: ir.OpIndexAddr, A: p, B: idx, C: g.Leaves(elem) * 8}, ir.TyRawPtr)
