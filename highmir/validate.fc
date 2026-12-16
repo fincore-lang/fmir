@@ -1,0 +1,343 @@
+// High-MIR Validator (`highmir/validate.fc`).
+//
+// Validate accepts a graph only if every type, use and region is correct. Later stages
+// (eval.fc, lower.fc) rely on it. It reports the first error of each function.
+//
+// Refined types. A plain value may be used where a refined type is expected and the other way
+// round, as long as the base types are equal. The predicate is then an obligation that the
+// interpreter and the generated code check at the transition: at function entry for
+// parameters, at `ret`, at `yield` and at `refine`. Static proofs are not part of this stage.
+package highmir pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	EOk           u8 = 0
+	EFull         u8 = 1  // a graph table is full
+	EName         u8 = 2  // empty, malformed or duplicate function name
+	EType         u8 = 3  // a type is malformed or unsupported here
+	EOperand      u8 = 4  // operand or argument of the wrong type
+	EArgCount     u8 = 5
+	EUndefined    u8 = 6  // value used before its definition, or of another function
+	EScope        u8 = 7  // value of a closed region (for example a sibling branch)
+	EPredBool     u8 = 8  // the predicate is not bool
+	EPredType     u8 = 9  // an operation inside a predicate has operands of the wrong type
+	EPredScope    u8 = 10 // the predicate refers to a value that is not visible
+	EEscape       u8 = 11 // a local array leaves the operations that may use it
+	EStructure    u8 = 12 // region without terminator, code after it, or a shared region
+	EDepth        u8 = 13
+	ENode         u8 = 14 // unknown operation, overflow rule or constant
+
+	MaxErrors usize = 32
+
+	visNone   u8 = 0
+	visOpen   u8 = 1
+	visClosed u8 = 2
+)
+
+type Error struct {
+	Code   u8
+	Func   u32
+	Node   u32 // 0 = the signature
+	Value  u32 // 0 = none
+	MsgOff u32
+	MsgLen u32
+}
+
+type Check struct {
+	OK         bool
+	Errors     [MaxErrors]Error
+	ErrorCount u32
+	Buf        [8192]byte
+	BufLen     usize
+
+	// Scratch
+	vis        [MaxValues]u8
+	regionSeen [MaxRegions]bool
+	opened     [MaxValues]u32
+	openTop    u32
+	fn         u32
+	node       u32
+}
+
+// Message returns the text of error `i`.
+func (c const *Check) Message(i u32) const []byte {
+	if i >= c.ErrorCount || usize(i) >= MaxErrors { return c.Buf[:0] }
+	o := usize(c.Errors[i].MsgOff)
+	return c.Buf[o : o+usize(c.Errors[i].MsgLen)]
+}
+
+func (c *Check) fail(g const *Graph, code u8, v u32, what string) bool {
+	c.OK = false
+	if usize(c.ErrorCount) >= MaxErrors { return false }
+	start := c.BufLen
+	b := c.Buf[:]
+	ir.BufAppendStr(b, &c.BufLen, "highmir: @")
+	ir.BufAppendBytes(b, &c.BufLen, g.Name(c.fn))
+	if c.node != 0 {
+		n := &g.Nodes[c.node]
+		ir.BufAppendStr(b, &c.BufLen, ": ")
+		if n.Dst != 0 && n.Dst < g.ValueCount {
+			ir.BufAppendByte(b, &c.BufLen, '%')
+			ir.BufAppendU64(b, &c.BufLen, u64(g.Values[n.Dst].Local))
+			ir.BufAppendStr(b, &c.BufLen, " = ")
+		}
+		ir.BufAppendStr(b, &c.BufLen, OpName(n.Op))
+	} else {
+		ir.BufAppendStr(b, &c.BufLen, ": signature")
+	}
+	ir.BufAppendStr(b, &c.BufLen, ": ")
+	if v != 0 && v < g.ValueCount {
+		ir.BufAppendStr(b, &c.BufLen, "value %")
+		ir.BufAppendU64(b, &c.BufLen, u64(g.Values[v].Local))
+		ir.BufAppendByte(b, &c.BufLen, ' ')
+	}
+	ir.BufAppendStr(b, &c.BufLen, what)
+	c.Errors[c.ErrorCount] = Error{Code: code, Func: c.fn, Node: c.node, Value: v, MsgOff: u32(start), MsgLen: u32(c.BufLen - start)}
+	c.ErrorCount++
+	return false
+}
+
+func (c *Check) open(v u32) {
+	if v == 0 || usize(v) >= MaxValues || usize(c.openTop) >= MaxValues { return }
+	c.vis[v] = visOpen
+	c.opened[c.openTop] = v
+	c.openTop++
+}
+
+func (c *Check) closeTo(mark u32) {
+	for c.openTop > mark {
+		c.openTop--
+		c.vis[c.opened[c.openTop]] = visClosed
+	}
+}
+
+// predType checks predicate node `p` and returns its type. `selfTy` is the refined base.
+func (c *Check) predType(g const *Graph, p u32, selfTy u32, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return TNone, c.fail(g, EDepth, 0, "predicate is nested too deep") }
+	if p == 0 || p >= g.PredCount { return TNone, c.fail(g, EPredType, 0, "predicate is missing") }
+	n := g.Preds[p]
+	if n.Op == PSelf { return selfTy, true }
+	if n.Op == PU8 {
+		if n.A > 255 { return TNone, c.fail(g, EPredType, 0, "predicate constant does not fit in u8") }
+		return TU8, true
+	}
+	if n.Op == PBool {
+		if n.A > 1 { return TNone, c.fail(g, EPredType, 0, "predicate constant is not true or false") }
+		return TBool, true
+	}
+	if n.Op == PValue {
+		if n.A == 0 || n.A >= g.ValueCount || g.Values[n.A].Func != c.fn || c.vis[n.A] == visNone {
+			return TNone, c.fail(g, EPredScope, n.A, "in a predicate is not defined at this point")
+		}
+		if c.vis[n.A] == visClosed {
+			return TNone, c.fail(g, EPredScope, n.A, "in a predicate belongs to a closed branch and is not visible here")
+		}
+		ty := g.Erase(g.TypeOf(n.A))
+		if ty != TU8 && ty != TBool { return TNone, c.fail(g, EEscape, n.A, "in a predicate is an array; a predicate can refer only to u8 and bool") }
+		return ty, true
+	}
+	a, okA := c.predType(g, n.A, selfTy, depth-1)
+	if !okA { return TNone, false }
+	if n.Op == PNot {
+		if a != TBool { return TNone, c.fail(g, EPredType, 0, "`not` in a predicate needs bool") }
+		return TBool, true
+	}
+	b, okB := c.predType(g, n.B, selfTy, depth-1)
+	if !okB { return TNone, false }
+	if n.Op == PAnd || n.Op == POr {
+		if a != TBool || b != TBool { return TNone, c.fail(g, EPredType, 0, "`and` and `or` in a predicate need bool") }
+		return TBool, true
+	}
+	if n.Op == PUlt || n.Op == PUle {
+		if a != TU8 || b != TU8 { return TNone, c.fail(g, EPredType, 0, "`ult` and `ule` in a predicate need u8") }
+		return TBool, true
+	}
+	if n.Op == PEq || n.Op == PNe {
+		if a != b { return TNone, c.fail(g, EPredType, 0, "`eq` and `ne` in a predicate need two operands of one type") }
+		return TBool, true
+	}
+	return TNone, c.fail(g, EPredType, 0, "unknown operation in a predicate")
+}
+
+// scalarType checks a type used for a parameter, a result or a scalar value, at the current point.
+func (c *Check) scalarType(g const *Graph, ty u32) bool {
+	k := g.KindOf(ty)
+	if k == TKU8 || k == TKBool { return true }
+	if k == TKArray { return c.fail(g, EEscape, 0, "an array type is not allowed here; a local array cannot leave its function or branch") }
+	if k != TKRefined { return c.fail(g, EType, 0, "type is missing") }
+	base := g.Types[ty].Elem
+	if base != TU8 && base != TBool { return c.fail(g, EType, 0, "a refined type needs the base u8 or bool") }
+	pt, ok := c.predType(g, g.Types[ty].Pred, base, MaxDepth)
+	if !ok { return false }
+	if pt != TBool { return c.fail(g, EPredBool, 0, "the predicate of a refined type must have type bool, it has type u8") }
+	return true
+}
+
+func (c *Check) use(g const *Graph, v u32) bool {
+	if v == 0 || v >= g.ValueCount { return c.fail(g, EUndefined, 0, "operand is missing") }
+	if g.Values[v].Func != c.fn { return c.fail(g, EUndefined, v, "belongs to another function") }
+	if c.vis[v] == visNone { return c.fail(g, EUndefined, v, "is used before its definition") }
+	if c.vis[v] == visClosed { return c.fail(g, EScope, v, "belongs to a closed branch and is not visible here") }
+	return true
+}
+
+// useAs checks that `v` is visible and has the representation type `want`.
+func (c *Check) useAs(g const *Graph, v u32, want u32) bool {
+	if !c.use(g, v) { return false }
+	ty := g.Erase(g.TypeOf(v))
+	if g.KindOf(ty) == TKArray {
+		return c.fail(g, EEscape, v, "is a local array; only `read` and `write` can use it, passing it on is not supported")
+	}
+	if ty == want { return true }
+	if want == TU8 { return c.fail(g, EOperand, v, "must have type u8, it has type bool") }
+	return c.fail(g, EOperand, v, "must have type bool, it has type u8")
+}
+
+func (c *Check) useArray(g const *Graph, v u32) bool {
+	if !c.use(g, v) { return false }
+	if g.KindOf(g.TypeOf(v)) != TKArray { return c.fail(g, EOperand, v, "must be a local array") }
+	return true
+}
+
+func (c *Check) dstIs(g const *Graph, want u32) bool {
+	if g.TypeOf(g.Nodes[c.node].Dst) == want { return true }
+	return c.fail(g, EType, 0, "result has the wrong type")
+}
+
+// region checks one region. `result` is the type of its `yield` (or of `ret` for a body).
+func (c *Check) region(g const *Graph, r u32, isBody bool, result u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return c.fail(g, EDepth, 0, "regions are nested too deep") }
+	if r == 0 || r >= g.RegionCount || g.Regions[r].Func != c.fn || c.regionSeen[r] {
+		return c.fail(g, EStructure, 0, "region is missing or used twice")
+	}
+	c.regionSeen[r] = true
+	mark := c.openTop
+	owner := c.node
+	done := false
+	id := g.Regions[r].First
+	for step := u32(0); step < g.NodeCount && id != 0; step++ {
+		if id >= g.NodeCount { return c.fail(g, EStructure, 0, "node list is damaged") }
+		c.node = id
+		n := g.Nodes[id]
+		if done { return c.fail(g, EStructure, 0, "code after the end of a region") }
+		if n.Dst != 0 && (n.Dst >= g.ValueCount || g.Values[n.Dst].Func != c.fn || c.vis[n.Dst] != visNone) {
+			return c.fail(g, EStructure, n.Dst, "has a second definition")
+		}
+		op := n.Op
+		hasDst := op != NWrite && op != NYield && op != NRet && op != NIf
+		if hasDst != (n.Dst != 0) && op != NIf { return c.fail(g, EStructure, 0, "result is missing or not allowed") }
+		if op == NConst {
+			ty := g.TypeOf(n.Dst)
+			if (ty != TU8 || n.Imm > 255) && (ty != TBool || n.Imm > 1) { return c.fail(g, ENode, 0, "constant does not fit in its type") }
+		} else if op == NUlt || op == NUle {
+			if !c.useAs(g, n.A, TU8) || !c.useAs(g, n.B, TU8) || !c.dstIs(g, TBool) { return false }
+		} else if op == NEq || op == NNe {
+			if !c.use(g, n.A) || !c.use(g, n.B) { return false }
+			want := g.Erase(g.TypeOf(n.A))
+			if want != TBool { want = TU8 }
+			if !c.useAs(g, n.A, want) || !c.useAs(g, n.B, want) || !c.dstIs(g, TBool) { return false }
+		} else if op == NAdd || op == NSub || op == NMul {
+			if n.Mode != ModeWrap && n.Mode != ModeTrap { return c.fail(g, ENode, 0, "arithmetic needs an overflow rule: wrap or trap") }
+			if !c.useAs(g, n.A, TU8) || !c.useAs(g, n.B, TU8) || !c.dstIs(g, TU8) { return false }
+		} else if op == NAnd || op == NOr {
+			if !c.useAs(g, n.A, TBool) || !c.useAs(g, n.B, TBool) || !c.dstIs(g, TBool) { return false }
+		} else if op == NNot {
+			if !c.useAs(g, n.A, TBool) || !c.dstIs(g, TBool) { return false }
+		} else if op == NRefine {
+			ty := g.TypeOf(n.Dst)
+			if g.KindOf(ty) != TKRefined { return c.fail(g, EType, 0, "`refine` needs a refined type") }
+			if !c.scalarType(g, ty) || !c.useAs(g, n.A, g.Erase(ty)) { return false }
+		} else if op == NIf {
+			ty := g.TypeOf(n.Dst)
+			if !c.useAs(g, n.A, TBool) { return false }
+			// The result type belongs to the outer region: checked before the branches open.
+			if n.Dst != 0 && !c.scalarType(g, ty) { return false }
+			if !c.region(g, n.Then, false, ty, depth-1) || !c.region(g, n.Else, false, ty, depth-1) { return false }
+			c.node = id
+		} else if op == NCall {
+			if n.Callee >= g.FuncCount { return c.fail(g, EOperand, 0, "callee does not exist") }
+			if n.ArgCount != g.Funcs[n.Callee].ParamCount || u64(n.ArgStart)+u64(n.ArgCount) > u64(g.ArgCount) {
+				return c.fail(g, EArgCount, 0, "wrong number of arguments")
+			}
+			for k := u32(0); k < n.ArgCount; k++ {
+				want := g.Erase(g.TypeOf(g.Param(n.Callee, k)))
+				if want != TBool { want = TU8 }
+				if !c.useAs(g, g.Args[n.ArgStart+k], want) { return false }
+			}
+			if !c.dstIs(g, g.Erase(g.Funcs[n.Callee].Result)) { return false }
+		} else if op == NAlloc {
+			ty := g.TypeOf(n.Dst)
+			if g.KindOf(ty) != TKArray { return c.fail(g, EType, 0, "`alloc` needs an array type") }
+			at := g.Types[ty]
+			if at.Elem != TU8 && at.Elem != TBool { return c.fail(g, EType, 0, "array elements must have type u8 or bool") }
+			if at.Len == 0 || at.Len > MaxArrayLen { return c.fail(g, EType, 0, "array length must be between 1 and 1024") }
+		} else if op == NRead {
+			if !c.useArray(g, n.A) || !c.useAs(g, n.B, TU8) || !c.dstIs(g, g.Types[g.TypeOf(n.A)].Elem) { return false }
+		} else if op == NWrite {
+			if !c.useArray(g, n.A) || !c.useAs(g, n.B, TU8) || !c.useAs(g, n.C, g.Types[g.TypeOf(n.A)].Elem) { return false }
+		} else if op == NYield || op == NRet {
+			if (op == NRet) != isBody { return c.fail(g, EStructure, 0, "a function body ends with `ret`, a branch ends with `yield`") }
+			done = true
+			if result == TNone {
+				if n.A != 0 { return c.fail(g, EOperand, n.A, "is not expected: this `if` has no result") }
+			} else if n.A == 0 {
+				return c.fail(g, EOperand, 0, "result value is missing")
+			} else if !c.useAs(g, n.A, g.Erase(result)) {
+				return false
+			}
+		} else {
+			return c.fail(g, ENode, 0, "unknown operation")
+		}
+		if n.Dst != 0 { c.open(n.Dst) }
+		id = n.Next
+	}
+	if !done {
+		c.node = owner
+		return c.fail(g, EStructure, 0, "a region has no `ret` or `yield` at its end")
+	}
+	c.closeTo(mark)
+	return true
+}
+
+func isNameByte(b byte, first bool) bool {
+	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' { return true }
+	return !first && ((b >= '0' && b <= '9') || b == '.')
+}
+
+func (c *Check) function(g const *Graph, f u32) bool {
+	c.fn = f
+	c.node = 0
+	fn := g.Funcs[f]
+	name := g.Name(f)
+	if len(name) == 0 { return c.fail(g, EName, 0, "function name is empty") }
+	for i := usize(0); i < len(name); i++ {
+		if !isNameByte(name[i], i == 0) { return c.fail(g, EName, 0, "function name has a character other than letters, digits, `_` and `.`") }
+	}
+	if first, _ := g.FindFunc(name); first != f { return c.fail(g, EName, 0, "function name is not unique") }
+	// A parameter type can refer to earlier parameters, the result type to all of them.
+	for k := u32(0); k < fn.ParamCount; k++ {
+		p := g.Param(f, k)
+		if !c.scalarType(g, g.TypeOf(p)) { return false }
+		c.open(p)
+	}
+	if !c.scalarType(g, fn.Result) { return false }
+	return c.region(g, fn.Body, true, fn.Result, MaxDepth)
+}
+
+// Validate checks every function of `g`. The result and the messages are in `c`.
+func Validate(g const *Graph, c *Check) bool {
+	c.OK = true
+	c.ErrorCount = 0
+	c.BufLen = 0
+	c.openTop = 0
+	c.fn = 0
+	c.node = 0
+	if g.Full { return c.fail(g, EFull, 0, "a graph table is full, the graph is not complete") }
+	for v := u32(0); v < g.ValueCount; v++ { c.vis[v] = visNone }
+	for r := u32(0); r < g.RegionCount; r++ { c.regionSeen[r] = false }
+	for f := u32(0); f < g.FuncCount; f++ { _ = c.function(g, f) }
+	return c.OK
+}

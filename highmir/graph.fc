@@ -1,0 +1,365 @@
+// High-MIR Graph (`highmir/graph.fc`).
+//
+// A typed graph above the Low-MIR `ir.Module`. Control is structured: a function body is a
+// region, `if` owns two regions, and a region ends with `yield` or `ret`. Every value has one
+// definition. ir.Module stays the Low-MIR interface; lower.fc translates to it.
+//
+// Evaluation order: the nodes of a region run in list order, so operands are complete before
+// the node that uses them. Arguments of a call were evaluated by earlier nodes, from left to
+// right. Predicates have no effects and evaluate both operands, left first.
+//
+// Arithmetic on u8 names its overflow rule: `wrap` is modulo 256, `trap` stops the program.
+//
+// The builder never fails in the middle. It only reports full tables (Graph.Full); all other
+// mistakes are reported by Validate.
+package highmir pure
+
+const (
+	MaxTypes    usize = 2048
+	MaxPreds    usize = 8192
+	MaxValues   usize = 16384
+	MaxNodes    usize = 16384
+	MaxRegions  usize = 8192
+	MaxFuncs    usize = 512
+	MaxArgs     usize = 16384
+	MaxNameBuf  usize = 32768
+	MaxArrayLen u32   = 1024
+	MaxDepth    u32   = 64 // nesting of regions and of predicates
+
+	// Types. The scalar types have fixed IDs. Type 0 is "no value".
+	TNone u32 = 0
+	TU8   u32 = 1
+	TBool u32 = 2
+
+	TKNone    u8 = 0
+	TKU8      u8 = 1
+	TKBool    u8 = 2
+	TKArray   u8 = 3 // [Len]Elem
+	TKRefined u8 = 4 // {v: Elem | Pred(v)}
+
+	// Predicate nodes
+	PSelf  u8 = 1 // the refined value
+	PValue u8 = 2 // a parameter or a value that is visible where the type is used (A = ValueID)
+	PU8    u8 = 3 // constant A
+	PBool  u8 = 4 // constant A (0 or 1)
+	PUlt   u8 = 5
+	PUle   u8 = 6
+	PEq    u8 = 7
+	PNe    u8 = 8
+	PAnd   u8 = 9
+	POr    u8 = 10
+	PNot   u8 = 11
+
+	// Nodes
+	NConst  u8 = 1  // Dst = Imm
+	NUlt    u8 = 2  // Dst = A < B, unsigned
+	NUle    u8 = 3  // Dst = A <= B, unsigned
+	NEq     u8 = 4
+	NNe     u8 = 5
+	NAdd    u8 = 6  // Dst = A + B, overflow rule in Mode
+	NSub    u8 = 7
+	NMul    u8 = 8
+	NAnd    u8 = 9  // bool
+	NOr     u8 = 10 // bool
+	NNot    u8 = 11 // bool
+	NRefine u8 = 12 // Dst = A after a check of the refined type of Dst
+	NIf     u8 = 13 // Dst = A ? yield of Then : yield of Else
+	NCall   u8 = 14 // Dst = Callee(Args...)
+	NAlloc  u8 = 15 // Dst = new zeroed local array, alive until the function returns
+	NRead   u8 = 16 // Dst = A[B]; an index out of bounds traps
+	NWrite  u8 = 17 // A[B] = C
+	NYield  u8 = 18 // result A of the enclosing branch (0 = no result)
+	NRet    u8 = 19 // result A of the function
+
+	ModeNone u8 = 0
+	ModeWrap u8 = 1
+	ModeTrap u8 = 2
+)
+
+type Type struct {
+	Kind u8
+	Elem u32 // array element or refined base
+	Len  u32
+	Pred u32
+}
+
+type Pred struct {
+	Op u8
+	A  u32
+	B  u32
+}
+
+type Value struct {
+	Type  u32
+	Func  u32
+	Local u32 // creation order inside the function
+}
+
+type Node struct {
+	Op       u8
+	Mode     u8
+	Dst      u32
+	A        u32
+	B        u32
+	C        u32
+	Imm      u32
+	Callee   u32
+	ArgStart u32
+	ArgCount u32
+	Then     u32
+	Else     u32
+	Next     u32 // next node of the region, 0 = last
+}
+
+type Region struct {
+	Func  u32
+	First u32
+	Last  u32
+}
+
+type Func struct {
+	NameOff    u32
+	NameLen    u32
+	Result     u32 // TypeID
+	Body       u32
+	ParamCount u32 // the parameters are the values with Local 0..ParamCount-1
+	FirstParam u32
+	ValCount   u32
+}
+
+// Graph holds one module. Index 0 of every table except Funcs is reserved.
+type Graph struct {
+	Types       [MaxTypes]Type
+	TypeCount   u32
+	Preds       [MaxPreds]Pred
+	PredCount   u32
+	Values      [MaxValues]Value
+	ValueCount  u32
+	Nodes       [MaxNodes]Node
+	NodeCount   u32
+	Regions     [MaxRegions]Region
+	RegionCount u32
+	Funcs       [MaxFuncs]Func
+	FuncCount   u32
+	Args        [MaxArgs]u32
+	ArgCount    u32
+	Params      [MaxArgs]u32 // ValueIDs; Func.FirstParam is an index here
+	ParamCount  u32
+	Names       [MaxNameBuf]byte
+	NameLen     u32
+	Full        bool // a table is full; the graph is not complete
+}
+
+func (g *Graph) Reset() {
+	g.Types[0] = Type{}
+	g.Types[TU8] = Type{Kind: TKU8}
+	g.Types[TBool] = Type{Kind: TKBool}
+	g.TypeCount = 3
+	g.PredCount = 1
+	g.ValueCount = 1
+	g.NodeCount = 1
+	g.RegionCount = 1
+	g.FuncCount = 0
+	g.ArgCount = 0
+	g.ParamCount = 0
+	g.NameLen = 0
+	g.Full = false
+}
+
+func (g const *Graph) KindOf(ty u32) u8 {
+	if ty >= g.TypeCount { return TKNone }
+	return g.Types[ty].Kind
+}
+
+// Erase returns the representation type: a refined type has the representation of its base.
+func (g const *Graph) Erase(ty u32) u32 {
+	if g.KindOf(ty) == TKRefined { return g.Types[ty].Elem }
+	return ty
+}
+
+func (g const *Graph) TypeOf(v u32) u32 {
+	if v == 0 || v >= g.ValueCount { return TNone }
+	return g.Values[v].Type
+}
+
+func (g *Graph) addType(t Type) u32 {
+	if usize(g.TypeCount) >= MaxTypes { g.Full = true; return TNone }
+	g.Types[g.TypeCount] = t
+	g.TypeCount++
+	return g.TypeCount - 1
+}
+
+func (g *Graph) Array(elem u32, n u32) u32 {
+	for i := u32(3); i < g.TypeCount; i++ {
+		if g.Types[i].Kind == TKArray && g.Types[i].Elem == elem && g.Types[i].Len == n { return i }
+	}
+	return g.addType(Type{Kind: TKArray, Elem: elem, Len: n})
+}
+
+// Refine builds {v: base | pred(v)}.
+func (g *Graph) Refine(base u32, pred u32) u32 {
+	return g.addType(Type{Kind: TKRefined, Elem: base, Pred: pred})
+}
+
+// Pred adds a predicate node: PSelf, PValue(v), PU8(k), PBool(k), or an operation on predicates.
+func (g *Graph) Pred(op u8, a u32, b u32) u32 {
+	if usize(g.PredCount) >= MaxPreds { g.Full = true; return 0 }
+	g.Preds[g.PredCount] = Pred{Op: op, A: a, B: b}
+	g.PredCount++
+	return g.PredCount - 1
+}
+
+func (g *Graph) newRegion(f u32) u32 {
+	if usize(g.RegionCount) >= MaxRegions { g.Full = true; return 0 }
+	g.Regions[g.RegionCount] = Region{Func: f}
+	g.RegionCount++
+	return g.RegionCount - 1
+}
+
+func (g *Graph) newValue(f u32, ty u32) u32 {
+	if usize(g.ValueCount) >= MaxValues || f >= g.FuncCount { g.Full = true; return 0 }
+	g.Values[g.ValueCount] = Value{Type: ty, Func: f, Local: g.Funcs[f].ValCount}
+	g.Funcs[f].ValCount++
+	g.ValueCount++
+	return g.ValueCount - 1
+}
+
+// NewFunc starts a function. Add its parameters before its body.
+func (g *Graph) NewFunc(name const []byte) u32 {
+	if usize(g.FuncCount) >= MaxFuncs || usize(g.NameLen)+len(name) > MaxNameBuf { g.Full = true; return 0 }
+	f := g.FuncCount
+	g.FuncCount++
+	g.Funcs[f] = Func{NameOff: g.NameLen, NameLen: u32(len(name)), FirstParam: g.ParamCount}
+	for i := usize(0); i < len(name); i++ { g.Names[usize(g.NameLen)+i] = name[i] }
+	g.NameLen += u32(len(name))
+	g.Funcs[f].Body = g.newRegion(f)
+	return f
+}
+
+func (g *Graph) AddParam(f u32, ty u32) u32 {
+	if usize(g.ParamCount) >= MaxArgs { g.Full = true; return 0 }
+	v := g.newValue(f, ty)
+	if v == 0 { return 0 }
+	g.Params[g.ParamCount] = v
+	g.ParamCount++
+	g.Funcs[f].ParamCount++
+	return v
+}
+
+func (g *Graph) SetResult(f u32, ty u32) {
+	if f < g.FuncCount { g.Funcs[f].Result = ty }
+}
+
+func (g const *Graph) Body(f u32) u32 {
+	if f >= g.FuncCount { return 0 }
+	return g.Funcs[f].Body
+}
+
+func (g const *Graph) Param(f u32, i u32) u32 {
+	if f >= g.FuncCount || i >= g.Funcs[f].ParamCount { return 0 }
+	return g.Params[g.Funcs[f].FirstParam+i]
+}
+
+func (g const *Graph) Name(f u32) const []byte {
+	if f >= g.FuncCount { return g.Names[:0] }
+	o := usize(g.Funcs[f].NameOff)
+	return g.Names[o : o+usize(g.Funcs[f].NameLen)]
+}
+
+func (g const *Graph) FindFunc(name const []byte) (u32, bool) {
+	for f := u32(0); f < g.FuncCount; f++ {
+		if sameBytes(g.Name(f), name) { return f, true }
+	}
+	return 0, false
+}
+
+func sameBytes(a const []byte, b const []byte) bool {
+	if len(a) != len(b) { return false }
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != b[i] { return false }
+	}
+	return true
+}
+
+// add appends `n` to region `r`. With `ty` != TNone the node defines a value of that type.
+func (g *Graph) add(r u32, n Node, ty u32) u32 {
+	if r == 0 || r >= g.RegionCount || usize(g.NodeCount) >= MaxNodes { g.Full = true; return 0 }
+	if ty != TNone {
+		n.Dst = g.newValue(g.Regions[r].Func, ty)
+		if n.Dst == 0 { return 0 }
+	}
+	id := g.NodeCount
+	g.NodeCount++
+	g.Nodes[id] = n
+	if g.Regions[r].Last == 0 { g.Regions[r].First = id } else { g.Nodes[g.Regions[r].Last].Next = id }
+	g.Regions[r].Last = id
+	return id
+}
+
+func (g *Graph) value(node u32) u32 {
+	if node == 0 { return 0 }
+	return g.Nodes[node].Dst
+}
+
+func (g *Graph) ConstU8(r u32, k u32) u32 { return g.value(g.add(r, Node{Op: NConst, Imm: k}, TU8)) }
+
+func (g *Graph) ConstBool(r u32, b bool) u32 {
+	var k u32 = 0
+	if b { k = 1 }
+	return g.value(g.add(r, Node{Op: NConst, Imm: k}, TBool))
+}
+
+// Compare adds NUlt, NUle, NEq or NNe.
+func (g *Graph) Compare(r u32, op u8, a u32, b u32) u32 { return g.value(g.add(r, Node{Op: op, A: a, B: b}, TBool)) }
+
+// Arith adds NAdd, NSub or NMul with overflow rule ModeWrap or ModeTrap.
+func (g *Graph) Arith(r u32, op u8, mode u8, a u32, b u32) u32 { return g.value(g.add(r, Node{Op: op, Mode: mode, A: a, B: b}, TU8)) }
+
+// Logic adds NAnd, NOr, or NNot (with b = 0).
+func (g *Graph) Logic(r u32, op u8, a u32, b u32) u32 { return g.value(g.add(r, Node{Op: op, A: a, B: b}, TBool)) }
+
+// RefineTo checks `v` against refined type `ty`; a false predicate traps.
+func (g *Graph) RefineTo(r u32, v u32, ty u32) u32 { return g.value(g.add(r, Node{Op: NRefine, A: v}, ty)) }
+
+// If adds a conditional with two empty regions. `ty` is the result type or TNone.
+func (g *Graph) If(r u32, cond u32, ty u32) u32 {
+	if r >= g.RegionCount { g.Full = true; return 0 }
+	f := g.Regions[r].Func
+	thenR := g.newRegion(f)
+	elseR := g.newRegion(f)
+	return g.add(r, Node{Op: NIf, A: cond, Then: thenR, Else: elseR}, ty)
+}
+
+func (g const *Graph) Then(node u32) u32 { return g.Nodes[node].Then }
+func (g const *Graph) Else(node u32) u32 { return g.Nodes[node].Else }
+func (g const *Graph) Result(node u32) u32 { return g.Nodes[node].Dst }
+
+// Call adds a call. The value has the representation type of the callee's result: the facts
+// of a refined result are checked inside the callee and are not carried to the caller.
+func (g *Graph) Call(r u32, callee u32, args const []u32) u32 {
+	var ty u32 = TU8
+	if callee < g.FuncCount { ty = g.Erase(g.Funcs[callee].Result) }
+	return g.callTyped(r, callee, args, ty)
+}
+
+func (g *Graph) callTyped(r u32, callee u32, args const []u32, ty u32) u32 {
+	if usize(g.ArgCount)+len(args) > MaxArgs { g.Full = true; return 0 }
+	start := g.ArgCount
+	for i := usize(0); i < len(args); i++ {
+		g.Args[g.ArgCount] = args[i]
+		g.ArgCount++
+	}
+	return g.value(g.add(r, Node{Op: NCall, Callee: callee, ArgStart: start, ArgCount: u32(len(args))}, ty))
+}
+
+func (g *Graph) Alloc(r u32, arrayTy u32) u32 { return g.value(g.add(r, Node{Op: NAlloc}, arrayTy)) }
+
+func (g *Graph) Read(r u32, arr u32, idx u32) u32 {
+	ty := TU8
+	if at := g.TypeOf(arr); g.KindOf(at) == TKArray { ty = g.Types[at].Elem }
+	return g.value(g.add(r, Node{Op: NRead, A: arr, B: idx}, ty))
+}
+
+func (g *Graph) Write(r u32, arr u32, idx u32, v u32) { _ = g.add(r, Node{Op: NWrite, A: arr, B: idx, C: v}, TNone) }
+func (g *Graph) Yield(r u32, v u32) { _ = g.add(r, Node{Op: NYield, A: v}, TNone) }
+func (g *Graph) Ret(r u32, v u32) { _ = g.add(r, Node{Op: NRet, A: v}, TNone) }

@@ -11,6 +11,7 @@ build:
 test:
 	$(FINC) test -v ./ir
 	$(FINC) test -v ./eval
+	$(FINC) test -v ./highmir
 
 clean:
 	rm -rf bin

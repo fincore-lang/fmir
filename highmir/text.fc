@@ -1,0 +1,292 @@
+// Canonical Text of High-MIR (`highmir/text.fc`).
+//
+// One line is one node and one node is one line; there are no nested expressions, default
+// values, comments or other shortcuts. Values are numbered in the order of their definition.
+// The names %0, %1, ... are positions, not stored names.
+//
+//   func @clamp(%0: u8, %1: {u8 | ne(self, 0)}) -> {u8 | ule(self, %1)} {
+//     %2: bool = ult %0, %1
+//     %3: u8 = if %2 {
+//       yield %0
+//     } else {
+//       yield %1
+//     }
+//     ret %3
+//   }
+//
+// Parse accepts any white space between tokens; Print always writes the canonical form.
+// Parse checks syntax and names. Types, scopes and predicates are checked by Validate.
+package highmir pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+func OpName(op u8) string {
+	if op == NConst { return "const" }
+	if op == NUlt { return "ult" }
+	if op == NUle { return "ule" }
+	if op == NEq { return "eq" }
+	if op == NNe { return "ne" }
+	if op == NAdd { return "add" }
+	if op == NSub { return "sub" }
+	if op == NMul { return "mul" }
+	if op == NAnd { return "and" }
+	if op == NOr { return "or" }
+	if op == NNot { return "not" }
+	if op == NRefine { return "refine" }
+	if op == NIf { return "if" }
+	if op == NCall { return "call" }
+	if op == NAlloc { return "alloc" }
+	if op == NRead { return "read" }
+	if op == NWrite { return "write" }
+	if op == NYield { return "yield" }
+	if op == NRet { return "ret" }
+	return "unknown"
+}
+
+func predOpName(op u8) string {
+	if op == PUlt { return "ult" }
+	if op == PUle { return "ule" }
+	if op == PEq { return "eq" }
+	if op == PNe { return "ne" }
+	if op == PAnd { return "and" }
+	if op == POr { return "or" }
+	if op == PNot { return "not" }
+	return "unknown"
+}
+
+// Numbering maps ValueIDs to their position in the canonical order.
+type Numbering struct {
+	Num  [MaxValues]u32
+	next u32
+}
+
+func (nb *Numbering) region(g const *Graph, r u32, depth u32) decreases(depth) {
+	if depth == 0 || r >= g.RegionCount { return }
+	id := g.Regions[r].First
+	for step := u32(0); step < g.NodeCount && id != 0; step++ {
+		n := g.Nodes[id]
+		if n.Dst != 0 { nb.Num[n.Dst] = nb.next; nb.next++ }
+		if n.Op == NIf {
+			nb.region(g, n.Then, depth-1)
+			nb.region(g, n.Else, depth-1)
+		}
+		id = n.Next
+	}
+}
+
+func (nb *Numbering) function(g const *Graph, f u32) {
+	nb.next = g.Funcs[f].ParamCount
+	for k := u32(0); k < g.Funcs[f].ParamCount; k++ { nb.Num[g.Param(f, k)] = k }
+	nb.region(g, g.Funcs[f].Body, MaxDepth)
+}
+
+type Printer struct {
+	nb   Numbering
+	pos  usize
+	full bool
+}
+
+func (p *Printer) str(out []byte, s string) {
+	if p.pos+len(const []byte(s)) > len(out) { p.full = true; return }
+	ir.BufAppendStr(out, &p.pos, s)
+}
+
+func (p *Printer) num(out []byte, k u32) {
+	if p.pos+10 > len(out) { p.full = true; return }
+	ir.BufAppendU64(out, &p.pos, u64(k))
+}
+
+func (p *Printer) val(out []byte, v u32) {
+	p.str(out, "%")
+	p.num(out, p.nb.Num[v])
+}
+
+func (p *Printer) pred(g const *Graph, out []byte, id u32, depth u32) decreases(depth) {
+	if depth == 0 || id == 0 || id >= g.PredCount { p.full = true; return }
+	n := g.Preds[id]
+	if n.Op == PSelf { p.str(out, "self"); return }
+	if n.Op == PValue { p.val(out, n.A); return }
+	if n.Op == PU8 { p.num(out, n.A); return }
+	if n.Op == PBool {
+		if n.A != 0 { p.str(out, "true") } else { p.str(out, "false") }
+		return
+	}
+	p.str(out, predOpName(n.Op))
+	p.str(out, "(")
+	p.pred(g, out, n.A, depth-1)
+	if n.Op != PNot {
+		p.str(out, ", ")
+		p.pred(g, out, n.B, depth-1)
+	}
+	p.str(out, ")")
+}
+
+func (p *Printer) ty(g const *Graph, out []byte, t u32) {
+	k := g.KindOf(t)
+	if k == TKU8 { p.str(out, "u8") } else if k == TKBool { p.str(out, "bool") } else if k == TKArray {
+		p.str(out, "[")
+		p.num(out, g.Types[t].Len)
+		p.str(out, "]")
+		if g.Types[t].Elem == TBool { p.str(out, "bool") } else { p.str(out, "u8") }
+	} else if k == TKRefined {
+		p.str(out, "{")
+		if g.Types[t].Elem == TBool { p.str(out, "bool") } else { p.str(out, "u8") }
+		p.str(out, " | ")
+		p.pred(g, out, g.Types[t].Pred, MaxDepth)
+		p.str(out, "}")
+	}
+}
+
+func (p *Printer) indent(out []byte, level u32) {
+	for i := u32(0); i < level; i++ { p.str(out, "  ") }
+}
+
+func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32) decreases(depth) {
+	if depth == 0 { p.full = true; return }
+	id := g.Regions[r].First
+	for at := u32(0); at < g.NodeCount && id != 0 && !p.full; at++ {
+		n := g.Nodes[id]
+		op := n.Op
+		p.indent(out, level)
+		if n.Dst != 0 {
+			p.val(out, n.Dst)
+			p.str(out, ": ")
+			p.ty(g, out, g.TypeOf(n.Dst))
+			p.str(out, " = ")
+		}
+		p.str(out, OpName(op))
+		if op == NConst {
+			p.str(out, " ")
+			if g.TypeOf(n.Dst) == TBool {
+				if n.Imm != 0 { p.str(out, "true") } else { p.str(out, "false") }
+			} else { p.num(out, n.Imm) }
+		} else if op == NRead || op == NWrite {
+			p.str(out, " ")
+			p.val(out, n.A)
+			p.str(out, "[")
+			p.val(out, n.B)
+			p.str(out, "]")
+			if op == NWrite { p.str(out, ", "); p.val(out, n.C) }
+		} else if op == NCall {
+			p.str(out, " @")
+			if p.pos+len(g.Name(n.Callee)) <= len(out) { ir.BufAppendBytes(out, &p.pos, g.Name(n.Callee)) } else { p.full = true }
+			p.str(out, "(")
+			for k := u32(0); k < n.ArgCount; k++ {
+				if k > 0 { p.str(out, ", ") }
+				p.val(out, g.Args[n.ArgStart+k])
+			}
+			p.str(out, ")")
+		} else if op == NIf {
+			p.str(out, " ")
+			p.val(out, n.A)
+			p.str(out, " {\n")
+			p.region(g, out, n.Then, level+1, depth-1)
+			p.indent(out, level)
+			p.str(out, "} else {\n")
+			p.region(g, out, n.Else, level+1, depth-1)
+			p.indent(out, level)
+			p.str(out, "}")
+		} else {
+			if n.Mode == ModeWrap { p.str(out, ".wrap") } else if n.Mode == ModeTrap { p.str(out, ".trap") }
+			if n.A != 0 { p.str(out, " "); p.val(out, n.A) }
+			if n.B != 0 { p.str(out, ", "); p.val(out, n.B) }
+		}
+		p.str(out, "\n")
+		id = n.Next
+	}
+}
+
+// Print writes a validated graph as canonical text. Returns false when `out` is too small.
+func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
+	p.pos = 0
+	p.full = false
+	for f := u32(0); f < g.FuncCount && !p.full; f++ {
+		p.nb.function(g, f)
+		if f > 0 { p.str(out, "\n") }
+		p.str(out, "func @")
+		if p.pos+len(g.Name(f)) <= len(out) { ir.BufAppendBytes(out, &p.pos, g.Name(f)) } else { p.full = true }
+		p.str(out, "(")
+		for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
+			if k > 0 { p.str(out, ", ") }
+			p.val(out, g.Param(f, k))
+			p.str(out, ": ")
+			p.ty(g, out, g.TypeOf(g.Param(f, k)))
+		}
+		p.str(out, ") -> ")
+		p.ty(g, out, g.Funcs[f].Result)
+		p.str(out, " {\n")
+		p.region(g, out, g.Funcs[f].Body, 1, MaxDepth)
+		p.str(out, "}\n")
+	}
+	return p.pos, !p.full
+}
+
+// Comparer decides whether two graphs are the same program up to table positions.
+type Comparer struct {
+	a Numbering
+	b Numbering
+}
+
+func (c *Comparer) sameVal(x u32, y u32) bool {
+	if x == 0 || y == 0 { return x == y }
+	return c.a.Num[x] == c.b.Num[y]
+}
+
+func (c *Comparer) samePred(a const *Graph, b const *Graph, x u32, y u32, depth u32) bool decreases(depth) {
+	if depth == 0 || x == 0 || y == 0 { return false }
+	p := a.Preds[x]
+	q := b.Preds[y]
+	if p.Op != q.Op { return false }
+	if p.Op == PSelf { return true }
+	if p.Op == PValue { return c.sameVal(p.A, q.A) }
+	if p.Op == PU8 || p.Op == PBool { return p.A == q.A }
+	if !c.samePred(a, b, p.A, q.A, depth-1) { return false }
+	return p.Op == PNot || c.samePred(a, b, p.B, q.B, depth-1)
+}
+
+func (c *Comparer) sameType(a const *Graph, b const *Graph, x u32, y u32) bool {
+	k := a.KindOf(x)
+	if k != b.KindOf(y) { return false }
+	if k == TKArray { return a.Types[x].Len == b.Types[y].Len && a.Types[x].Elem == b.Types[y].Elem }
+	if k == TKRefined { return a.Types[x].Elem == b.Types[y].Elem && c.samePred(a, b, a.Types[x].Pred, b.Types[y].Pred, MaxDepth) }
+	return true
+}
+
+func (c *Comparer) sameRegion(a const *Graph, b const *Graph, r u32, s u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return false }
+	x := a.Regions[r].First
+	y := b.Regions[s].First
+	for at := u32(0); at < a.NodeCount && x != 0 && y != 0; at++ {
+		n := a.Nodes[x]
+		o := b.Nodes[y]
+		if n.Op != o.Op || n.Mode != o.Mode || n.Imm != o.Imm || n.Callee != o.Callee || n.ArgCount != o.ArgCount { return false }
+		if !c.sameVal(n.Dst, o.Dst) || !c.sameVal(n.A, o.A) || !c.sameVal(n.B, o.B) || !c.sameVal(n.C, o.C) { return false }
+		if !c.sameType(a, b, a.TypeOf(n.Dst), b.TypeOf(o.Dst)) { return false }
+		for k := u32(0); k < n.ArgCount; k++ {
+			if !c.sameVal(a.Args[n.ArgStart+k], b.Args[o.ArgStart+k]) { return false }
+		}
+		if n.Op == NIf && (!c.sameRegion(a, b, n.Then, o.Then, depth-1) || !c.sameRegion(a, b, n.Else, o.Else, depth-1)) { return false }
+		x = n.Next
+		y = o.Next
+	}
+	return x == y
+}
+
+// Equal compares two validated graphs: functions by position and name, types by structure,
+// values by position, every field of every node.
+func Equal(a const *Graph, b const *Graph, c *Comparer) bool {
+	if a.FuncCount != b.FuncCount { return false }
+	for f := u32(0); f < a.FuncCount; f++ {
+		if !sameBytes(a.Name(f), b.Name(f)) || a.Funcs[f].ParamCount != b.Funcs[f].ParamCount { return false }
+		c.a.function(a, f)
+		c.b.function(b, f)
+		for k := u32(0); k < a.Funcs[f].ParamCount; k++ {
+			if !c.sameType(a, b, a.TypeOf(a.Param(f, k)), b.TypeOf(b.Param(f, k))) { return false }
+		}
+		if !c.sameType(a, b, a.Funcs[f].Result, b.Funcs[f].Result) { return false }
+		if !c.sameRegion(a, b, a.Funcs[f].Body, b.Funcs[f].Body, MaxDepth) { return false }
+	}
+	return true
+}

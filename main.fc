@@ -1,10 +1,11 @@
 // Standalone fMIR Trusted Kernel CLI (`main.fc`).
-// Commands: fmir version | fmir dump | fmir validate | fmir run
+// Commands: fmir version | fmir dump | fmir validate | fmir run | fmir samples
 package main with Stdio, Env
 
 import (
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/highmir/samples"
 )
 
 func buildDemoModule(m *ir.Module) {
@@ -65,6 +66,21 @@ func main() error with Stdio, Env {
 	cb := const []byte(cmd)
 	if ir.BytesEqStr(cb, "version") {
 		_ = Stdio.WriteStdout(const []byte("fmir v0.3.7 (Universal Proof-Carrying Zero-GC MIR Trusted Kernel)\n"))
+		return nil
+	}
+	if ir.BytesEqStr(cb, "samples") {
+		// One line per case: name, two arguments, expected value or "trap". Input of
+		// highmir/samples/go/a1_samples.go.
+		for i := u32(0); i < samples.Count; i++ {
+			sm := samples.Get(i)
+			for k := usize(0); k < sm.CaseN; k++ {
+				c := sm.Cases[k]
+				var line [128]byte
+				n := formatTo(line[:], "%s %d %d %d\n", sm.Name, c.A, c.B, c.Want)
+				if c.Want >= samples.TrapBit { n = formatTo(line[:], "%s %d %d trap\n", sm.Name, c.A, c.B) }
+				_ = Stdio.WriteStdout(line[:n])
+			}
+		}
 		return nil
 	}
 	region r {

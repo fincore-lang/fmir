@@ -1,0 +1,213 @@
+// Lowering from High-MIR to Low-MIR (`highmir/lower.fc`).
+//
+// The result is a normal ir.Module in strict SSA form (ir.ValidateModuleStrict):
+//   if with a result  -> OpAlloca slot before the branch, OpStore in each branch, OpLoad after
+//   u8 arithmetic     -> 64-bit arithmetic, then a range check (trap) or OpCast/CastTrunc
+//   refined types     -> the predicate as Low-MIR code and OpAssert at the same transitions
+//   local array       -> OpAlloca and OpZeroInit; OpAssert/AssertBounds before each access
+// Function `f` of the graph becomes FuncID `f` of the module.
+package highmir pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+type Lowering struct {
+	Check Check // result of the validation; its messages explain a failure
+	Error string // failure after validation: a Low-MIR table is full
+	low   [MaxValues]u32
+	block u32
+	fid   u32
+}
+
+func lowType(g const *Graph, ty u32) u32 {
+	if g.Erase(ty) == TBool { return ir.TyBool }
+	return ir.TyU8
+}
+
+func (lw *Lowering) emit(m *ir.Module, ins ir.Inst, ty u32) u32 {
+	if ty != ir.TyVoid {
+		ins.Dst = m.NewVal(ty)
+		if ins.TypeID == 0 { ins.TypeID = ty }
+	}
+	_ = m.Emit(lw.block, ins)
+	return ins.Dst
+}
+
+func (lw *Lowering) assertTrue(m *ir.Module, cond u32, kind u8, why string) {
+	_ = lw.emit(m, ir.Inst{Op: ir.OpAssert, Aux: kind, A: cond, B: m.Strings.InternStr(why)}, ir.TyVoid)
+}
+
+func (lw *Lowering) cmp(m *ir.Module, op u8, a u32, b u32) u32 {
+	return m.EmitCmp(lw.block, op, a, b)
+}
+
+func (lw *Lowering) pred(g const *Graph, m *ir.Module, p u32, self u32, depth u32) u32 decreases(depth) {
+	if depth == 0 || p == 0 { return 0 }
+	n := g.Preds[p]
+	if n.Op == PSelf { return self }
+	if n.Op == PValue { return lw.low[n.A] }
+	if n.Op == PU8 { return m.EmitConstInt(lw.block, ir.TyU8, i64(n.A)) }
+	if n.Op == PBool { return m.EmitConstInt(lw.block, ir.TyBool, i64(n.A)) }
+	a := lw.pred(g, m, n.A, self, depth-1)
+	if n.Op == PNot { return lw.emit(m, ir.Inst{Op: ir.OpUnary, Aux: ir.UnNot, A: a}, ir.TyBool) }
+	b := lw.pred(g, m, n.B, self, depth-1)
+	if n.Op == PUlt { return lw.cmp(m, ir.CmpULt, a, b) }
+	if n.Op == PUle { return lw.cmp(m, ir.CmpULe, a, b) }
+	if n.Op == PEq { return lw.cmp(m, ir.CmpEq, a, b) }
+	if n.Op == PNe { return lw.cmp(m, ir.CmpNe, a, b) }
+	if n.Op == PAnd { return m.EmitBin(lw.block, ir.BinAnd, ir.TyBool, a, b) }
+	return m.EmitBin(lw.block, ir.BinOr, ir.TyBool, a, b)
+}
+
+// enter emits the check that low value `v` satisfies type `ty`.
+func (lw *Lowering) enter(g const *Graph, m *ir.Module, ty u32, v u32, why string) {
+	if g.KindOf(ty) != TKRefined { return }
+	lw.assertTrue(m, lw.pred(g, m, g.Types[ty].Pred, v, MaxDepth), ir.AssertUser, why)
+}
+
+func (lw *Lowering) widen(m *ir.Module, v u32) u32 {
+	return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, A: v}, ir.TyI64)
+}
+
+func (lw *Lowering) elemAddr(g const *Graph, m *ir.Module, n const *Node) u32 {
+	idx := lw.widen(m, lw.low[n.B])
+	ln := m.EmitConstInt(lw.block, ir.TyI64, i64(g.Types[g.TypeOf(n.A)].Len))
+	lw.assertTrue(m, lw.cmp(m, ir.CmpULt, idx, ln), ir.AssertBounds, "array index out of bounds")
+	return lw.emit(m, ir.Inst{Op: ir.OpIndexAddr, A: lw.low[n.A], B: idx, C: 1}, ir.TyRawPtr)
+}
+
+func (lw *Lowering) region(g const *Graph, m *ir.Module, f u32, r u32, slot u32, resTy u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return false }
+	id := g.Regions[r].First
+	for at := u32(0); at < g.NodeCount && id != 0; at++ {
+		n := g.Nodes[id]
+		op := n.Op
+		a := lw.low[n.A]
+		b := lw.low[n.B]
+		var v u32 = 0
+		if op == NYield {
+			if resTy != TNone {
+				_ = lw.emit(m, ir.Inst{Op: ir.OpStore, TypeID: lowType(g, resTy), A: slot, B: a}, ir.TyVoid)
+			}
+			return true
+		} else if op == NRet {
+			lw.enter(g, m, resTy, a, "refined function result")
+			m.EmitRet(lw.block, a)
+			return true
+		} else if op == NConst {
+			v = m.EmitConstInt(lw.block, lowType(g, g.TypeOf(n.Dst)), i64(n.Imm))
+		} else if op == NUlt {
+			v = lw.cmp(m, ir.CmpULt, a, b)
+		} else if op == NUle {
+			v = lw.cmp(m, ir.CmpULe, a, b)
+		} else if op == NEq {
+			v = lw.cmp(m, ir.CmpEq, a, b)
+		} else if op == NNe {
+			v = lw.cmp(m, ir.CmpNe, a, b)
+		} else if op == NAnd {
+			v = m.EmitBin(lw.block, ir.BinAnd, ir.TyBool, a, b)
+		} else if op == NOr {
+			v = m.EmitBin(lw.block, ir.BinOr, ir.TyBool, a, b)
+		} else if op == NNot {
+			v = lw.emit(m, ir.Inst{Op: ir.OpUnary, Aux: ir.UnNot, A: a}, ir.TyBool)
+		} else if op == NAdd || op == NSub || op == NMul {
+			bin := ir.BinAdd
+			if op == NSub { bin = ir.BinSub } else if op == NMul { bin = ir.BinMul }
+			wa := lw.widen(m, a)
+			wb := lw.widen(m, b)
+			wide := m.EmitBin(lw.block, bin, ir.TyI64, wa, wb)
+			if n.Mode == ModeTrap {
+				// A negative difference is a large unsigned number, so one comparison is enough.
+				top := m.EmitConstInt(lw.block, ir.TyI64, 255)
+				lw.assertTrue(m, lw.cmp(m, ir.CmpULe, wide, top), ir.AssertNoOverflow, "u8 overflow")
+			}
+			v = lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, A: wide}, ir.TyU8)
+		} else if op == NRefine {
+			lw.enter(g, m, g.TypeOf(n.Dst), a, "refined value")
+			v = a
+		} else if op == NCall {
+			start := m.ArgCount
+			for k := u32(0); k < n.ArgCount; k++ { _ = m.AddArg(lw.low[g.Args[n.ArgStart+k]]) }
+			v = lw.emit(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: n.Callee, B: start, C: n.ArgCount}, lowType(g, g.TypeOf(n.Dst)))
+		} else if op == NAlloc {
+			arr := g.Types[g.TypeOf(n.Dst)]
+			ty := m.Types.InternArray(lowType(g, arr.Elem), arr.Len)
+			site := m.AddAllocSite(lw.fid, ty, arr.Len)
+			if site == 0 || ty == ir.TyInvalid { lw.Error = "Low-MIR allocation or type table is full"; return false }
+			v = lw.emit(m, ir.Inst{Op: ir.OpAlloca, TypeID: ty, A: site}, m.Types.InternPtr(ty, ir.AddrStack, true))
+			_ = lw.emit(m, ir.Inst{Op: ir.OpZeroInit, A: v, B: arr.Len}, ir.TyVoid)
+		} else if op == NRead {
+			v = lw.emit(m, ir.Inst{Op: ir.OpLoad, A: lw.elemAddr(g, m, &n)}, lowType(g, g.TypeOf(n.Dst)))
+		} else if op == NWrite {
+			addr := lw.elemAddr(g, m, &n)
+			_ = lw.emit(m, ir.Inst{Op: ir.OpStore, TypeID: lowType(g, g.TypeOf(n.C)), A: addr, B: lw.low[n.C]}, ir.TyVoid)
+		} else if op == NIf {
+			ty := g.TypeOf(n.Dst)
+			var inner u32 = 0
+			if n.Dst != 0 {
+				lt := lowType(g, ty)
+				inner = lw.emit(m, ir.Inst{Op: ir.OpAlloca, TypeID: lt}, m.Types.InternPtr(lt, ir.AddrStack, true))
+			}
+			head := lw.block
+			thenB := m.AddBlock(f, ir.HintNone)
+			elseB := m.AddBlock(f, ir.HintNone)
+			join := m.AddBlock(f, ir.HintIfMerge)
+			if join == 0 { lw.Error = "Low-MIR block table is full"; return false }
+			m.Blocks[head].StructHint = ir.HintIfHeader
+			_ = lw.emit(m, ir.Inst{Op: ir.OpCondBr, A: a, B: thenB, C: elseB}, ir.TyVoid)
+			lw.block = thenB
+			if !lw.region(g, m, f, n.Then, inner, ty, depth-1) { return false }
+			_ = lw.emit(m, ir.Inst{Op: ir.OpBr, A: join}, ir.TyVoid)
+			lw.block = elseB
+			if !lw.region(g, m, f, n.Else, inner, ty, depth-1) { return false }
+			_ = lw.emit(m, ir.Inst{Op: ir.OpBr, A: join}, ir.TyVoid)
+			lw.block = join
+			if n.Dst != 0 {
+				v = lw.emit(m, ir.Inst{Op: ir.OpLoad, A: inner}, lowType(g, ty))
+				lw.enter(g, m, ty, v, "refined result of if")
+			}
+		} else {
+			return false
+		}
+		if n.Dst != 0 { lw.low[n.Dst] = v }
+		id = n.Next
+	}
+	return false
+}
+
+// Lower validates `g` and translates it into `m`. On failure `m` must not be used; see
+// lw.Check for a graph error and lw.Error for a full Low-MIR table.
+func Lower(g const *Graph, m *ir.Module, lw *Lowering, name string) bool {
+	lw.Error = ""
+	lw.low[0] = 0
+	m.Reset(name, ir.LayoutX64())
+	if !Validate(g, &lw.Check) { return false }
+	// Every function gets its FuncID first, so that calls can refer to later functions.
+	for f := u32(0); f < g.FuncCount; f++ {
+		fn := g.Funcs[f]
+		var ptys [64]u32
+		if fn.ParamCount > 64 { lw.Error = "more than 64 parameters"; return false }
+		for k := u32(0); k < fn.ParamCount; k++ { ptys[k] = lowType(g, g.TypeOf(g.Param(f, k))) }
+		if m.AddFunc(string(g.Name(f)), ptys[:fn.ParamCount], lowType(g, fn.Result)) != f { lw.Error = "Low-MIR function table is full"; return false }
+		for k := u32(0); k < fn.ParamCount; k++ { lw.low[g.Param(f, k)] = m.FuncParamVal(f, k) }
+	}
+	for f := u32(0); f < g.FuncCount; f++ {
+		fn := g.Funcs[f]
+		lw.fid = f
+		lw.block = m.AddBlock(f, ir.HintNone)
+		for k := u32(0); k < fn.ParamCount; k++ {
+			p := g.Param(f, k)
+			lw.enter(g, m, g.TypeOf(p), lw.low[p], "refined parameter")
+		}
+		if !lw.region(g, m, f, fn.Body, 0, fn.Result, MaxDepth) {
+			if len(lw.Error) == 0 { lw.Error = "lowering failed" }
+			return false
+		}
+	}
+	if usize(m.InstCount) >= ir.MaxInsts || usize(m.ValCount) >= ir.MaxVals || usize(m.ArgCount) >= ir.MaxArgs || usize(m.BlockCount) >= ir.MaxBlocks || m.ConstOverflow() {
+		lw.Error = "a Low-MIR table is full"
+		return false
+	}
+	return true
+}
