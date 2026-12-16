@@ -1,0 +1,410 @@
+// Canonical Binary Form of High-MIR (`highmir/codec.fc`).
+//
+// Four kinds of object have a canonical form. Each begins with its own header text, so objects
+// of different kinds never have equal bytes, and the ID of an object is BLAKE3 of its bytes.
+//
+//   spec      fmir.spec.1   types of parameters and result with their public predicates
+//   body      fmir.body.1   spec ID, dependency positions with their spec IDs, nodes
+//   instance  fmir.inst.1   body ID and the chosen instance for each dependency position
+//   proof     fmir.proof.1  logic version, subject, claim, assumptions, certificate
+//
+// Function names are bindings and are not part of any object. Values, also inside predicates,
+// are positions: parameters first, then definitions in text order. The refined value of a
+// predicate is `self` and has no name. Numbers are 32-bit little endian.
+//
+// A dependency position is one callee of the body, numbered by its first call. The body
+// records the contract of the position (a spec ID), not the function behind it.
+package highmir pure
+
+const (
+	MaxBlob usize = 262144
+	IdLen   usize = 32
+
+	SpecHeader  = "fmir.spec.1\x00"
+	BodyHeader  = "fmir.body.1\x00"
+	InstHeader  = "fmir.inst.1\x00"
+	ProofHeader = "fmir.proof.1\x00"
+)
+
+// Blob is an output buffer. Full means that the object is too large; its bytes are not valid.
+type Blob struct {
+	Buf  [MaxBlob]byte
+	Len  usize
+	Full bool
+}
+
+func (b *Blob) Reset() {
+	b.Len = 0
+	b.Full = false
+}
+
+func (b const *Blob) Bytes() const []byte { return b.Buf[:b.Len] }
+
+func (b *Blob) u8(v u8) {
+	if b.Len >= MaxBlob { b.Full = true; return }
+	b.Buf[b.Len] = v
+	b.Len++
+}
+
+func (b *Blob) u32(v u32) {
+	for i := u32(0); i < 4; i++ { b.u8(u8(v >> (i * 8))) }
+}
+
+func (b *Blob) raw(s const []byte) {
+	for i := usize(0); i < len(s); i++ { b.u8(s[i]) }
+}
+
+func (b *Blob) bytes(s const []byte) {
+	b.u32(u32(len(s)))
+	b.raw(s)
+}
+
+// Encoder writes specs and bodies of a validated graph.
+type Encoder struct {
+	nb       Numbering
+	deps     [MaxFuncs]u32 // callees of the current body in the order of their first call
+	depCount u32
+}
+
+func (e const *Encoder) num(v u32) u32 {
+	if v == 0 { return 0 }
+	return e.nb.Num[v] + 1
+}
+
+func (e const *Encoder) pred(g const *Graph, b *Blob, p u32, depth u32) decreases(depth) {
+	if depth == 0 || p == 0 { b.Full = true; return }
+	n := g.Preds[p]
+	b.u8(n.Op)
+	if n.Op == PSelf { return }
+	if n.Op == PValue { b.u32(e.nb.Num[n.A]); return }
+	if n.Op == PU8 || n.Op == PBool { b.u32(n.A); return }
+	e.pred(g, b, n.A, depth-1)
+	if n.Op != PNot { e.pred(g, b, n.B, depth-1) }
+}
+
+func (e const *Encoder) ty(g const *Graph, b *Blob, t u32) {
+	k := g.KindOf(t)
+	b.u8(k)
+	if k == TKArray {
+		b.u8(g.KindOf(g.Types[t].Elem))
+		b.u32(g.Types[t].Len)
+	} else if k == TKRefined {
+		b.u8(g.KindOf(g.Types[t].Elem))
+		e.pred(g, b, g.Types[t].Pred, MaxDepth)
+	}
+}
+
+// Spec writes the canonical spec of function `f`.
+func (e *Encoder) Spec(g const *Graph, f u32, b *Blob) {
+	b.Reset()
+	e.nb.function(g, f)
+	b.raw(const []byte(SpecHeader))
+	fn := g.Funcs[f]
+	b.u32(fn.ParamCount)
+	for k := u32(0); k < fn.ParamCount; k++ { e.ty(g, b, g.TypeOf(g.Param(f, k))) }
+	e.ty(g, b, fn.Result)
+	b.u32(0) // number of further contract clauses (effects, bounds); none in this version
+}
+
+func (e const *Encoder) depOf(callee u32) (u32, bool) {
+	for i := u32(0); i < e.depCount; i++ {
+		if e.deps[i] == callee { return i, true }
+	}
+	return 0, false
+}
+
+func (e *Encoder) collect(g const *Graph, r u32, depth u32) decreases(depth) {
+	if depth == 0 { return }
+	id := g.Regions[r].First
+	for at := u32(0); at < g.NodeCount && id != 0; at++ {
+		n := g.Nodes[id]
+		if n.Op == NCall {
+			if _, seen := e.depOf(n.Callee); !seen && usize(e.depCount) < MaxFuncs {
+				e.deps[e.depCount] = n.Callee
+				e.depCount++
+			}
+		} else if n.Op == NIf {
+			e.collect(g, n.Then, depth-1)
+			e.collect(g, n.Else, depth-1)
+		}
+		id = n.Next
+	}
+}
+
+func (e const *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decreases(depth) {
+	if depth == 0 { b.Full = true; return }
+	id := g.Regions[r].First
+	for at := u32(0); at < g.NodeCount && id != 0; at++ {
+		n := g.Nodes[id]
+		b.u8(n.Op)
+		b.u8(n.Mode)
+		e.ty(g, b, g.TypeOf(n.Dst))
+		b.u32(e.num(n.A))
+		b.u32(e.num(n.B))
+		b.u32(e.num(n.C))
+		b.u32(n.Imm)
+		if n.Op == NCall {
+			d, _ := e.depOf(n.Callee)
+			b.u32(d)
+			b.u32(n.ArgCount)
+			for k := u32(0); k < n.ArgCount; k++ { b.u32(e.num(g.Args[n.ArgStart+k])) }
+		} else if n.Op == NIf {
+			e.region(g, b, n.Then, depth-1)
+			e.region(g, b, n.Else, depth-1)
+		}
+		id = n.Next
+	}
+}
+
+// Body writes the canonical body of `f`. `specs` holds the spec ID of every function. After
+// the call e.deps lists the functions behind the dependency positions.
+func (e *Encoder) Body(g const *Graph, f u32, specs const [][32]byte, b *Blob) {
+	b.Reset()
+	e.nb.function(g, f)
+	e.depCount = 0
+	e.collect(g, g.Funcs[f].Body, MaxDepth)
+	b.raw(const []byte(BodyHeader))
+	b.raw(specs[f][:])
+	b.u32(e.depCount)
+	for i := u32(0); i < e.depCount; i++ {
+		b.u8(0) // the position is open: no implementation is fixed in the body
+		b.raw(specs[e.deps[i]][:])
+	}
+	e.region(g, b, g.Funcs[f].Body, MaxDepth)
+}
+
+// Proof is the content of a proof object. The claim and the certificate are opaque here.
+type Proof struct {
+	Logic       const []byte // name and version of the logic
+	Subject     [32]byte     // ID of the spec, body or instance
+	Claim       const []byte
+	Assumptions const [][32]byte
+	Certificate const []byte
+}
+
+func idLess(a const *[32]byte, b const *[32]byte) bool {
+	for i := usize(0); i < 32; i++ {
+		if a[i] != b[i] { return a[i] < b[i] }
+	}
+	return false
+}
+
+func SameId(a const *[32]byte, b const *[32]byte) bool {
+	for i := usize(0); i < 32; i++ {
+		if a[i] != b[i] { return false }
+	}
+	return true
+}
+
+// EncodeProof writes a proof object. The assumptions are a set: their order and repetition
+// in the input do not matter.
+func EncodeProof(p Proof, b *Blob) {
+	b.Reset()
+	b.raw(const []byte(ProofHeader))
+	b.bytes(p.Logic)
+	b.raw(p.Subject[:])
+	b.bytes(p.Claim)
+	at := b.Len
+	b.u32(0)
+	var cnt u32 = 0
+	var last [32]byte
+	for round := usize(0); round < len(p.Assumptions); round++ {
+		// The smallest assumption after `last`.
+		var best [32]byte
+		found := false
+		for i := usize(0); i < len(p.Assumptions); i++ {
+			a := p.Assumptions[i]
+			if cnt > 0 && !idLess(&last, &a) { continue }
+			if !found || idLess(&a, &best) { best = a; found = true }
+		}
+		if !found { break }
+		b.raw(best[:])
+		last = best
+		cnt++
+	}
+	b.bytes(p.Certificate)
+	if b.Full { return }
+	for i := u32(0); i < 4; i++ { b.Buf[at+usize(i)] = byte(cnt >> (i * 8)) }
+}
+
+// Decoder rebuilds functions from canonical bytes.
+type Decoder struct {
+	ok     bool
+	pos    usize
+	locals [MaxValues]u32
+	count  u32
+}
+
+func (d *Decoder) u8(b const []byte) u8 {
+	if d.pos >= len(b) { d.ok = false; return 0 }
+	v := b[d.pos]
+	d.pos++
+	return v
+}
+
+func (d *Decoder) u32(b const []byte) u32 {
+	var v u32 = 0
+	for i := u32(0); i < 4; i++ { v |= u32(d.u8(b)) << (i * 8) }
+	return v
+}
+
+func (d *Decoder) header(b const []byte, want string) {
+	d.pos = 0
+	w := const []byte(want)
+	for i := usize(0); i < len(w); i++ {
+		if d.u8(b) != w[i] { d.ok = false }
+	}
+}
+
+func (d *Decoder) id(b const []byte) [32]byte {
+	var r [32]byte
+	for i := usize(0); i < 32; i++ { r[i] = d.u8(b) }
+	return r
+}
+
+func (d *Decoder) local(n u32) u32 {
+	if n >= d.count { d.ok = false; return 0 }
+	return d.locals[n]
+}
+
+func (d *Decoder) operand(b const []byte) u32 {
+	n := d.u32(b)
+	if n == 0 { return 0 }
+	return d.local(n - 1)
+}
+
+func (d *Decoder) bind(v u32) {
+	if v == 0 || usize(d.count) >= MaxValues { d.ok = false; return }
+	d.locals[d.count] = v
+	d.count++
+}
+
+func (d *Decoder) pred(g *Graph, b const []byte, depth u32) u32 decreases(depth) {
+	if depth == 0 || !d.ok { d.ok = false; return 0 }
+	op := d.u8(b)
+	if op == PSelf { return g.Pred(op, 0, 0) }
+	if op == PValue { return g.Pred(op, d.local(d.u32(b)), 0) }
+	if op == PU8 || op == PBool { return g.Pred(op, d.u32(b), 0) }
+	if op < PUlt || op > PNot { d.ok = false; return 0 }
+	x := d.pred(g, b, depth-1)
+	var y u32 = 0
+	if op != PNot { y = d.pred(g, b, depth-1) }
+	return g.Pred(op, x, y)
+}
+
+func (d *Decoder) scalar(b const []byte) u32 {
+	k := d.u8(b)
+	if k == TKU8 { return TU8 }
+	if k == TKBool { return TBool }
+	d.ok = false
+	return TNone
+}
+
+func (d *Decoder) ty(g *Graph, b const []byte) u32 {
+	k := d.u8(b)
+	if k == TKNone { return TNone }
+	if k == TKU8 { return TU8 }
+	if k == TKBool { return TBool }
+	if k == TKArray {
+		e := d.scalar(b)
+		return g.Array(e, d.u32(b))
+	}
+	if k == TKRefined {
+		e := d.scalar(b)
+		return g.Refine(e, d.pred(g, b, MaxDepth))
+	}
+	d.ok = false
+	return TNone
+}
+
+func (d *Decoder) region(g *Graph, b const []byte, r u32, targets const []u32, depth u32) decreases(depth) {
+	if depth == 0 { d.ok = false; return }
+	for step := usize(0); step < len(b) && d.ok; step++ {
+		op := d.u8(b)
+		mode := d.u8(b)
+		ty := d.ty(g, b)
+		n := Node{Op: op, Mode: mode}
+		n.A = d.operand(b)
+		n.B = d.operand(b)
+		n.C = d.operand(b)
+		n.Imm = d.u32(b)
+		if op == NIf {
+			node := g.If(r, n.A, ty)
+			if node == 0 || n.B != 0 || n.C != 0 || n.Imm != 0 || mode != 0 { d.ok = false; return }
+			if ty != TNone { d.bind(g.Result(node)) }
+			d.region(g, b, g.Then(node), targets, depth-1)
+			d.region(g, b, g.Else(node), targets, depth-1)
+			continue
+		}
+		if op == NCall {
+			dep := d.u32(b)
+			cnt := d.u32(b)
+			if usize(dep) >= len(targets) || usize(cnt) > MaxArgs || usize(g.ArgCount)+usize(cnt) > MaxArgs { d.ok = false; return }
+			n.Callee = targets[dep]
+			n.ArgStart = g.ArgCount
+			n.ArgCount = cnt
+			for k := u32(0); k < cnt; k++ {
+				g.Args[g.ArgCount] = d.operand(b)
+				g.ArgCount++
+			}
+		}
+		id := g.add(r, n, ty)
+		if id == 0 { d.ok = false; return }
+		if ty != TNone { d.bind(g.Nodes[id].Dst) }
+		if op == NYield || op == NRet { return }
+	}
+	d.ok = false
+}
+
+// Function adds one function to `g` from its spec and body. `targets` are the FuncIDs behind
+// the dependency positions; they may refer to functions that are added later. The result is
+// only as good as the bytes: call Validate and compare the IDs after the last function.
+func (d *Decoder) Function(g *Graph, name const []byte, spec const []byte, body const []byte, targets const []u32) bool {
+	d.ok = true
+	d.count = 0
+	f := g.NewFunc(name)
+	d.header(spec, SpecHeader)
+	np := d.u32(spec)
+	if usize(np) > MaxArgs { return false }
+	for k := u32(0); k < np && d.ok; k++ { d.bind(g.AddParam(f, d.ty(g, spec))) }
+	g.SetResult(f, d.ty(g, spec))
+	if d.u32(spec) != 0 || d.pos != len(spec) || !d.ok { return false }
+	d.header(body, BodyHeader)
+	_ = d.id(body)
+	nd := d.u32(body)
+	if usize(nd) != len(targets) { return false }
+	for k := u32(0); k < nd && d.ok; k++ {
+		if d.u8(body) != 0 { return false }
+		_ = d.id(body)
+	}
+	d.region(g, body, g.Body(f), targets, MaxDepth)
+	return d.ok && d.pos == len(body) && !g.Full
+}
+
+// CompareId orders two IDs: -1, 0 or 1.
+func CompareId(a const *[32]byte, b const *[32]byte) i32 {
+	if idLess(a, b) { return -1 }
+	if idLess(b, a) { return 1 }
+	return 0
+}
+
+// ProofIs reports whether canonical proof bytes have this logic, subject and claim.
+func ProofIs(proof const []byte, logic const []byte, subject const *[32]byte, claim const []byte) bool {
+	h := const []byte(ProofHeader)
+	want := len(h) + 4 + len(logic) + 32 + 4 + len(claim)
+	if len(proof) < want { return false }
+	if !sameBytes(proof[:len(h)], h) { return false }
+	pos := len(h)
+	if !lengthIs(proof, pos, len(logic)) || !sameBytes(proof[pos+4:pos+4+len(logic)], logic) { return false }
+	pos += 4 + len(logic)
+	if !sameBytes(proof[pos:pos+32], subject[:]) { return false }
+	pos += 32
+	return lengthIs(proof, pos, len(claim)) && sameBytes(proof[pos+4:pos+4+len(claim)], claim)
+}
+
+func lengthIs(b const []byte, pos usize, n usize) bool {
+	for i := usize(0); i < 4; i++ {
+		if b[pos+i] != byte(n >> (i * 8)) { return false }
+	}
+	return true
+}
