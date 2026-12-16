@@ -23,7 +23,7 @@ func edited(t *testing.T, i u32, from string, to string) string {
 
 func machine(f u32, a u32, b u32) highmir.Outcome {
 	args := [2]u64{u64(a), u64(b)}
-	return mc.Run(&g, f, args[:g.Funcs[f].ParamCount], 200000)
+	return mc.Run(&g, word, f, args[:g.Funcs[f].ParamCount], 200000)
 }
 
 // refuses is `rejects` for text with a long message.
@@ -220,7 +220,7 @@ func TestPureSpecWithLocalRegion(t *testing.T) {
 
 func machine2(a u32) highmir.Outcome {
 	args := [1]u64{u64(a)}
-	return mc.Run(&g2, 0, args[:], 100000)
+	return mc.Run(&g2, word, 0, args[:], 100000)
 }
 
 const lender = "func @f(%0: bool) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = region %3 {\n    %4: buf(%3) = region_buf %3 x 4\n    %5: u8 = prompt %3 x 2 as %6 {\n      %7: queue(%6) = queue %6 x 2\nBODY      write %4[%1], %1\n      yield %1\n    }\n    yield %5\n  }\n  ret %2\n}\n\nfunc @w(%0: region, %1: susp(%0), %2: KIND(%0)) -> u8 effects [Yield] {\n  %3: u8 = const 0\n  %4: u8 = suspend %1, %3\n  ret %4\n}\n"
@@ -246,7 +246,7 @@ func TestTasksInEvalVM(t *testing.T) {
 	for i := u32(0); i < tasks.Count; i++ {
 		load(t, tasks.Text(i))
 		lw.StackBytes = 1536 // the state of Sixteen has 1040 bytes
-		if !highmir.Lower(&g, &m, &lw, "tasks") { t.Error(lw.Error); return }
+		if !highmir.Lower(&g, word, &m, &lw, "tasks") { t.Error(lw.Error); return }
 		vr, sr := ir.ValidateModuleStrict(&m, &ssa)
 		if !vr.OK || !sr.OK { t.Error("strict SSA") }
 		for a := u32(0); a < 21; a++ {

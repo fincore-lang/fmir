@@ -14,6 +14,7 @@ var g2 highmir.Graph
 var gx highmir.Graph
 var chk highmir.Check
 var lw highmir.Lowering
+var word highmir.Layout = highmir.Layout{Word: 64, Align: 8}
 var pa highmir.Parser
 var pr highmir.Printer
 var cmp highmir.Comparer
@@ -52,13 +53,13 @@ func TestExternFunctions(t *testing.T) {
 	want := [4]u64{'9', '0', '7', '0'}
 	for round := u32(0); round < 2; round++ {
 		log := &it.Out
-		r := it.Run(&g, f, args[:], 1000)
-		if round == 1 { r = mc.Run(&g, f, args[:], 1000); log = &mc.Mem.Out }
+		r := it.Run(&g, word, f, args[:], 1000)
+		if round == 1 { r = mc.Run(&g, word, f, args[:], 1000); log = &mc.Mem.Out }
 		if r.Status != highmir.RunOk || r.Value != 0 || log.N != 18 { t.Error("run"); return }
 		for k := usize(0); k < 4; k++ { if log.W[k*4] != 0 || log.W[k*4+1] != 2 || log.W[k*4+2] != 1 || log.W[k*4+3] != want[k] { t.Error("order of the calls") } }
 		if log.W[16] != 1 || log.W[17] != 0 { t.Error("clock") }
 	}
-	if !highmir.Lower(&g, &m, &lw, "ext") { t.Error(lw.Error); return }
+	if !highmir.Lower(&g, word, &m, &lw, "ext") { t.Error(lw.Error); return }
 	v, s := ir.ValidateModuleStrict(&m, &ssa)
 	if !v.OK || !s.OK { t.Error("strict SSA") }
 	low := [1]i64{9070}

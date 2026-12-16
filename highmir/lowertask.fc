@@ -146,16 +146,16 @@ func (lw *Lowering) prepareTasks(g const *Graph, m *ir.Module) bool {
 		n := g.Nodes[i]
 		if n.Op != NStart || w.Entry[n.Callee] != 0 { continue }
 		if n.ArgCount > taskArgs { lw.Error = "a task has up to 8 arguments"; return false }
-		w.Entry[n.Callee] = emitBody(g, m, n.Callee) + 1
+		w.Entry[n.Callee] = emitBody(g, m, n.Callee, lw.lay.Word) + 1
 	}
 	return true
 }
 
 // emitBody adds the first function of a task: arguments from the header, result into it.
-func emitBody(g const *Graph, m *ir.Module, f u32) u32 {
+func emitBody(g const *Graph, m *ir.Module, f u32, word u32) u32 {
 	var none [1]u32
 	e := m.AddFunc("fmir.body", none[:0], ir.TyVoid)
-	b := build{fid: e, block: m.AddBlock(e, ir.HintNone)}
+	b := build{fid: e, block: m.AddBlock(e, ir.HintNone), bits: word}
 	env := b.op(m, ir.Inst{Op: ir.OpClosureEnv}, ir.TyRawPtr)
 	t := b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastPtrToInt, A: env}, ir.TyI64)
 	var args [64]u32
@@ -163,7 +163,7 @@ func emitBody(g const *Graph, m *ir.Module, f u32) u32 {
 	for k := u32(0); k < n && k < 64; k++ {
 		if k < 2 { args[k] = b.num(m, 0); continue }
 		x := b.get(m, t, 120+(k-2)*8, ir.TyI64)
-		ty := lowType(g, g.TypeOf(g.Param(f, k)))
+		ty := lowType(g, g.TypeOf(g.Param(f, k)), word)
 		if ty != ir.TyI64 {
 			how := ir.CastTrunc
 			if m.Types.SizeOf(ty) == 8 { how = ir.CastBitcast }
@@ -173,7 +173,7 @@ func emitBody(g const *Graph, m *ir.Module, f u32) u32 {
 	}
 	start := m.ArgCount
 	for k := u32(0); k < n && k < 64; k++ { _ = m.AddArg(args[k]) }
-	r := b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: f, B: start, C: n}, lowType(g, g.Funcs[f].Result))
+	r := b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: f, B: start, C: n}, lowType(g, g.Funcs[f].Result, word))
 	b.set(m, t, 80, ir.TyI64, b.word(m, r, g.Erase(g.Funcs[f].Result)))
 	b.done(m)
 	return e
@@ -341,7 +341,7 @@ func (lw *Lowering) unwind(g const *Graph, m *ir.Module, mark u32, cancel bool) 
 			start := m.ArgCount
 			h := g.Nodes[d.node].Callee
 			_ = m.AddArg(b.value(m, b.get(m, d.flag, 8, ir.TyI64), g.Erase(g.TypeOf(g.Param(h, 0)))))
-			_ = b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: h, B: start, C: 1}, lowType(g, g.Funcs[h].Result))
+			_ = b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: h, B: start, C: 1}, lowType(g, g.Funcs[h].Result, lw.lay.Word))
 			b.jump(m, skip)
 			lw.block = skip
 		}
@@ -357,7 +357,7 @@ func (lw *Lowering) cancelled(g const *Graph, m *ir.Module, f u32) {
 	b.fork(m, b.isZero(m, b.get(m, cur, 88, ir.TyI64)), on, gone)
 	lw.block = gone
 	lw.unwind(g, m, 0, true)
-	if g.Funcs[f].Result == TNone { m.EmitRet(lw.block, 0) } else { m.EmitRet(lw.block, m.EmitConstInt(lw.block, lowType(g, g.Funcs[f].Result), 0)) }
+	if g.Funcs[f].Result == TNone { m.EmitRet(lw.block, 0) } else { m.EmitRet(lw.block, m.EmitConstInt(lw.block, lowType(g, g.Funcs[f].Result, lw.lay.Word), 0)) }
 	lw.block = on
 }
 
@@ -368,17 +368,17 @@ func canSuspend(g const *Graph, f u32) bool {
 
 // word keeps a number or a truth value in 64 bits, and value gets it back.
 func (b *build) word(m *ir.Module, v u32, ty u32) u32 {
-	if ty == TI64 { return v }
+	if lowInt(ty, b.bits) == ir.TyI64 { return v }
 	how := ir.CastZExt
-	if Bits(ty) == 64 { how = ir.CastBitcast } else if IsSigned(ty) { how = ir.CastSExt }
+	if Bits(ty, b.bits) == 64 { how = ir.CastBitcast } else if IsSigned(ty) { how = ir.CastSExt }
 	return b.op(m, ir.Inst{Op: ir.OpCast, Aux: how, A: v}, ir.TyI64)
 }
 
 func (b *build) value(m *ir.Module, v u32, ty u32) u32 {
-	if ty == TI64 { return v }
+	if lowInt(ty, b.bits) == ir.TyI64 { return v }
 	how := ir.CastTrunc
-	if Bits(ty) == 64 { how = ir.CastBitcast }
-	low := lowInt(ty)
+	if Bits(ty, b.bits) == 64 { how = ir.CastBitcast }
+	low := lowInt(ty, b.bits)
 	if ty == TBool { low = ir.TyBool }
 	return b.op(m, ir.Inst{Op: ir.OpCast, Aux: how, A: v}, low)
 }

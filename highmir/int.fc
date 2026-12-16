@@ -1,8 +1,11 @@
 // Integer types of High-MIR (`highmir/int.fc`), stage A8.0.
 //
 // A value is a 64-bit pattern: zero-extended for an unsigned type, sign-extended for a signed
-// one. So equality and both orders need no width. `usize` has 64 bits: the graph does not
-// describe its target yet.
+// one. So equality and both orders need no width.
+//
+// `usize` and `isize` have the width of the word of a target: 16, 32 or 64 bits. The graph
+// does not know it, so one graph serves every target. Whoever runs, proves or translates a
+// graph gets a Layout, and every function here that needs a width gets its word.
 //
 // Division rounds toward zero. The smallest number divided by -1 gives itself, with
 // remainder 0. A shift by the width or more gives 0, or -1 for a negative number; the number
@@ -10,28 +13,43 @@
 // when the value changes.
 package highmir pure
 
-func IsInt(ty u32) bool { return ty == TU8 || (ty >= TI8 && ty <= TUsize) }
-func IsSigned(ty u32) bool { return ty == TI8 || ty == TI16 || ty == TI32 || ty == TI64 }
+// Layout is what a graph has to know about its target.
+type Layout struct {
+	Word  u32 // bits of usize and isize: 16, 32 or 64
+	Align u32 // the largest alignment of a scalar, in bytes
+}
+
+// Words is the layout of a target whose largest scalar alignment is one word.
+func Words(bits u32) Layout { return Layout{Word: bits, Align: bits / 8} }
+
+// MaxWord is the widest word. Validate uses it: a graph is valid when a target can exist.
+const MaxWord u32 = 64
+
+func (l Layout) Known() bool { return l.Word == 16 || l.Word == 32 || l.Word == 64 }
+
+func IsInt(ty u32) bool { return ty == TU8 || (ty >= TI8 && ty <= TUsize) || ty == TIsize }
+func IsSigned(ty u32) bool { return ty == TI8 || ty == TI16 || ty == TI32 || ty == TI64 || ty == TIsize }
 
 // IsUnsigned: the type can be an index, a size or a number of places of a shift.
 func IsUnsigned(ty u32) bool { return IsInt(ty) && !IsSigned(ty) }
 
 // Bits returns the width of an integer type or of bool, 0 for other types.
-func Bits(ty u32) u32 {
+func Bits(ty u32, word u32) u32 {
 	if ty == TBool { return 1 }
 	if ty == TU8 || ty == TI8 { return 8 }
 	if ty == TU16 || ty == TI16 { return 16 }
 	if ty == TU32 || ty == TI32 { return 32 }
-	if ty == TU64 || ty == TI64 || ty == TUsize { return 64 }
+	if ty == TU64 || ty == TI64 { return 64 }
+	if ty == TUsize || ty == TIsize { return word }
 	return 0
 }
 
 // SizeOf returns the bytes of one array element.
-func SizeOf(ty u32) u32 { return (Bits(ty) + 7) / 8 }
+func SizeOf(ty u32, word u32) u32 { return (Bits(ty, word) + 7) / 8 }
 
 // Extend gives the pattern of the low bits of `v` as a value of type `ty`.
-func Extend(ty u32, v u64) u64 {
-	n := Bits(ty)
+func Extend(ty u32, v u64, word u32) u64 {
+	n := Bits(ty, word)
 	if n == 0 || n >= 64 { return v }
 	s := u64(64 - n)
 	if IsSigned(ty) { return u64(i64(v<<s) >> s) }
@@ -39,21 +57,21 @@ func Extend(ty u32, v u64) u64 {
 }
 
 // Fits: the pattern is a value of the type.
-func Fits(ty u32, v u64) bool { return Extend(ty, v) == v }
+func Fits(ty u32, v u64, word u32) bool { return Extend(ty, v, word) == v }
 
 // Least and Greatest are the ends of the range of a type.
-func Least(ty u32) u64 {
+func Least(ty u32, word u32) u64 {
 	if !IsSigned(ty) { return 0 }
-	return Extend(ty, u64(1)<<u64((Bits(ty)-1)&63))
+	return Extend(ty, u64(1)<<u64((Bits(ty, word)-1)&63), word)
 }
 
-func Greatest(ty u32) u64 { return Extend(ty, ^Least(ty)) & ^(Least(ty) & (u64(1) << 63)) }
+func Greatest(ty u32, word u32) u64 { return Extend(ty, ^Least(ty, word), word) & ^(Least(ty, word) & (u64(1) << 63)) }
 
 // Arith computes an integer operation and reports whether the exact result fits the type.
 // The divisor of NDiv and NRem is not 0.
-func Arith(op u8, ty u32, a u64, b u64) (u64, bool) {
+func Arith(op u8, ty u32, a u64, b u64, word u32) (u64, bool) {
 	signed := IsSigned(ty)
-	wide := Bits(ty) == 64
+	wide := Bits(ty, word) == 64
 	var r u64 = 0
 	fits := true
 	if op == NAdd {
@@ -76,7 +94,7 @@ func Arith(op u8, ty u32, a u64, b u64) (u64, bool) {
 	} else if op == NShr {
 		if b < 64 { if signed { r = u64(i64(a) >> b) } else { r = a >> b } } else if signed && (a>>63) != 0 { r = 0xFFFFFFFFFFFFFFFF }
 	}
-	v := Extend(ty, r)
+	v := Extend(ty, r, word)
 	return v, fits && (v == r || op == NShl)
 }
 
@@ -96,17 +114,20 @@ func IntName(ty u32) string {
 	if ty == TU64 { return "u64" }
 	if ty == TI64 { return "i64" }
 	if ty == TUsize { return "usize" }
+	if ty == TIsize { return "isize" }
 	return "u8"
 }
 
 // kindOfInt and intOfKind: the types after TRef have the kinds from TKI8 on.
 func kindOfInt(ty u32) u8 {
 	if ty == TU8 { return TKU8 }
+	if ty == TIsize { return TKIsize }
 	return TKI8 + u8(ty-TI8)
 }
 
 func intOfKind(k u8) u32 {
 	if k == TKU8 { return TU8 }
+	if k == TKIsize { return TIsize }
 	if k >= TKI8 && k <= TKUsize { return TI8 + u32(k-TKI8) }
 	return TNone
 }

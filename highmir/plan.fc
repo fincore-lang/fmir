@@ -99,6 +99,7 @@ func (p const *Plan) Hidden(f u32) u32 {
 type build struct {
 	fid   u32
 	block u32
+	bits  u32 // word of the target
 }
 
 func (b *build) op(m *ir.Module, ins ir.Inst, ty u32) u32 {

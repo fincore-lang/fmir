@@ -169,7 +169,7 @@ func (p *Parser) pred(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 }
 
 func (p *Parser) scalar(t const []byte) (u32, bool) {
-	for k := TU8; k <= TUsize; k++ {
+	for k := TU8; k <= TIsize; k++ {
 		if IsInt(k) && p.isWord(t, IntName(k)) { p.next(t); return k, true }
 	}
 	if p.isWord(t, "bool") { p.next(t); return TBool, true }

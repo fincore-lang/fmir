@@ -78,6 +78,7 @@ func (t *Trace) add(v u64) bool {
 }
 
 type Interp struct {
+	lay     Layout
 	Out     Trace
 	heap    [InterpHeap]byte
 	heapTop u32
@@ -151,7 +152,10 @@ func (in *Interp) enter(g const *Graph, base u32, ty u32, v u64, trap u8, fn u32
 func (in *Interp) scalar(g const *Graph, n const *Node, a u64, b u64, f u32, id u32) (u64, bool, bool) {
 	op := n.Op
 	ty := g.TypeOf(n.Dst)
-	if op == NConst { return n.Const(), true, true }
+	if op == NConst {
+		if IsInt(ty) && !Fits(ty, n.Const(), in.lay.Word) { return 0, in.stop(RunInvalid, TrapNone, f, id), true }
+		return n.Const(), true, true
+	}
 	if op == NUlt { return boolU64(a < b), true, true }
 	if op == NUle { return boolU64(a <= b), true, true }
 	if op == NSlt { return boolU64(i64(a) < i64(b)), true, true }
@@ -161,9 +165,9 @@ func (in *Interp) scalar(g const *Graph, n const *Node, a u64, b u64, f u32, id 
 	if op == NAnd { return a & b, true, true }
 	if op == NOr { return a | b, true, true }
 	if op == NNot { return 1 - a, true, true }
-	if op == NBnot { return Extend(ty, ^a), true, true }
+	if op == NBnot { return Extend(ty, ^a, in.lay.Word), true, true }
 	if op == NConv {
-		v := Extend(ty, a)
+		v := Extend(ty, a, in.lay.Word)
 		// The sign is lost or gained when both types have 64 bits.
 		same := v == a && (IsSigned(ty) == IsSigned(g.Erase(g.TypeOf(n.A))) || (a>>63) == 0)
 		if n.Mode == ModeTrap && !same { return 0, in.stop(RunTrap, TrapOverflow, f, id), true }
@@ -171,7 +175,7 @@ func (in *Interp) scalar(g const *Graph, n const *Node, a u64, b u64, f u32, id 
 	}
 	if op == NDiv || op == NRem { if b == 0 { return 0, in.stop(RunTrap, TrapRem, f, id), true } }
 	if op == NAdd || op == NSub || op == NMul || (op >= NDiv && op <= NShr) || op == NRem {
-		v, fits := Arith(op, ty, a, b)
+		v, fits := Arith(op, ty, a, b, in.lay.Word)
 		if !fits && n.Mode == ModeTrap { return 0, in.stop(RunTrap, TrapOverflow, f, id), true }
 		return v, true, true
 	}
@@ -181,12 +185,12 @@ func (in *Interp) scalar(g const *Graph, n const *Node, a u64, b u64, f u32, id 
 // element reads or writes one element of a local array at `at`.
 func (in const *Interp) element(ty u32, at u64) u64 {
 	var v u64 = 0
-	for k := u32(0); k < SizeOf(ty); k++ { v |= u64(in.mem[usize(at)+usize(k)]) << u64(k*8) }
-	return Extend(ty, v)
+	for k := u32(0); k < SizeOf(ty, in.lay.Word); k++ { v |= u64(in.mem[usize(at)+usize(k)]) << u64(k*8) }
+	return Extend(ty, v, in.lay.Word)
 }
 
 func (in *Interp) setElement(ty u32, at u64, v u64) {
-	for k := u32(0); k < SizeOf(ty); k++ { in.mem[usize(at)+usize(k)] = byte(v >> u64(k*8)) }
+	for k := u32(0); k < SizeOf(ty, in.lay.Word); k++ { in.mem[usize(at)+usize(k)] = byte(v >> u64(k*8)) }
 	in.effects++
 }
 
@@ -194,7 +198,7 @@ func (in *Interp) setElement(ty u32, at u64, v u64) {
 func (in *Interp) array(g const *Graph, n const *Node, a u64, b u64, c u64, f u32, id u32) (u64, bool) {
 	if n.Op == NAlloc {
 		t := g.Types[g.TypeOf(n.Dst)]
-		size := t.Len * SizeOf(t.Elem)
+		size := t.Len * SizeOf(t.Elem, in.lay.Word)
 		if usize(in.memTop)+usize(size) > InterpMem { return 0, in.stop(RunLimit, TrapNone, f, id) }
 		for k := u32(0); k < size; k++ { in.mem[in.memTop+k] = 0 }
 		in.memTop += size
@@ -202,7 +206,7 @@ func (in *Interp) array(g const *Graph, n const *Node, a u64, b u64, c u64, f u3
 	}
 	t := g.Types[g.TypeOf(n.A)]
 	if b >= u64(t.Len) { return 0, in.stop(RunTrap, TrapBounds, f, id) }
-	at := a + b*u64(SizeOf(t.Elem))
+	at := a + b*u64(SizeOf(t.Elem, in.lay.Word))
 	if n.Op == NRead { return in.element(t.Elem, at), true }
 	in.setElement(t.Elem, at, c)
 	return 0, true
@@ -528,7 +532,8 @@ func (in const *Interp) fits(g const *Graph, ty u32, f u32) bool {
 }
 
 // Run calls function `f` of a validated graph.
-func (in *Interp) Run(g const *Graph, f u32, args const []u64, maxSteps u32) Outcome {
+func (in *Interp) Run(g const *Graph, lay Layout, f u32, args const []u64, maxSteps u32) Outcome {
+	in.lay = lay
 	in.slotTop = 0
 	in.Out.N = 0
 	in.memTop = 0
@@ -542,7 +547,7 @@ func (in *Interp) Run(g const *Graph, f u32, args const []u64, maxSteps u32) Out
 	in.status = RunOk
 	in.trap = TrapNone
 	in.site = 0
-	if f >= g.FuncCount || len(args) != usize(g.Funcs[f].ParamCount) || usize(g.Funcs[f].ValCount) > InterpSlots {
+	if !lay.Known() || f >= g.FuncCount || len(args) != usize(g.Funcs[f].ParamCount) || usize(g.Funcs[f].ValCount) > InterpSlots {
 		return Outcome{Status: RunInvalid}
 	}
 	for k := usize(0); k < len(args); k++ {
@@ -550,7 +555,7 @@ func (in *Interp) Run(g const *Graph, f u32, args const []u64, maxSteps u32) Out
 		kind := g.KindOf(ty)
 		lim := args[k]
 		if kind == TKBool { lim = 1 }
-		if IsInt(ty) && !Fits(ty, args[k]) { return Outcome{Status: RunInvalid} }
+		if IsInt(ty) && !Fits(ty, args[k], in.lay.Word) { return Outcome{Status: RunInvalid} }
 		// A caller outside the graph can pass nil, a function of the graph or a relation.
 		if kind == TKRef { lim = 0 }
 		if kind == TKFn {

@@ -62,6 +62,7 @@ type Check struct {
 	BufLen     usize
 
 	lin        Linear
+	word       u32 // the constants of usize and isize must fit in it
 
 	// Scratch
 	vis        [MaxValues]u8
@@ -164,9 +165,9 @@ func (c *Check) predType(g const *Graph, p u32, selfTy u32, depth u32) (u32, boo
 	}
 	// A number takes the type of the other side. Two numbers are compared with 64 bits.
 	signed := n.Op == PSlt || n.Op == PSle
-	if a == tLiteral && b == tLiteral { a = TU64; if signed { a = TI64 }; b = a; if !numberFits(&g.Preds[n.A], a) || !numberFits(&g.Preds[n.B], a) { return TNone, c.misfit(g, a) } }
-	if a == tLiteral { if !IsInt(b) || !numberFits(&g.Preds[n.A], b) { return TNone, c.misfit(g, b) }; a = b }
-	if b == tLiteral { if !IsInt(a) || !numberFits(&g.Preds[n.B], a) { return TNone, c.misfit(g, a) }; b = a }
+	if a == tLiteral && b == tLiteral { a = TU64; if signed { a = TI64 }; b = a; if !numberFits(&g.Preds[n.A], a, c.word) || !numberFits(&g.Preds[n.B], a, c.word) { return TNone, c.misfit(g, a) } }
+	if a == tLiteral { if !IsInt(b) || !numberFits(&g.Preds[n.A], b, c.word) { return TNone, c.misfit(g, b) }; a = b }
+	if b == tLiteral { if !IsInt(a) || !numberFits(&g.Preds[n.B], a, c.word) { return TNone, c.misfit(g, a) }; b = a }
 	if n.Op == PUlt || n.Op == PUle || signed {
 		if a != b || !IsInt(a) { return TNone, c.fail(g, EPredType, 0, "an order in a predicate needs two operands of one integer type") }
 		if IsSigned(a) != signed { return TNone, c.fail(g, EPredType, 0, "`ult` and `ule` need an unsigned type, `slt` and `sle` a signed one") }
@@ -179,10 +180,10 @@ func (c *Check) predType(g const *Graph, p u32, selfTy u32, depth u32) (u32, boo
 	return TNone, c.fail(g, EPredType, 0, "unknown operation in a predicate")
 }
 
-func numberFits(p const *Pred, ty u32) bool {
+func numberFits(p const *Pred, ty u32, word u32) bool {
 	v := p.Number()
 	if p.Op != PNeg && IsSigned(ty) && (v>>63) != 0 { return false }
-	return (p.Op != PNeg || IsSigned(ty)) && Fits(ty, v)
+	return (p.Op != PNeg || IsSigned(ty)) && Fits(ty, v, word)
 }
 
 func (c *Check) misfit(g const *Graph, ty u32) bool {
@@ -649,7 +650,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 	op := n.Op
 	if op == NConst {
 		ty := g.TypeOf(n.Dst)
-		if (!IsInt(ty) || !Fits(ty, n.Const())) && (ty != TBool || n.Const() > 1) { return c.fail(g, ENode, 0, "constant does not fit in its type") }
+		if (!IsInt(ty) || !Fits(ty, n.Const(), c.word)) && (ty != TBool || n.Const() > 1) { return c.fail(g, ENode, 0, "constant does not fit in its type") }
 		return true
 	}
 	if op == NUlt || op == NUle || op == NSlt || op == NSle {
@@ -808,13 +809,18 @@ func (c *Check) function(g const *Graph, f u32) bool {
 }
 
 // Validate checks every function of `g`. The result and the messages are in `c`.
-func Validate(g const *Graph, c *Check) bool {
+func Validate(g const *Graph, c *Check) bool { return ValidateFor(g, Words(MaxWord), c) }
+
+// ValidateFor also asks that every constant fits in the word of the target.
+func ValidateFor(g const *Graph, lay Layout, c *Check) bool {
+	c.word = lay.Word
 	c.OK = true
 	c.ErrorCount = 0
 	c.BufLen = 0
 	c.openTop = 0
 	c.fn = 0
 	c.node = 0
+	if !lay.Known() { return c.fail(g, ENode, 0, "a target has a word of 16, 32 or 64 bits") }
 	if g.Full { return c.fail(g, EFull, 0, "a graph table is full, the graph is not complete") }
 	for v := u32(0); v < g.ValueCount; v++ { c.vis[v] = visNone }
 	for r := u32(0); r < g.RegionCount; r++ { c.regionSeen[r] = false }

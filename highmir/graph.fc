@@ -45,7 +45,8 @@ const (
 	TI64  u32 = 10
 	TUsize u32 = 11
 	TBytes u32 = 12 // only a parameter of a primitive: the bytes of a local array; see NewExtern
-	firstType u32 = 13 // of the types that a graph adds
+	TIsize u32 = 13
+	firstType u32 = 14 // of the types that a graph adds
 
 	TKNone    u8 = 0
 	TKU8      u8 = 1
@@ -68,6 +69,7 @@ const (
 	TKI8      u8 = 16 // the integer types in the order of their IDs, up to TKUsize
 	TKUsize   u8 = 23
 	TKBytes   u8 = 24
+	TKIsize   u8 = 25
 	tkSuspOf    u8 = 65 // only in canonical bytes: TKSusp with other types than u8
 	tkFnWithout u8 = 64 // only in canonical bytes: TKFn with excluded effects
 
@@ -297,6 +299,7 @@ func (g *Graph) Reset() {
 	g.Types[TRef] = Type{Kind: TKRef}
 	for t := TI8; t <= TUsize; t++ { g.Types[t] = Type{Kind: kindOfInt(t)} }
 	g.Types[TBytes] = Type{Kind: TKBytes}
+	g.Types[TIsize] = Type{Kind: TKIsize}
 	g.TypeCount = firstType
 	g.RuleCount = 0
 	g.AtomCount = 0

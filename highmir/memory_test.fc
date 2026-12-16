@@ -119,7 +119,7 @@ func gcdOf(a u32, b u32) u32 {
 func TestLoopsInBothInterpreters(t *testing.T) {
 	for i := u32(0); i < 4; i++ {
 		load(t, textOf(i))
-		if !highmir.Lower(&g, &m, &lw, "loops") { t.Error(lw.Error); return }
+		if !highmir.Lower(&g, word, &m, &lw, "loops") { t.Error(lw.Error); return }
 		vr, sr := ir.ValidateModuleStrict(&m, &ssa)
 		if !vr.OK || !sr.OK { t.Error("the Low-MIR of a loop must be strict SSA"); return }
 		params := g.Funcs[0].ParamCount
@@ -159,7 +159,7 @@ func TestLoopThatWrapsIsEndless(t *testing.T) {
 func TestRefinedCarriedValues(t *testing.T) {
 	text := "func @f(%0: u8, %1: u8) -> u8 {\n  %2: u8 = const 1\n  %3: {u8 | ult(self, 9)} = loop (%4: {u8 | ult(self, 20)} = %0) {\n    %5: bool = ult %4, %1\n    if %5 {\n      %6: u8 = add.wrap %4, %2\n      next %6\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n"
 	load(t, text)
-	if !highmir.Lower(&g, &m, &lw, "r") { t.Error(lw.Error) }
+	if !highmir.Lower(&g, word, &m, &lw, "r") { t.Error(lw.Error) }
 	a := [4]u32{3, 20, 3, 12}
 	b := [4]u32{8, 8, 40, 12}
 	trap := [4]u8{0, highmir.TrapInit, highmir.TrapNext, highmir.TrapBreak}
@@ -183,7 +183,7 @@ func TestObjects(t *testing.T) {
 	_ = runHigh(0, 2, 1, 1)
 	u := it.Usage(false)
 	if u.Objects != 2 || u.Requested != 32 || u.Retained != 32 || u.Peak != 32 { t.Error("a global keeps the object and its buffer") }
-	if highmir.Lower(&g, &m, &lw, "x") || !has(const []byte(lw.Error), "no translation yet") { t.Error("objects have no Low-MIR yet") }
+	if highmir.Lower(&g, word, &m, &lw, "x") || !has(const []byte(lw.Error), "no translation yet") { t.Error("objects have no Low-MIR yet") }
 
 	trap := [5]u8{highmir.TrapNil, highmir.TrapBounds, highmir.TrapSize, highmir.TrapRem, highmir.TrapBounds}
 	text := [5]string{
@@ -261,7 +261,7 @@ func TestDatalogLeastFixedPoint(t *testing.T) {
 			}
 		}
 		args := [1]u64{u64(h)}
-		r := it.Run(&g, 0, args[:], 100)
+		r := it.Run(&g, word, 0, args[:], 100)
 		if r.Status != highmir.RunOk { t.Error("run"); return }
 		var want u32 = 0
 		for a := u32(0); a < 12; a++ {
@@ -306,10 +306,10 @@ func TestDatalogConstantsAndLimits(t *testing.T) {
 	_ = it.Rel.Add(4, 9, 2, 0)
 	_ = it.Rel.Add(3, 1, 2, 0)
 	args := [2]u64{u64(a), u64(b)}
-	r := it.Run(&g, 0, args[:], 100)
+	r := it.Run(&g, word, 0, args[:], 100)
 	if r.Status != highmir.RunOk || it.Rel.Count(u32(r.Value)) != 1 || !it.Rel.Has(u32(r.Value), 7, 5, 7, 4) { t.Error("constants and `_`") }
 	args[1] = u64(a)
-	if it.Run(&g, 0, args[:], 100).Status != highmir.RunInvalid { t.Error("a relation with another arity") }
+	if it.Run(&g, word, 0, args[:], 100).Status != highmir.RunInvalid { t.Error("a relation with another arity") }
 	if it.Rel.Add(65536, 0, 0, 0) { t.Error("values have 16 bits") }
 
 	// 300 nodes in a ring have 90000 pairs: more than the table. There is no partial result.
@@ -318,5 +318,5 @@ func TestDatalogConstantsAndLimits(t *testing.T) {
 	h, _ := it.Rel.New(2)
 	for i := u32(0); i < 300; i++ { _ = it.Rel.Add(i, (i+1)%300, 0, 0) }
 	one := [1]u64{u64(h)}
-	if it.Run(&g, 0, one[:], 100).Status != highmir.RunLimit { t.Error("a full table must stop the run") }
+	if it.Run(&g, word, 0, one[:], 100).Status != highmir.RunLimit { t.Error("a full table must stop the run") }
 }

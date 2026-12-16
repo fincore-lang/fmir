@@ -15,6 +15,7 @@ var g highmir.Graph
 var g2 highmir.Graph
 var chk highmir.Check
 var lw highmir.Lowering
+var word highmir.Layout = highmir.Layout{Word: 64, Align: 8}
 var pa highmir.Parser
 var pr highmir.Printer
 var cmp highmir.Comparer
@@ -34,7 +35,7 @@ func has(text const []byte, want string) bool {
 
 func runHigh(f u32, params u32, a u32, b u32) highmir.Outcome {
 	args := [2]u64{u64(a), u64(b)}
-	return it.Run(&g, f, args[:params], 10000)
+	return it.Run(&g, word, f, args[:params], 10000)
 }
 
 func TestSamplesRoundTripAsText(t *testing.T) {
@@ -66,7 +67,7 @@ func TestSamplesAgreeBetweenHighMIRAndEvalVM(t *testing.T) {
 	var runs u32 = 0
 	for i := u32(0); i < samples.Count; i++ {
 		s := samples.Get(i)
-		if !highmir.Parse(const []byte(s.Text), &g, &pa) || !highmir.Lower(&g, &m, &lw, s.Name) { t.Error(s.Name); return }
+		if !highmir.Parse(const []byte(s.Text), &g, &pa) || !highmir.Lower(&g, word, &m, &lw, s.Name) { t.Error(s.Name); return }
 		vr, sr := ir.ValidateModuleStrict(&m, &ssa)
 		if !vr.OK || !sr.OK { t.Error("the Low-MIR of a sample must be strict SSA") }
 		f, _ := g.FindFunc(const []byte(s.Name))
@@ -95,8 +96,8 @@ func TestBothMinImplementationsAgreeForAllInputs(t *testing.T) {
 	for x := u64(0); x < 256; x++ {
 		for y := u64(0); y < 256; y++ {
 			args := [2]u64{x, y}
-			p := it.Run(&g, 0, args[:], 100)
-			q := it.Run(&g2, 0, args[:], 100)
+			p := it.Run(&g, word, 0, args[:], 100)
+			q := it.Run(&g2, word, 0, args[:], 100)
 			var want u64 = x
 			if y < x { want = y }
 			if p.Status != highmir.RunOk || q.Status != highmir.RunOk || p.Value != want || q.Value != want { t.Error("min"); return }
@@ -181,7 +182,7 @@ func rejects(t *testing.T, text string, code u8, why string) {
 	if highmir.Validate(&g, &chk) { t.Error(why); return }
 	if chk.Errors[0].Code != code { t.Error("wrong error code"); t.Error(why) }
 	if !has(chk.Message(0), why) { t.Error(why) }
-	if highmir.Lower(&g, &m, &lw, "bad") { t.Error("an invalid graph must not be lowered") }
+	if highmir.Lower(&g, word, &m, &lw, "bad") { t.Error("an invalid graph must not be lowered") }
 }
 
 func TestRejectsWrongTypes(t *testing.T) {
