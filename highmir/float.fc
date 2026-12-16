@@ -1,0 +1,113 @@
+// Numbers with a fraction (`highmir/float.fc`), stage A8.0b.
+//
+// `f32` and `f64` are binary32 and binary64 of IEEE 754. A value is its bit pattern, so a move,
+// a structure or a local array keeps every bit, also the bits of a NaN. Rounding is to the
+// nearest number, ties to even, and there are no exceptions and no other modes.
+//
+//   %2: f64 = const bits 4607182418800017408     a constant is its pattern, here 1.0
+//   %3: f64 = fadd %1, %2                        also fsub, fmul, fdiv
+//   %4: bool = flt %1, %2                        also fle and feq; false when one is a NaN
+//   %5: i64 = fconvert %1                        f32 or f64 to i32, i64, f32, f64; i64 to f32, f64
+//   %6: u64 = reinterpret %1                     the pattern as a number of the same width, and back
+//
+// IEEE 754 leaves two answers to the machine: the bits of a NaN that an operation makes, and
+// the integer for a number outside its range. Go does the same. Layout.Float names the rule of
+// the target, so all stages know the answer. Every other result is the same on all targets.
+//
+// All other conversions are short programs with these operations: the first stage writes them.
+// The proofs know nothing about the result of an operation on f32 or f64; see vc.fc in fverify.
+package highmir pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/softfloat"
+)
+
+func IsFloat(ty u32) bool { return ty == TF32 || ty == TF64 }
+
+// isPlain: a value of the type is one number or one truth value.
+func isPlain(ty u32) bool { return isBoolOrInt(ty) || IsFloat(ty) }
+
+func isFloatOp(op u8) bool { return op >= NFAdd && op <= NBits }
+
+// IsFloatOp is for other packages.
+func IsFloatOp(op u8) bool { return isFloatOp(op) }
+
+// ConstBits adds a number with a fraction, given by its pattern.
+func (g *Graph) ConstBits(r u32, ty u32, bits u64) u32 { return g.value(g.add(r, Node{Op: NConst, Imm: u32(bits), High: u32(bits >> 32)}, ty)) }
+
+// FloatOp adds NFAdd, NFSub, NFMul or NFDiv. FloatCompare adds NFEq, NFLt or NFLe.
+func (g *Graph) FloatOp(r u32, op u8, a u32, b u32) u32 { return g.value(g.add(r, Node{Op: op, A: a, B: b}, g.TypeOf(a))) }
+func (g *Graph) FloatCompare(r u32, op u8, a u32, b u32) u32 { return g.value(g.add(r, Node{Op: op, A: a, B: b}, TBool)) }
+func (g *Graph) FloatConvert(r u32, a u32, ty u32) u32 { return g.value(g.add(r, Node{Op: NFConv, A: a}, ty)) }
+func (g *Graph) Reinterpret(r u32, a u32, ty u32) u32 { return g.value(g.add(r, Node{Op: NBits, A: a}, ty)) }
+
+func (c *Check) float(g const *Graph, n const *Node) bool {
+	op := n.Op
+	if !c.use(g, n.A) { return false }
+	from := g.Erase(g.TypeOf(n.A))
+	to := g.TypeOf(n.Dst)
+	if op == NFConv {
+		ok := IsFloat(from) && (to == TI32 || to == TI64 || (IsFloat(to) && to != from)) || from == TI64 && IsFloat(to)
+		return ok || c.fail(g, EType, n.A, "has no such conversion: `fconvert` goes from f32 or f64 to i32, i64 or the other format, and from i64 to f32 or f64")
+	}
+	if op == NBits {
+		ok := from == TF32 && to == TU32 || from == TU32 && to == TF32 || from == TF64 && to == TU64 || from == TU64 && to == TF64
+		return ok || c.fail(g, EType, n.A, "has no such pattern: `reinterpret` is between f32 and u32, and between f64 and u64")
+	}
+	if !IsFloat(from) { return c.useAs(g, n.A, TF64) }
+	if !c.useAs(g, n.B, from) { return false }
+	if op >= NFEq { return c.dstIs(g, TBool) }
+	return c.dstIs(g, from)
+}
+
+// float runs an operation.
+func (in const *Interp) float(g const *Graph, n const *Node, a u64, b u64) u64 {
+	op := n.Op
+	from := g.Erase(g.TypeOf(n.A))
+	to := g.TypeOf(n.Dst)
+	wide := from == TF64
+	rule := in.lay.Float
+	if op == NFAdd { return softfloat.Add(rule, wide, a, b) }
+	if op == NFSub { return softfloat.Sub(rule, wide, a, b) }
+	if op == NFMul { return softfloat.Mul(rule, wide, a, b) }
+	if op == NFDiv { return softfloat.Div(rule, wide, a, b) }
+	if op == NFEq { return boolU64(softfloat.Eq(wide, a, b)) }
+	if op == NFLt { return boolU64(softfloat.Lt(wide, a, b)) }
+	if op == NFLe { return boolU64(softfloat.Le(wide, a, b)) }
+	if op == NBits { return a }
+	if from == TI64 { return softfloat.FromInt(to == TF64, a) }
+	if IsFloat(to) { return softfloat.Resize(rule, wide, to == TF64, a) }
+	return softfloat.ToInt(rule, wide, a, Bits(to, in.lay.Word))
+}
+
+func lowFloat(ty u32) u32 { if ty == TF32 { return ir.TyF32 }; return ir.TyF64 }
+
+// asFloat and asPattern: Low-MIR keeps a number with a fraction as the integer of its pattern.
+// So calls, memory and structures need nothing new, and only the operations see a float type.
+func (lw *Lowering) asFloat(m *ir.Module, v u32, ty u32) u32 { return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastBitcast, A: v}, lowFloat(ty)) }
+func (lw *Lowering) asPattern(m *ir.Module, v u32, ty u32) u32 { return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastBitcast, A: v}, lowInt(ty, lw.lay.Word)) }
+
+func (lw *Lowering) float(g const *Graph, m *ir.Module, n const *Node) u32 {
+	op := n.Op
+	from := g.Erase(g.TypeOf(n.A))
+	to := g.TypeOf(n.Dst)
+	a := lw.low[n.A]
+	if op == NBits { return a }
+	if op == NFConv {
+		if from == TI64 { return lw.asPattern(m, lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastSIToFP, A: a}, lowFloat(to)), to) }
+		a = lw.asFloat(m, a, from)
+		if !IsFloat(to) { return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastFPToSI, A: a}, lowInt(to, lw.lay.Word)) }
+		how := ir.CastFPTrunc
+		if to == TF64 { how = ir.CastFPExt }
+		return lw.asPattern(m, lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: how, A: a}, lowFloat(to)), to)
+	}
+	a = lw.asFloat(m, a, from)
+	b := lw.asFloat(m, lw.low[n.B], from)
+	if op == NFEq { return lw.cmp(m, ir.CmpFEq, a, b) }
+	if op == NFLt { return lw.cmp(m, ir.CmpFLt, a, b) }
+	if op == NFLe { return lw.cmp(m, ir.CmpFLe, a, b) }
+	how := ir.BinFAdd
+	if op == NFSub { how = ir.BinFSub } else if op == NFMul { how = ir.BinFMul } else if op == NFDiv { how = ir.BinFDiv }
+	return lw.asPattern(m, m.EmitBin(lw.block, how, lowFloat(from), a, b), from)
+}

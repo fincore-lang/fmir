@@ -7,6 +7,7 @@ package eval pure
 
 import (
 	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/softfloat"
 )
 
 const (
@@ -60,7 +61,6 @@ type Frame struct {
 type SavedVal struct {
 	Val u32
 	I   i64
-	F   f64
 	M   i64
 }
 
@@ -87,8 +87,6 @@ type Result struct {
 	Exited      bool // a primitive ended the program; IntVal is the status
 	TrapCode    u8 // 1=OOB/null, 2=div0, 3=assert, 4=UAF/double-free, 5=fuel, 6=unreachable, 7=operation that EvalVM does not support
 	IntVal      i64
-	FloatVal    f64
-	IsFloat     bool
 	Steps       u32
 	LiveHeapObj u32 // >0 indicates memory leak!
 }
@@ -98,7 +96,7 @@ type VM struct {
 	OutN        u32
 	Mem         [VMMaxMem]byte
 	Vals        [ir.MaxVals]i64
-	FVal        [ir.MaxVals]f64
+	Float       u8 // rule of package softfloat, see highmir.Layout
 	Frames      [VMMaxFrames]Frame
 	FrameDepth  usize
 	StackTop    u32
@@ -232,7 +230,7 @@ func (vm const *VM) saveLimit() u32 {
 func (vm *VM) keep(f *fiber, v u32) bool {
 	if v == 0 { return true }
 	if usize(v) >= ir.MaxVals || f.ctxN >= VMMaxContext { return false }
-	f.ctx[f.ctxN] = SavedVal{Val: v, I: vm.Vals[v], F: vm.FVal[v], M: vm.Meta[v]}
+	f.ctx[f.ctxN] = SavedVal{Val: v, I: vm.Vals[v], M: vm.Meta[v]}
 	f.ctxN++
 	return true
 }
@@ -273,7 +271,6 @@ func (vm *VM) unpark(k u32, v i64) {
 	for i := usize(0); i < f.ctxN && i < VMMaxContext; i++ {
 		x := f.ctx[i]
 		vm.Vals[x.Val] = x.I
-		vm.FVal[x.Val] = x.F
 		vm.Meta[x.Val] = x.M
 	}
 	if f.wait != 0 { vm.Vals[f.wait] = v }
@@ -341,7 +338,7 @@ func (vm *VM) contEnd() bool {
 func (vm *VM) save(v u32) bool {
 	if usize(v) >= ir.MaxVals { return false }
 	if vm.SaveTop >= vm.saveLimit() { return false }
-	vm.Saved[vm.SaveTop] = SavedVal{Val: v, I: vm.Vals[v], F: vm.FVal[v], M: vm.Meta[v]}
+	vm.Saved[vm.SaveTop] = SavedVal{Val: v, I: vm.Vals[v], M: vm.Meta[v]}
 	vm.SaveTop++
 	return true
 }
@@ -373,7 +370,6 @@ func (vm *VM) restoreTo(mark u32) {
 		vm.SaveTop--
 		sv := vm.Saved[vm.SaveTop]
 		vm.Vals[sv.Val] = sv.I
-		vm.FVal[sv.Val] = sv.F
 		vm.Meta[sv.Val] = sv.M
 	}
 }
@@ -418,6 +414,30 @@ func canonical(m const *ir.Module, ty u32, v i64) i64 {
 	return i64(u64(v<<s) >> s)
 }
 
+func isFloatBin(op u8) bool { return op == ir.BinFAdd || op == ir.BinFSub || op == ir.BinFMul || op == ir.BinFDiv || op == ir.BinFMin || op == ir.BinFMax }
+
+func signBit(ty u32) u64 { if ty == ir.TyF32 { return u64(1) << 31 }; return u64(1) << 63 }
+
+// floatBin and floatCmp work on patterns, see package softfloat.
+func floatBin(rule u8, op u8, wide bool, a u64, b u64) u64 {
+	if op == ir.BinFAdd { return softfloat.Add(rule, wide, a, b) }
+	if op == ir.BinFSub { return softfloat.Sub(rule, wide, a, b) }
+	if op == ir.BinFMul { return softfloat.Mul(rule, wide, a, b) }
+	if op == ir.BinFDiv { return softfloat.Div(rule, wide, a, b) }
+	if op == ir.BinFMin { if softfloat.Lt(wide, a, b) { return a }; return b }
+	if softfloat.Lt(wide, b, a) { return a }
+	return b
+}
+
+func floatCmp(op u8, wide bool, a u64, b u64) bool {
+	if op == ir.CmpFEq { return softfloat.Eq(wide, a, b) }
+	if op == ir.CmpFNe { return !softfloat.Eq(wide, a, b) }
+	if op == ir.CmpFLt { return softfloat.Lt(wide, a, b) }
+	if op == ir.CmpFLe { return softfloat.Le(wide, a, b) }
+	if op == ir.CmpFGt { return softfloat.Lt(wide, b, a) }
+	return softfloat.Le(wide, b, a)
+}
+
 func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32) Result {
 	vm.Reset(m)
 	if funcID >= m.FuncCount {
@@ -457,15 +477,14 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 		} else if op == ir.OpConstInt {
 			vm.Vals[ins.Dst] = m.Const(ins.A)
 		} else if op == ir.OpConstFloat {
-			vm.FVal[ins.Dst] = m.FloatConsts[ins.A]
+			vm.Vals[ins.Dst] = i64(softfloat.Resize(vm.Float, true, ins.TypeID != ir.TyF32, softfloat.Pattern(m.FloatConsts[ins.A])))
 		} else if op == ir.OpCopy {
 			vm.Vals[ins.Dst] = vm.Vals[ins.A]
-			vm.FVal[ins.Dst] = vm.FVal[ins.A]
 		} else if op == ir.OpUnary {
 			if ins.Aux == ir.UnNeg {
 				vm.Vals[ins.Dst] = -vm.Vals[ins.A]
 			} else if ins.Aux == ir.UnFNeg {
-				vm.FVal[ins.Dst] = -vm.FVal[ins.A]
+				vm.Vals[ins.Dst] = i64(u64(vm.Vals[ins.A]) ^ signBit(ins.TypeID))
 			} else if ins.Aux == ir.UnNot {
 				if vm.Vals[ins.A] == 0 { vm.Vals[ins.Dst] = 1 } else { vm.Vals[ins.Dst] = 0 }
 			} else if ins.Aux == ir.UnBitNot {
@@ -479,11 +498,11 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 				}
 				vm.Vals[ins.Dst] = c
 			}
+		} else if op == ir.OpBinary && isFloatBin(ins.Aux) {
+			vm.Vals[ins.Dst] = i64(floatBin(vm.Float, ins.Aux, m.ValType[ins.A] != ir.TyF32, u64(vm.Vals[ins.A]), u64(vm.Vals[ins.B])))
 		} else if op == ir.OpBinary {
 			a := vm.Vals[ins.A]
 			b := vm.Vals[ins.B]
-			fa := vm.FVal[ins.A]
-			fb := vm.FVal[ins.B]
 			if ins.Aux == ir.BinAdd { vm.Vals[ins.Dst] = a + b }
 			if ins.Aux == ir.BinSub { vm.Vals[ins.Dst] = a - b }
 			if ins.Aux == ir.BinMul { vm.Vals[ins.Dst] = a * b }
@@ -510,24 +529,9 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			if ins.Aux == ir.BinLShr { vm.Vals[ins.Dst] = i64(u64(a) >> u64(b&63)) }
 			if ins.Aux == ir.BinAShr { vm.Vals[ins.Dst] = a >> u64(b&63) }
 			if ins.Dst != 0 { vm.Vals[ins.Dst] = canonical(m, ins.TypeID, vm.Vals[ins.Dst]) }
-			if ins.Aux == ir.BinFAdd { vm.FVal[ins.Dst] = fa + fb }
-			if ins.Aux == ir.BinFSub { vm.FVal[ins.Dst] = fa - fb }
-			if ins.Aux == ir.BinFMul { vm.FVal[ins.Dst] = fa * fb }
-			if ins.Aux == ir.BinFDiv {
-				if fb == 0.0 { return Result{Trap: true, TrapCode: 2, Steps: step} }
-				vm.FVal[ins.Dst] = fa / fb
-			}
-			if ins.Aux == ir.BinFMin {
-				if fa < fb { vm.FVal[ins.Dst] = fa } else { vm.FVal[ins.Dst] = fb }
-			}
-			if ins.Aux == ir.BinFMax {
-				if fa > fb { vm.FVal[ins.Dst] = fa } else { vm.FVal[ins.Dst] = fb }
-			}
 		} else if op == ir.OpCmp {
 			a := vm.Vals[ins.A]
 			b := vm.Vals[ins.B]
-			fa := vm.FVal[ins.A]
-			fb := vm.FVal[ins.B]
 			r := false
 			if ins.Aux == ir.CmpEq { r = (a == b) }
 			if ins.Aux == ir.CmpNe { r = (a != b) }
@@ -539,26 +543,24 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			if ins.Aux == ir.CmpULe { r = (u64(a) <= u64(b)) }
 			if ins.Aux == ir.CmpUGt { r = (u64(a) > u64(b)) }
 			if ins.Aux == ir.CmpUGe { r = (u64(a) >= u64(b)) }
-			if ins.Aux == ir.CmpFEq { r = (fa == fb) }
-			if ins.Aux == ir.CmpFNe { r = (fa != fb) }
-			if ins.Aux == ir.CmpFLt { r = (fa < fb) }
-			if ins.Aux == ir.CmpFLe { r = (fa <= fb) }
-			if ins.Aux == ir.CmpFGt { r = (fa > fb) }
-			if ins.Aux == ir.CmpFGe { r = (fa >= fb) }
+			if ins.Aux >= ir.CmpFEq && ins.Aux <= ir.CmpFGe { r = floatCmp(ins.Aux, m.ValType[ins.A] != ir.TyF32, u64(a), u64(b)) }
 			if r { vm.Vals[ins.Dst] = 1 } else { vm.Vals[ins.Dst] = 0 }
 		} else if op == ir.OpSelect {
 			if vm.Vals[ins.A] != 0 {
 				vm.Vals[ins.Dst] = vm.Vals[ins.B]
-				vm.FVal[ins.Dst] = vm.FVal[ins.B]
 			} else {
 				vm.Vals[ins.Dst] = vm.Vals[ins.C]
-				vm.FVal[ins.Dst] = vm.FVal[ins.C]
 			}
 		} else if op == ir.OpCast {
 			if ins.Aux == ir.CastSIToFP {
-				vm.FVal[ins.Dst] = f64(vm.Vals[ins.A])
-			} else if ins.Aux == ir.CastFPToSI {
-				vm.Vals[ins.Dst] = i64(vm.FVal[ins.A])
+				vm.Vals[ins.Dst] = i64(softfloat.FromInt(ins.TypeID != ir.TyF32, u64(vm.Vals[ins.A])))
+			} else if ins.Aux == ir.CastFPToSI && m.Types.SizeOf(ins.TypeID) >= 4 {
+				vm.Vals[ins.Dst] = i64(softfloat.ToInt(vm.Float, m.ValType[ins.A] != ir.TyF32, u64(vm.Vals[ins.A]), 8*m.Types.SizeOf(ins.TypeID)))
+			} else if ins.Aux == ir.CastFPExt || ins.Aux == ir.CastFPTrunc {
+				vm.Vals[ins.Dst] = i64(softfloat.Resize(vm.Float, m.ValType[ins.A] != ir.TyF32, ins.TypeID != ir.TyF32, u64(vm.Vals[ins.A])))
+			} else if ins.Aux == ir.CastUIToFP || ins.Aux == ir.CastFPToUI || ins.Aux == ir.CastFPToSI {
+				// No processor here has these as one instruction, see highmir/float.fc.
+				return Result{Trap: true, TrapCode: 7, Steps: step}
 			} else if ins.Aux == ir.CastTrunc {
 				vm.Vals[ins.Dst] = canonical(m, ins.TypeID, vm.Vals[ins.A])
 			} else if ins.Aux == ir.CastZExt || ins.Aux == ir.CastSExt {
@@ -569,7 +571,6 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 				vm.Vals[ins.Dst] = canonical(m, ins.TypeID, x)
 			} else {
 				vm.Vals[ins.Dst] = vm.Vals[ins.A]
-				vm.FVal[ins.Dst] = vm.FVal[ins.A]
 			}
 		} else if op == ir.OpAlloca {
 			sz := m.Types.SizeOf(ins.TypeID)
@@ -761,7 +762,6 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			for k := u32(0); k < ins.C && k < callee.ParamCount && argBase+k < vm.SaveTop; k++ {
 				pv := m.ParamVals[callee.ParamStart+k]
 				vm.Vals[pv] = vm.Saved[argBase+k].I
-				vm.FVal[pv] = vm.Saved[argBase+k].F
 				vm.Meta[pv] = vm.Saved[argBase+k].M
 			}
 			vm.SaveTop = argBase
@@ -777,12 +777,8 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			vm.FrameDepth++
 		} else if op == ir.OpReturn {
 			var rInt i64 = 0
-			var rFlt f64 = 0.0
-			isFlt := false
 			if ins.Aux >= 1 && ins.A != 0 {
 				rInt = vm.Vals[ins.A]
-				rFlt = vm.FVal[ins.A]
-				isFlt = m.Types.IsFloat(m.ValType[ins.A])
 			}
 			retDst := fr.RetDst
 			vm.StackTop = fr.StackMark
@@ -796,15 +792,12 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 				return Result{
 					OK:          true,
 					IntVal:      rInt,
-					FloatVal:    rFlt,
-					IsFloat:     isFlt,
 					Steps:       step,
 					LiveHeapObj: vm.liveHeapCount(),
 				}
 			}
 			if retDst != 0 {
 				vm.Vals[retDst] = rInt
-				vm.FVal[retDst] = rFlt
 			}
 		} else if op == ir.OpUnreachable {
 			return Result{Trap: true, TrapCode: 6, Steps: step}

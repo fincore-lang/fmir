@@ -200,7 +200,7 @@ func isBoolOrInt(ty u32) bool { return ty == TBool || IsInt(ty) }
 // scalarType checks a type used for a parameter, a result or a scalar value, at the current point.
 func (c *Check) scalarType(g const *Graph, ty u32) bool {
 	k := g.KindOf(ty)
-	if isBoolOrInt(ty) || k == TKRef { return true }
+	if isPlain(ty) || k == TKRef { return true }
 	if g.IsAggregate(ty) { return c.wholeType(g, ty, maxNest) }
 	if k == TKStep || k == TKCont {
 		t := g.Types[ty].Pred
@@ -214,10 +214,10 @@ func (c *Check) scalarType(g const *Graph, ty u32) bool {
 	}
 	if k == TKFn {
 		t := g.Types[ty]
-		ok := isBoolOrInt(t.Elem) || t.Elem == TRef
+		ok := isPlain(t.Elem) || t.Elem == TRef
 		for i := u32(0); i < t.Len; i++ {
 			p := g.Args[t.Pred+i]
-			if !isBoolOrInt(p) && p != TRef { ok = false }
+			if !isPlain(p) && p != TRef { ok = false }
 		}
 		if !ok { return c.fail(g, EType, 0, "a function value can use only integers, bool and ref") }
 		return true
@@ -253,7 +253,7 @@ func (c *Check) useAs(g const *Graph, v u32, want u32) bool {
 		return true
 	}
 	if (k == TKStep || k == TKCont) && g.KindOf(ty) == k { return c.fail(g, EPrompt, v, "belongs to another prompt") }
-	if IsInt(want) { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
+	if IsInt(want) || IsFloat(want) { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
 	if k == TKBool { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
 	if k == TKRef { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
 	if g.IsAggregate(want) { return c.fail2(g, v, "must be the same structure or array value", TNone, ", it has type ", ty) }
@@ -263,7 +263,7 @@ func (c *Check) useAs(g const *Graph, v u32, want u32) bool {
 
 func typeWord(g const *Graph, ty u32) string {
 	k := g.KindOf(ty)
-	if IsInt(ty) { return IntName(ty) }
+	if IsInt(ty) || IsFloat(ty) { return IntName(ty) }
 	if k == TKBool { return "bool" }
 	if k == TKRef { return "ref" }
 	if k == TKFn { return "fn" }
@@ -655,7 +655,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 	op := n.Op
 	if op == NConst {
 		ty := g.TypeOf(n.Dst)
-		if (!IsInt(ty) || !Fits(ty, n.Const(), c.word)) && (ty != TBool || n.Const() > 1) { return c.fail(g, ENode, 0, "constant does not fit in its type") }
+		if ((!IsInt(ty) && !IsFloat(ty)) || !Fits(ty, n.Const(), c.word)) && (ty != TBool || n.Const() > 1) { return c.fail(g, ENode, 0, "constant does not fit in its type") }
 		return true
 	}
 	if op == NUlt || op == NUle || op == NSlt || op == NSle {
@@ -724,7 +724,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 		ty := g.TypeOf(n.Dst)
 		if g.KindOf(ty) != TKArray { return c.fail(g, EType, 0, "`alloc` needs an array type") }
 		at := g.Types[ty]
-		if !isBoolOrInt(at.Elem) { return c.fail(g, EType, 0, "array elements must have an integer type or bool") }
+		if !isPlain(at.Elem) { return c.fail(g, EType, 0, "array elements must have a number type or bool") }
 		if at.Len == 0 || at.Len > MaxArrayLen { return c.fail(g, EType, 0, "array length must be between 1 and 1024") }
 		return true
 	}
@@ -752,6 +752,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 	}
 	if op == NDatalog { return c.datalog(g, n) }
 	if isWhole(op) { return c.whole(g, n) }
+	if isFloatOp(op) { return c.float(g, n) }
 	if isTask(op) { return c.taskNode(g, n) }
 	return c.fail(g, ENode, 0, "unknown operation")
 }

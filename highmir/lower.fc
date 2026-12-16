@@ -96,6 +96,8 @@ func lowInt(ty u32, word u32) u32 {
 	if ty == TI32 { return ir.TyI32 }
 	if ty == TU64 { return ir.TyU64 }
 	if ty == TI64 { return ir.TyI64 }
+	if ty == TF32 { return ir.TyU32 } // the pattern, see float.fc
+	if ty == TF64 { return ir.TyU64 }
 	return ir.TyU8
 }
 
@@ -651,6 +653,8 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			v = lw.emit(m, ir.Inst{Op: ir.OpUnary, Aux: ir.UnNot, A: a}, ir.TyBool)
 		} else if op == NAdd || op == NSub || op == NMul || op == NRem || (op >= NDiv && op <= NConv) {
 			v = lw.integer(g, m, &n)
+		} else if isFloatOp(op) {
+			v = lw.float(g, m, &n)
 		} else if op == NRefine {
 			lw.enter(g, m, g.TypeOf(n.Dst), a, "refined value")
 			v = a
@@ -785,7 +789,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 				continue
 			}
 			if k < fn.ParamCount { words++ }
-			simple := ty == TNone || ty == TBytes || isBoolOrInt(g.Erase(ty)) || isToken(g.KindOf(ty))
+			simple := ty == TNone || ty == TBytes || isPlain(g.Erase(ty)) || isToken(g.KindOf(ty))
 			if !simple && (!pl.Active || (g.KindOf(ty) != TKRef && g.KindOf(ty) != TKFn)) { lw.Error = "only integer and bool parameters and results have a translation without a plan"; return false }
 		}
 		if words > 64 { lw.Error = "the parameters of a function have more than 64 parts"; return false }

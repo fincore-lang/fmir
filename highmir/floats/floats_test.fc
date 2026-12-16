@@ -1,0 +1,104 @@
+package floats_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/floats"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+var g highmir.Graph
+var g2 highmir.Graph
+var chk highmir.Check
+var lw highmir.Lowering
+var pa highmir.Parser
+var pr highmir.Printer
+var cmp highmir.Comparer
+var it highmir.Interp
+var mc highmir.Machine
+var m ir.Module
+var ssa ir.SSAWork
+var vm eval.VM
+var ids highmir.Identity
+var again highmir.Identity
+var spec highmir.Blob
+var body highmir.Blob
+var dec highmir.Decoder
+var out [16384]byte
+
+func has(text const []byte, want string) bool {
+	w := const []byte(want)
+	for i := usize(0); i+len(w) <= len(text); i++ { if ir.BytesEq(text[i:i+len(w)], w) { return true } }
+	return false
+}
+
+func TestFloats(t *testing.T) {
+	for i := u32(0); i < floats.Count; i++ {
+		p := floats.Get(i)
+		if !highmir.Parse(const []byte(p.Text), &g, &pa) { t.Error(string(pa.Message())); return }
+		if !highmir.Validate(&g, &chk) { t.Error(string(chk.Message(0))); return }
+		n, ok := highmir.Print(&g, &pr, out[:])
+		if !ok || !ir.BytesEqStr(out[:n], p.Text) { t.Error(string(out[:n])); return }
+		if !highmir.Parse(out[:n], &g2, &pa) || !highmir.Equal(&g, &g2, &cmp) { t.Error("equal") }
+		f, _ := g.FindFunc(const []byte("f"))
+		for w := u32(16); w <= 64; w = w * 2 {
+			for rule := u32(0); rule < 2; rule++ {
+			lay := highmir.Words(w)
+			lay.Float = u8(rule)
+			vm.Float = u8(rule)
+			if !highmir.Lower(&g, lay, &m, &lw, p.Name) { t.Error(p.Name); t.Error(lw.Error); return }
+			vr, sr := ir.ValidateModuleStrict(&m, &ssa)
+			if !vr.OK || !sr.OK { t.Error(p.Name); t.Error("strict"); return }
+			for k := usize(0); k < 4; k++ {
+				c := p.Cases[k]
+				args := [2]u64{c[0], c[1]}
+				low := [2]i64{i64(c[0]), i64(c[1])}
+				for side := u32(0); side < 2; side++ {
+					r := it.Run(&g, lay, f, args[:p.Params], 100000)
+					if side == 1 { r = mc.Run(&g, lay, f, args[:p.Params], 100000) }
+					got := r.Value
+					if r.Status == highmir.RunTrap { got = floats.Trap } else if r.Status != highmir.RunOk { t.Error("status") }
+					if got != c[2+rule] { t.Error(p.Name) }
+				}
+				l := vm.Run(&m, f, low[:p.Params], 100000)
+				if l.Trap != (c[2+rule] == floats.Trap) || (!l.Trap && u64(l.IntVal) != c[2+rule]) { t.Error(p.Name); t.Error("EvalVM") }
+			}
+			}
+		}
+	}
+}
+
+func TestCanonicalBytesOfFloats(t *testing.T) {
+	for i := u32(0); i < floats.Count; i++ {
+		if !highmir.Parse(const []byte(floats.Get(i).Text), &g, &pa) || !ids.Compute(&g) { t.Error("ids"); return }
+		g2.Reset()
+		for f := u32(0); f < g.FuncCount; f++ {
+			if !ids.SpecBlob(&g, f, &spec) || !ids.BodyBlob(&g, f, &body) { t.Error("blob"); return }
+			var targets [16]u32
+			for k := u32(0); k < ids.DepCount[f]; k++ { targets[k] = ids.Dep(f, k) }
+			if !dec.Function(&g2, g.Name(f), spec.Bytes(), body.Bytes(), targets[:ids.DepCount[f]]) { t.Error(floats.Get(i).Name); t.Error("decode"); return }
+		}
+		if !highmir.Validate(&g2, &chk) || !highmir.Equal(&g, &g2, &cmp) || !again.Compute(&g2) { t.Error("the bytes give another graph"); return }
+		for f := u32(0); f < g.FuncCount; f++ { if !highmir.SameId(&ids.Body[f], &again.Body[f]) || !highmir.SameId(&ids.Spec[f], &again.Spec[f]) { t.Error("identity") } }
+	}
+}
+
+func refuses(t *testing.T, text string, why string) {
+	if !highmir.Parse(const []byte(text), &g, &pa) { t.Error(string(pa.Message())); return }
+	if highmir.Validate(&g, &chk) { t.Error(why); return }
+	if !has(chk.Message(0), why) { t.Error(string(chk.Message(0))) }
+}
+
+func TestRefusals(t *testing.T) {
+	refuses(t, "func @f(%0: f64, %1: f32) -> f64 {\n  %2: f64 = fadd %0, %1\n  ret %2\n}\n", "must have type f64")
+	refuses(t, "func @f(%0: i64) -> i64 {\n  %1: i64 = fadd %0, %0\n  ret %1\n}\n", "must have type f64")
+	refuses(t, "func @f(%0: f64) -> f64 {\n  %1: f64 = add.wrap %0, %0\n  ret %1\n}\n", "must have type u8")
+	refuses(t, "func @f(%0: f64) -> bool {\n  %1: bool = eq %0, %0\n  ret %1\n}\n", "must have type u8")
+	refuses(t, "func @f(%0: f64) -> u64 {\n  %1: u64 = fconvert %0\n  ret %1\n}\n", "no such conversion")
+	refuses(t, "func @f(%0: f32) -> u64 {\n  %1: u64 = reinterpret %0\n  ret %1\n}\n", "no such pattern")
+	refuses(t, "func @f() -> f32 {\n  %0: f32 = const bits 4294967296\n  ret %0\n}\n", "does not fit")
+	refuses(t, "func @f(%0: {f64 | eq(self, 0)}) -> f64 {\n  ret %0\n}\n", "base bool or an integer type")
+	refuses(t, "extern @p(%0: f64)\n", "only integers, bool and bytes")
+	if highmir.Parse(const []byte("func @f() -> f32 {\n  %0: f32 = const 1\n  ret %0\n}\n"), &g, &pa) { t.Error("a constant is a pattern") }
+}

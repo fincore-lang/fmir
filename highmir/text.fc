@@ -37,7 +37,8 @@
 //   extern @console.put(%0: u8, %1: u8) effects [FileWrite]
 //     call @console.put(%0, %1)
 //
-// Structures and arrays as values have their own operations, see aggregate.fc.
+// Structures and arrays as values have their own operations, see aggregate.fc, and so have
+// numbers with a fraction, see float.fc.
 //
 // Parse accepts any white space between tokens; Print always writes the canonical form.
 // Parse checks syntax and names. Types, scopes and predicates are checked by Validate.
@@ -113,6 +114,15 @@ func OpName(op u8) string {
 	if op == NElem { return "elem" }
 	if op == NWithElem { return "with_elem" }
 	if op == NZero { return "zero" }
+	if op == NFAdd { return "fadd" }
+	if op == NFSub { return "fsub" }
+	if op == NFMul { return "fmul" }
+	if op == NFDiv { return "fdiv" }
+	if op == NFEq { return "feq" }
+	if op == NFLt { return "flt" }
+	if op == NFLe { return "fle" }
+	if op == NFConv { return "fconvert" }
+	if op == NBits { return "reinterpret" }
 	return "unknown"
 }
 
@@ -314,7 +324,7 @@ func (p *Printer) ty(g const *Graph, out []byte, t u32) {
 		p.str(out, ")")
 		return
 	}
-	if IsInt(t) { p.str(out, IntName(t)) } else if k == TKBool { p.str(out, "bool") } else if k == TKArray {
+	if IsInt(t) || IsFloat(t) { p.str(out, IntName(t)) } else if k == TKBool { p.str(out, "bool") } else if k == TKArray {
 		p.str(out, "[")
 		p.num(out, g.Types[t].Len)
 		p.str(out, "]")
@@ -431,7 +441,10 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			p.str(out, " ")
 			if g.TypeOf(n.Dst) == TBool {
 				if n.Imm != 0 { p.str(out, "true") } else { p.str(out, "false") }
-			} else { p.number(out, g.TypeOf(n.Dst), n.Const()) }
+			} else {
+				if IsFloat(g.TypeOf(n.Dst)) { p.str(out, "bits ") }
+				p.number(out, g.TypeOf(n.Dst), n.Const())
+			}
 		} else if op == NMake {
 			p.str(out, " (")
 			p.list(g, out, n.ArgStart, n.ArgCount)

@@ -17,6 +17,7 @@ package highmir pure
 type Layout struct {
 	Word  u32 // bits of usize and isize: 16, 32 or 64
 	Align u32 // the largest alignment of a scalar, in bytes
+	Float u8 // the rule of package softfloat for NaN and for a conversion outside the range
 }
 
 // Words is the layout of a target whose largest scalar alignment is one word.
@@ -33,7 +34,7 @@ func IsSigned(ty u32) bool { return ty == TI8 || ty == TI16 || ty == TI32 || ty 
 // IsUnsigned: the type can be an index, a size or a number of places of a shift.
 func IsUnsigned(ty u32) bool { return IsInt(ty) && !IsSigned(ty) }
 
-// Bits returns the width of an integer type or of bool, 0 for other types.
+// Bits returns the width of an integer type, of bool or of a pattern, 0 for other types.
 func Bits(ty u32, word u32) u32 {
 	if ty == TBool { return 1 }
 	if ty == TU8 || ty == TI8 { return 8 }
@@ -41,6 +42,8 @@ func Bits(ty u32, word u32) u32 {
 	if ty == TU32 || ty == TI32 { return 32 }
 	if ty == TU64 || ty == TI64 { return 64 }
 	if ty == TUsize || ty == TIsize { return word }
+	if ty == TF32 { return 32 }
+	if ty == TF64 { return 64 }
 	return 0
 }
 
@@ -105,7 +108,10 @@ func quotient(a u64, b u64) u64 {
 	return u64(i64(a) / i64(b))
 }
 
+// IntName gives the name of an integer type, of f32 or of f64.
 func IntName(ty u32) string {
+	if ty == TF32 { return "f32" }
+	if ty == TF64 { return "f64" }
 	if ty == TI8 { return "i8" }
 	if ty == TU16 { return "u16" }
 	if ty == TI16 { return "i16" }
@@ -122,12 +128,16 @@ func IntName(ty u32) string {
 func kindOfInt(ty u32) u8 {
 	if ty == TU8 { return TKU8 }
 	if ty == TIsize { return TKIsize }
+	if ty == TF32 { return TKF32 }
+	if ty == TF64 { return TKF64 }
 	return TKI8 + u8(ty-TI8)
 }
 
 func intOfKind(k u8) u32 {
 	if k == TKU8 { return TU8 }
 	if k == TKIsize { return TIsize }
+	if k == TKF32 { return TF32 }
+	if k == TKF64 { return TF64 }
 	if k >= TKI8 && k <= TKUsize { return TI8 + u32(k-TKI8) }
 	return TNone
 }

@@ -1,0 +1,101 @@
+package softfloat
+
+import "std/testing"
+
+var state u64
+var sum u64
+
+func next() u64 {
+	state ^= state << 13
+	state ^= state >> 7
+	state ^= state << 17
+	return state * 0x2545F4914F6CDD1D
+}
+
+// pattern is the function of scripts/softfloat_ref.go.
+func pattern(wide bool, near u64) u64 {
+	f := frac(wide)
+	var size u64 = 31
+	if wide { size = 63 }
+	r := next()
+	m := next() & ((u64(1) << f) - 1)
+	e := next() & most(wide)
+	k := r & 7
+	if k == 0 { e = 0 } else if k == 1 { e = most(wide); if (r & 8) != 0 { m = 0 } } else if k == 2 { m = 0 } else if k == 3 {
+		m = ((u64(1) << f) - 1) ^ (u64(1) << ((r >> 8) % 20))
+	} else if k == 4 { e = (((near >> f) + ((r >> 8) & 3)) - 1) & most(wide) } else if k == 5 { e = (most(wide)/2 + ((r >> 8) & 127)) - 40 } else if k == 6 { m = 0; e = (r >> 8) & 1 }
+	return ((r >> 63) << size) | (e << f) | m
+}
+
+func add(v u64) { sum = (sum ^ v) * 0x100000001B3; sum ^= sum >> 29 }
+func number(wide bool, v u64) { if IsNaN(wide, v) { add(1) } else { add(v) } }
+func yes(b bool) { if b { add(2) } else { add(3) } }
+
+func operations(wide bool, a u64, b u64) {
+	number(wide, Add(RuleX64, wide, a, b))
+	number(wide, Sub(RuleX64, wide, a, b))
+	number(wide, Mul(RuleX64, wide, a, b))
+	number(wide, Div(RuleX64, wide, a, b))
+	yes(Eq(wide, a, b))
+	yes(Lt(wide, a, b))
+	yes(Le(wide, a, b))
+	number(!wide, Resize(RuleX64, wide, !wide, a))
+	add(ToInt(RuleX64, wide, a, 64))
+	add(ToInt(RuleX64, wide, a, 32))
+}
+
+// The sums are the output of scripts/softfloat_ref.go on amd64: 300000 pairs of each format.
+func TestAgainstTheProcessor(t *testing.T) {
+	state = 88172645463325252
+	sum = 0
+	for i := 0; i < 300000; i++ {
+		a := pattern(true, 0)
+		operations(true, a, pattern(true, a))
+		n := next()
+		n = n >> (next() & 63)
+		number(true, FromInt(true, n))
+		number(false, FromInt(false, n))
+	}
+	t.AssertEqUint(sum, 0x6c3b7e67b2fd3f69, "binary64")
+	sum = 0
+	for i := 0; i < 300000; i++ {
+		a := pattern(false, 0)
+		operations(false, a, pattern(false, a))
+	}
+	t.AssertEqUint(sum, 0xeb43bde1b84ded59, "binary32")
+}
+
+// The bits of a NaN and the integers outside the range depend on the machine.
+func TestRules(t *testing.T) {
+	inf := Inf(true)
+	one := u64(0x3FF0000000000000)
+	loud := u64(0xFFF0000000000123)
+	t.AssertEqUint(Sub(RuleX64, true, inf, inf), 0xFFF8000000000000, "x64: inf - inf")
+	t.AssertEqUint(Sub(RuleRV64, true, inf, inf), 0x7FF8000000000000, "rv64: inf - inf")
+	t.AssertEqUint(Mul(RuleX64, true, one, loud), 0xFFF8000000000123, "x64: the operand")
+	t.AssertEqUint(Sub(RuleX64, true, one, loud), 0xFFF8000000000123, "x64: the operand keeps its sign")
+	t.AssertEqUint(Mul(RuleRV64, true, one, loud), 0x7FF8000000000000, "rv64: one NaN")
+	t.AssertEqUint(Resize(RuleX64, true, false, 0x7FF8000020000000), 0x7FC00001, "x64: the upper bits stay")
+	t.AssertEqUint(Resize(RuleRV64, false, true, 0xFFC00001), 0x7FF8000000000000, "rv64: one NaN")
+	t.AssertEqUint(ToInt(RuleX64, true, inf, 64), 0x8000000000000000, "x64: too large")
+	t.AssertEqUint(ToInt(RuleRV64, true, inf, 64), 0x7FFFFFFFFFFFFFFF, "rv64: too large")
+	t.AssertEqUint(ToInt(RuleRV64, true, inf, 32), 0x7FFFFFFF, "rv64: too large for 32 bits")
+	t.AssertEqUint(ToInt(RuleRV64, true, 0xC1E0000000200000, 32), 0xFFFFFFFF80000000, "-2^31-1")
+	t.AssertEqUint(ToInt(RuleX64, true, 0xC1E00000001FFFFF, 32), 0xFFFFFFFF80000000, "-2^31 with a fraction")
+	t.AssertEqUint(ToInt(RuleRV64, true, 0xFFF8000000000000, 64), 0x7FFFFFFFFFFFFFFF, "rv64: a NaN has no sign")
+	t.AssertEqUint(ToInt(RuleRV64, true, inf|top, 64), top, "rv64: too small")
+}
+
+func TestConstants(t *testing.T) {
+	var zero f64 = 0.0
+	t.AssertEqUint(Pattern(1.0/(-1.0/zero)), top, "-0")
+	t.AssertEqUint(Pattern(1.5), 0x3FF8000000000000, "1.5")
+	t.AssertEqUint(Pattern(-0.1), 0xBFB999999999999A, "-0.1")
+	// FinCore itself reads a literal below the normal numbers as 0, so the test computes it.
+	var small f64 = 2.2250738585072014e-308
+	for i := 0; i < 52; i++ { small = small * 0.5 }
+	t.AssertEqUint(Pattern(small), 1, "the smallest number")
+	t.AssertEqUint(Pattern(2.2250738585072014e-308-small), 0x000FFFFFFFFFFFFF, "the largest one below the normal numbers")
+	t.AssertEqUint(Pattern(1.7976931348623157e308), 0x7FEFFFFFFFFFFFFF, "the largest number")
+	t.AssertEqUint(Pattern(1.0/zero), Inf(true), "infinity")
+}

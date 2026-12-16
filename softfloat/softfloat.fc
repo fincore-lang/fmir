@@ -1,0 +1,308 @@
+// IEEE 754 arithmetic on bit patterns (`softfloat/softfloat.fc`).
+//
+// The interpreters of High-MIR, of Low-MIR and of the machines use these functions and not the
+// processor below them. So they give the same result everywhere, and they can be compared with
+// a real processor.
+//
+// A number is a pattern of 64 bits (binary64) or the low 32 bits (binary32). `wide` names the
+// first format. Rounding is to the nearest number; of two it is the even one.
+//
+// The standard leaves two things to the machine: the bits of a NaN that an operation makes,
+// and the integer for a number that does not fit. A Rule names them.
+package softfloat pure
+
+const (
+	// x64 (SSE2): the first operand that is a NaN, quiet, else a NaN with sign 1. A number
+	// without an integer gives the smallest integer.
+	RuleX64 u8 = 0
+	// RISC-V: always one NaN with sign 0. A number without an integer gives the nearest
+	// integer, and a NaN gives the greatest one.
+	RuleRV64 u8 = 1
+
+	top u64 = 0x8000000000000000
+
+	kNum  u8 = 0
+	kZero u8 = 1
+	kInf  u8 = 2
+	kNaN  u8 = 3
+)
+
+// num is man/2^63 * 2^exp with bit 63 of man set.
+type num struct {
+	kind u8
+	neg  bool
+	exp  i64
+	man  u64
+}
+
+// Widths of the fraction and of the exponent.
+func frac(wide bool) u64 { if wide { return 52 }; return 23 }
+func most(wide bool) u64 { if wide { return 2047 }; return 255 } // exponent field of infinity
+func bias(wide bool) i64 { if wide { return 1023 }; return 127 }
+func signOf(wide bool) u64 { if wide { return top }; return u64(1) << 31 }
+
+// Inf is positive infinity, Quiet the bit that makes a NaN quiet.
+func Inf(wide bool) u64 { return most(wide) << frac(wide) }
+func Quiet(wide bool) u64 { return u64(1) << (frac(wide) - 1) }
+
+func IsNaN(wide bool, x u64) bool { return (x & ^signOf(wide)) > Inf(wide) }
+
+func zeros(x u64) u64 {
+	var n u64 = 0
+	for i := u64(0); i < 6; i++ {
+		k := u64(32) >> i
+		if (x >> (64 - k)) == 0 { n += k; x = x << k }
+	}
+	return n
+}
+
+func take(wide bool, x u64) num {
+	f := frac(wide)
+	r := num{neg: (x & signOf(wide)) != 0}
+	e := (x >> f) & most(wide)
+	m := x & ((u64(1) << f) - 1)
+	if e == most(wide) { if m != 0 { r.kind = kNaN } else { r.kind = kInf }; return r }
+	if e == 0 {
+		if m == 0 { r.kind = kZero; return r }
+		z := zeros(m)
+		r.man = m << z
+		r.exp = 1 - bias(wide) + i64(63-z) - i64(f)
+		return r
+	}
+	r.man = (m | u64(1)<<f) << (63 - f)
+	r.exp = i64(e) - bias(wide)
+	return r
+}
+
+// jam shifts right; the lowest bit says that a lost bit was 1.
+func jam(x u64, n u64) u64 {
+	if n == 0 { return x }
+	if n > 63 { if x != 0 { return 1 }; return 0 }
+	r := x >> n
+	if (r << n) != x { r = r | 1 }
+	return r
+}
+
+// round gives the nearest pattern. Bit 63 of `man` is set, and its lowest bit stands for all
+// bits behind it.
+func round(wide bool, neg bool, exp i64, man u64) u64 {
+	f := frac(wide)
+	var s u64 = 0
+	if neg { s = signOf(wide) }
+	e := exp + bias(wide)
+	if e >= i64(most(wide)) { return s | Inf(wide) }
+	if e <= 0 { man = jam(man, u64(1-e)); e = 1 }
+	cut := 63 - f
+	keep := man >> cut
+	low := man & ((u64(1) << cut) - 1)
+	half := u64(1) << (cut - 1)
+	if low > half || (low == half && (keep&1) != 0) { keep++ }
+	// The hidden bit of `keep` adds one to the exponent, and so does a carry.
+	return s | ((u64(e-1) << f) + keep)
+}
+
+func defaultNaN(rule u8, wide bool) u64 {
+	r := Inf(wide) | Quiet(wide)
+	if rule == RuleX64 { r = r | signOf(wide) }
+	return r
+}
+
+// nanOf is the result when an operand is a NaN.
+func nanOf(rule u8, wide bool, a u64, b u64) u64 {
+	if rule == RuleX64 { if IsNaN(wide, a) { return a | Quiet(wide) }; return b | Quiet(wide) }
+	return defaultNaN(rule, wide)
+}
+
+func Add(rule u8, wide bool, a u64, b u64) u64 {
+	x := take(wide, a)
+	y := take(wide, b)
+	if x.kind == kNaN || y.kind == kNaN { return nanOf(rule, wide, a, b) }
+	if x.kind == kInf { if y.kind == kInf && x.neg != y.neg { return defaultNaN(rule, wide) }; return a }
+	if y.kind == kInf { return b }
+	if x.kind == kZero { if y.kind == kZero { if x.neg && y.neg { return a }; return 0 }; return b }
+	if y.kind == kZero { return a }
+	if x.exp < y.exp || (x.exp == y.exp && x.man < y.man) { t := x; x = y; y = t }
+	// One bit of room for the carry.
+	p := jam(x.man, 1)
+	q := jam(y.man, u64(x.exp-y.exp)+1)
+	e := x.exp + 1
+	if x.neg == y.neg { p = p + q } else { p = p - q }
+	if p == 0 { return 0 }
+	z := zeros(p)
+	return round(wide, x.neg, e-i64(z), p<<z)
+}
+
+func Sub(rule u8, wide bool, a u64, b u64) u64 {
+	if IsNaN(wide, b) { return nanOf(rule, wide, a, b) }
+	return Add(rule, wide, a, b^signOf(wide))
+}
+
+func Mul(rule u8, wide bool, a u64, b u64) u64 {
+	x := take(wide, a)
+	y := take(wide, b)
+	neg := x.neg != y.neg
+	var s u64 = 0
+	if neg { s = signOf(wide) }
+	if x.kind == kNaN || y.kind == kNaN { return nanOf(rule, wide, a, b) }
+	if x.kind == kInf || y.kind == kInf { if x.kind == kZero || y.kind == kZero { return defaultNaN(rule, wide) }; return s | Inf(wide) }
+	if x.kind == kZero || y.kind == kZero { return s }
+	// 64 x 64 bits. The low half of each significand is short, but this does not use it.
+	al := x.man & 0xFFFFFFFF
+	ah := x.man >> 32
+	bl := y.man & 0xFFFFFFFF
+	bh := y.man >> 32
+	m := ah*bl + ((al * bl) >> 32)
+	n := al*bh + (m & 0xFFFFFFFF)
+	hi := ah*bh + (m >> 32) + (n >> 32)
+	low := (n << 32) | ((al * bl) & 0xFFFFFFFF)
+	e := x.exp + y.exp + 1
+	if (hi & top) == 0 { hi = (hi << 1) | (low >> 63); low = low << 1; e-- }
+	if low != 0 { hi = hi | 1 }
+	return round(wide, neg, e, hi)
+}
+
+func Div(rule u8, wide bool, a u64, b u64) u64 {
+	x := take(wide, a)
+	y := take(wide, b)
+	neg := x.neg != y.neg
+	var s u64 = 0
+	if neg { s = signOf(wide) }
+	if x.kind == kNaN || y.kind == kNaN { return nanOf(rule, wide, a, b) }
+	if x.kind == kInf { if y.kind == kInf { return defaultNaN(rule, wide) }; return s | Inf(wide) }
+	if y.kind == kInf { return s }
+	if y.kind == kZero { if x.kind == kZero { return defaultNaN(rule, wide) }; return s | Inf(wide) }
+	if x.kind == kZero { return s }
+	e := x.exp - y.exp
+	rest := x.man
+	var q u64 = 0
+	if rest >= y.man { rest = rest - y.man; q = 1 } else { e-- }
+	// Now rest < y.man. One more bit of the quotient in each step, until bit 63 is set.
+	for k := u32(0); k < 64 && (q&top) == 0; k++ {
+		over := (rest & top) != 0
+		rest = rest << 1
+		q = q << 1
+		if over || rest >= y.man { rest = rest - y.man; q = q | 1 }
+	}
+	if rest != 0 { q = q | 1 }
+	return round(wide, neg, e, q)
+}
+
+// Eq, Lt and Le are false when an operand is a NaN.
+func Eq(wide bool, a u64, b u64) bool {
+	if IsNaN(wide, a) || IsNaN(wide, b) { return false }
+	return a == b || ((a|b) & ^signOf(wide)) == 0
+}
+
+func Lt(wide bool, a u64, b u64) bool {
+	if IsNaN(wide, a) || IsNaN(wide, b) || ((a|b) & ^signOf(wide)) == 0 { return false }
+	na := (a & signOf(wide)) != 0
+	nb := (b & signOf(wide)) != 0
+	if na != nb { return na }
+	if na { return b < a }
+	return a < b
+}
+
+func Le(wide bool, a u64, b u64) bool { return Lt(wide, a, b) || Eq(wide, a, b) }
+
+// Resize changes the format.
+func Resize(rule u8, from bool, to bool, a u64) u64 {
+	if from == to { return a }
+	x := take(from, a)
+	var s u64 = 0
+	if x.neg { s = signOf(to) }
+	if x.kind == kNaN {
+		if rule != RuleX64 { return defaultNaN(rule, to) }
+		m := (a << (64 - frac(from))) >> (64 - frac(to))
+		return s | Inf(to) | Quiet(to) | m
+	}
+	if x.kind == kInf { return s | Inf(to) }
+	if x.kind == kZero { return s }
+	return round(to, x.neg, x.exp, x.man)
+}
+
+// FromInt gives the number that is nearest to a signed integer of 64 bits.
+func FromInt(wide bool, v u64) u64 {
+	if v == 0 { return 0 }
+	neg := (v & top) != 0
+	if neg { v = 0 - v }
+	z := zeros(v)
+	return round(wide, neg, i64(63-z), v<<z)
+}
+
+// ToInt drops the fraction and gives a signed integer of `bits` (32 or 64) bits, with its sign
+// in all 64 bits.
+func ToInt(rule u8, wide bool, a u64, bits u32) u64 {
+	least := top
+	if bits == 32 { least = 0xFFFFFFFF80000000 }
+	x := take(wide, a)
+	if x.kind == kZero { return 0 }
+	room := i64(bits) - 1
+	if x.kind == kNum {
+		if x.exp < 0 { return 0 }
+		if x.exp < room {
+			v := x.man >> u64(63-x.exp)
+			if x.neg { v = 0 - v }
+			return v
+		}
+		// -2^room is the only other number that can fit, with a fraction when bits is 32.
+		if x.neg && x.exp == room && (bits == 64 && x.man == top || bits == 32 && (x.man>>32) == u64(1)<<31) { return least }
+	}
+	if rule == RuleX64 { return least }
+	if x.neg && x.kind != kNaN { return least }
+	return ^least
+}
+
+// Pattern gives the pattern of a number of the language FinCore, without a cast of memory.
+func Pattern(x f64) u64 {
+	if x == 0.0 {
+		if 1.0/x < 0.0 { return top }
+		return 0
+	}
+	if x != x {
+		return 0x7FF8000000000000
+	}
+	var sign u64 = 0
+	if x < 0.0 {
+		sign = u64(1) << 63
+		x = -x
+	}
+	var exp i64 = 1023
+	for s := u32(0); s < 1030; s++ {
+		if x >= 2.0 {
+			x = x * 0.5
+			exp++
+		} else {
+			break
+		}
+	}
+	for s := u32(0); s < 1080; s++ {
+		if x < 1.0 && exp > 0 {
+			x = x * 2.0
+			exp--
+		} else {
+			break
+		}
+	}
+	if exp >= 2047 {
+		return sign | (u64(0x7FF) << 52)
+	}
+	frac := x - 1.0
+	if exp == 0 { frac = x * 0.5 } // a number without the hidden bit
+	var mant u64 = 0
+	for b := u32(0); b < 52; b++ {
+		frac = frac * 2.0
+		mant = mant << 1
+		if frac >= 1.0 {
+			mant |= 1
+			frac = frac - 1.0
+		}
+	}
+	if frac > 0.5 || (frac == 0.5 && (mant & 1) != 0) {
+		mant++
+		if mant >= (u64(1) << 52) {
+			mant = 0
+			exp++
+		}
+	}
+	return sign | (u64(exp) << 52) | mant
+}

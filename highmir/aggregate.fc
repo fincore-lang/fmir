@@ -3,7 +3,7 @@
 //   struct(T, U, ...)    fields with their own types; also the several results of a function
 //   array(N, T)          N elements of one type
 //
-// The parts are bool, integers, structures and arrays. A value never changes: `with` and
+// The parts are bool, numbers, structures and arrays. A value never changes: `with` and
 // `with_elem` give a new value. It has no address, so no other name can see a change. The local
 // array of `alloc` with the type [N]T is something else: it is memory.
 //
@@ -124,7 +124,7 @@ func (g *Graph) Make(r u32, ty u32, parts const []u32) u32 {
 
 func (g *Graph) Zero(r u32, ty u32) u32 {
 	if ty == TBool { return g.ConstBool(r, false) }
-	if IsInt(ty) { return g.ConstInt(r, ty, 0) }
+	if IsInt(ty) || IsFloat(ty) { return g.ConstBits(r, ty, 0) }
 	return g.value(g.add(r, Node{Op: NZero}, ty))
 }
 
@@ -141,7 +141,7 @@ func (c *Check) wholeType(g const *Graph, ty u32, depth u32) bool decreases(dept
 	if t.Kind == TKStruct && (t.Len > MaxParts || u64(t.Pred)+u64(t.Len) > u64(g.ArgCount)) { return c.fail(g, EType, 0, "a structure has up to 4096 fields") }
 	for k := u32(0); k < t.Len; k++ {
 		p := g.PartType(ty, k)
-		if g.IsAggregate(p) { if !c.wholeType(g, p, depth-1) { return false } } else if !isBoolOrInt(p) { return c.fail(g, EType, 0, "the parts of a structure are bool, integers, structures and arrays") }
+		if g.IsAggregate(p) { if !c.wholeType(g, p, depth-1) { return false } } else if !isPlain(p) { return c.fail(g, EType, 0, "the parts of a structure are bool, numbers, structures and arrays") }
 		if t.Kind == TKVec { break }
 	}
 	return true

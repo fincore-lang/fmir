@@ -520,7 +520,7 @@ func (w *Machine) Run(g const *Graph, lay Layout, f u32, args const []u64, maxSt
 	b, ok := w.enterCall(g, 0, f, 0)
 	for k := usize(0); k < len(args) && ok; k++ {
 		ty := g.Erase(g.TypeOf(g.Param(f, u32(k))))
-		if (!IsInt(ty) || !Fits(ty, args[k], in.lay.Word)) && (ty != TBool || args[k] > 1) && (ty != TRef || args[k] != 0) { return Outcome{Status: RunInvalid} }
+		if ((!IsInt(ty) && !IsFloat(ty)) || !Fits(ty, args[k], in.lay.Word)) && (ty != TBool || args[k] > 1) && (ty != TRef || args[k] != 0) { return Outcome{Status: RunInvalid} }
 		in.slots[b+u32(k)] = args[k]
 	}
 	if ok && w.checkParams(g, f, b, 0) && w.push(g, control{kind: ctlCall, f: f, base: b, at: g.Regions[g.Funcs[f].Body].First}) {

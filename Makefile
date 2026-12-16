@@ -9,11 +9,13 @@ build:
 	$(FINC) build -o bin/fmir .
 
 test:
+	$(FINC) test -v ./softfloat
 	$(FINC) test -v ./ir
 	$(FINC) test -v ./eval
 	$(FINC) test -v ./highmir
 	$(FINC) test -v ./highmir/ints
 	$(FINC) test -v ./highmir/wholes
+	$(FINC) test -v ./highmir/floats
 	$(FINC) test -v ./highmir/samples
 	$(FINC) test -v ./blake3
 	$(FINC) test -v ./store

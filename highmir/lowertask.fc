@@ -469,7 +469,7 @@ func (lw *Lowering) taskNode(g const *Graph, m *ir.Module, f u32, n const *Node,
 		for k := u32(0); k < n.ArgCount; k++ {
 			v := g.Args[n.ArgStart+k]
 			x := lw.low[v]
-			if ty := g.Erase(g.TypeOf(v)); IsInt(ty) { x = lw.wide(m, x, ty) } else if ty == TBool { x = lw.widen(m, x) }
+			if ty := g.Erase(g.TypeOf(v)); IsInt(ty) || IsFloat(ty) { x = lw.wide(m, x, ty) } else if ty == TBool { x = lw.widen(m, x) }
 			b.set(m, t, 120+k*8, ir.TyI64, x)
 		}
 		fn := b.op(m, ir.Inst{Op: ir.OpFuncAddr, A: w.Entry[n.Callee] - 1}, ir.TyRawPtr)

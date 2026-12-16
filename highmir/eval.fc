@@ -181,6 +181,7 @@ func (in *Interp) scalar(g const *Graph, n const *Node, a u64, b u64, f u32, id 
 		if !fits && n.Mode == ModeTrap { return 0, in.stop(RunTrap, TrapOverflow, f, id), true }
 		return v, true, true
 	}
+	if isFloatOp(op) { return in.float(g, n, a, b), true, true }
 	return 0, true, false
 }
 

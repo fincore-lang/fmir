@@ -169,8 +169,8 @@ func (p *Parser) pred(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 }
 
 func (p *Parser) scalar(t const []byte) (u32, bool) {
-	for k := TU8; k <= TIsize; k++ {
-		if IsInt(k) && p.isWord(t, IntName(k)) { p.next(t); return k, true }
+	for k := TU8; k <= TF64; k++ {
+		if (IsInt(k) || IsFloat(k)) && p.isWord(t, IntName(k)) { p.next(t); return k, true }
 	}
 	if p.isWord(t, "bool") { p.next(t); return TBool, true }
 	return TNone, p.fail("expected an integer type or bool")
@@ -703,15 +703,19 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 	if p.isWord(t, "const") {
 		p.next(t)
 		n.Op = NConst
+		if IsFloat(ty) {
+			if !p.isWord(t, "bits") { return p.fail("a constant of type f32 or f64 is its pattern: const bits N") }
+			p.next(t)
+		}
 		if p.isWord(t, "true") { n.Imm = 1 } else if p.isWord(t, "false") { n.Imm = 0 } else if p.tok.kind == tkNum {
 			x := p.tok.wide
 			if p.tok.neg { x = 0 - x }
 			// Validate reports a number outside the type; here only the sign of the text is lost.
-			if IsInt(ty) && p.tok.neg != (IsSigned(ty) && (x>>63) != 0) { return p.fail("constant does not fit in its type") }
+			if (IsInt(ty) || IsFloat(ty)) && p.tok.neg != (IsSigned(ty) && (x>>63) != 0) { return p.fail("constant does not fit in its type") }
 			n.Imm = u32(x)
 			n.High = u32(x >> 32)
 		} else { return p.fail("expected a constant") }
-		if (p.tok.kind == tkNum) != IsInt(ty) { return p.fail("an integer constant is a number, a bool constant is true or false") }
+		if (p.tok.kind == tkNum) != (IsInt(ty) || IsFloat(ty)) { return p.fail("an integer constant is a number, a bool constant is true or false") }
 		p.next(t)
 	} else if p.isWord(t, "alloc") {
 		p.next(t)
@@ -783,8 +787,10 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		k, okK := p.number(t)
 		if !okK { return false }
 		n = Node{Op: NLoad, A: a, Imm: k}
-	} else if p.isWord(t, "refine") || p.isWord(t, "not") || p.isWord(t, "bit_not") || p.isWord(t, "convert.wrap") || p.isWord(t, "convert.trap") {
+	} else if p.isWord(t, "refine") || p.isWord(t, "not") || p.isWord(t, "bit_not") || p.isWord(t, "convert.wrap") || p.isWord(t, "convert.trap") || p.isWord(t, "fconvert") || p.isWord(t, "reinterpret") {
 		n.Op = NNot
+		if p.isWord(t, "fconvert") { n.Op = NFConv }
+		if p.isWord(t, "reinterpret") { n.Op = NBits }
 		if p.isWord(t, "refine") { n.Op = NRefine }
 		if p.isWord(t, "bit_not") { n.Op = NBnot }
 		if p.isWord(t, "convert.wrap") { n.Op = NConv; n.Mode = ModeWrap }
@@ -804,6 +810,7 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 			if p.isWord(t, OpName(k)) { n.Op = k }
 		}
 		for k := NSlt; k <= NShr; k++ { if k != NBnot && p.isWord(t, OpName(k)) { n.Op = k } }
+		for k := NFAdd; k <= NFLe; k++ { if p.isWord(t, OpName(k)) { n.Op = k } }
 		if p.isWord(t, "rem") { n.Op = NRem }
 		if p.isWord(t, "slice") { n.Op = NSlice }
 		if p.isWord(t, "add.wrap") { n.Op = NAdd; n.Mode = ModeWrap }

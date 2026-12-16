@@ -46,7 +46,9 @@ const (
 	TUsize u32 = 11
 	TBytes u32 = 12 // only a parameter of a primitive: the bytes of a local array; see NewExtern
 	TIsize u32 = 13
-	firstType u32 = 14 // of the types that a graph adds
+	TF32   u32 = 14 // numbers with a fraction, see float.fc
+	TF64   u32 = 15
+	firstType u32 = 16 // of the types that a graph adds
 
 	TKNone    u8 = 0
 	TKU8      u8 = 1
@@ -73,6 +75,8 @@ const (
 	// Values with parts, see aggregate.fc. Excl = number of scalar parts.
 	TKStruct  u8 = 26 // Len field types at Args[Pred..]
 	TKVec     u8 = 27 // Len values of type Elem
+	TKF32     u8 = 28
+	TKF64     u8 = 29
 	tkSuspOf    u8 = 65 // only in canonical bytes: TKSusp with other types than u8
 	tkFnWithout u8 = 64 // only in canonical bytes: TKFn with excluded effects
 
@@ -177,6 +181,17 @@ const (
 	NElem     u8 = 63 // Dst = A[B]
 	NWithElem u8 = 64 // Dst = A with [B] = C
 	NZero     u8 = 65 // Dst = 0 and false in every part
+
+	// Numbers with a fraction, see float.fc
+	NFAdd u8 = 66
+	NFSub u8 = 67
+	NFMul u8 = 68
+	NFDiv u8 = 69
+	NFEq  u8 = 70
+	NFLt  u8 = 71
+	NFLe  u8 = 72
+	NFConv u8 = 73 // Dst = A as the type of Dst
+	NBits  u8 = 74 // Dst = the pattern of A
 
 	MaxTasks     u32   = 255
 	MaxRules     usize = 1024
@@ -311,6 +326,8 @@ func (g *Graph) Reset() {
 	for t := TI8; t <= TUsize; t++ { g.Types[t] = Type{Kind: kindOfInt(t)} }
 	g.Types[TBytes] = Type{Kind: TKBytes}
 	g.Types[TIsize] = Type{Kind: TKIsize}
+	g.Types[TF32] = Type{Kind: TKF32}
+	g.Types[TF64] = Type{Kind: TKF64}
 	g.TypeCount = firstType
 	g.RuleCount = 0
 	g.AtomCount = 0
