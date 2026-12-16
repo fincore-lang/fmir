@@ -57,6 +57,7 @@ type object struct {
 	size  u32 // bytes or fields
 	birth u32
 	last  u32
+	node  u32
 }
 
 type Interp struct {
@@ -157,7 +158,7 @@ func (in *Interp) target(ref u64, isBuf bool, f u32, node u32) (u32, bool) {
 
 func (in *Interp) newObject(isBuf bool, size u32, f u32, node u32) (u64, bool) {
 	if usize(in.objTop) >= InterpObjs { return 0, in.stop(RunLimit, TrapNone, f, node) }
-	ob := object{isBuf: isBuf, size: size, birth: in.steps, last: in.steps}
+	ob := object{isBuf: isBuf, size: size, birth: in.steps, last: in.steps, node: node}
 	if isBuf {
 		if usize(in.heapTop)+usize(size) > InterpHeap { return 0, in.stop(RunLimit, TrapNone, f, node) }
 		ob.off = in.heapTop
@@ -372,6 +373,17 @@ func (in *Interp) mark(ref u64, depth u32) decreases(depth) {
 	in.objs[o].last = 0xFFFFFFFF
 	if in.objs[o].isBuf { return }
 	for k := u32(0); k < in.objs[o].size; k++ { in.mark(in.cells[in.objs[o].off+k], depth-1) }
+}
+
+// Objects returns the number of objects of the last run.
+func (in const *Interp) Objects() u32 { return in.objTop }
+
+// Object returns the allocation node of an object, and whether the result or a global cell
+// can reach it at the end.
+func (in *Interp) Object(o u32, resultIsRef bool) (u32, bool) {
+	if o >= in.objTop { return 0, false }
+	if o == 0 { _ = in.Usage(resultIsRef) }
+	return in.objs[o].node, in.objs[o].last == 0xFFFFFFFF
 }
 
 func (in const *Interp) bytesOf(o u32) u64 {

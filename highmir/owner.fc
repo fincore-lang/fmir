@@ -1,0 +1,295 @@
+// Owners of objects (`highmir/owner.fc`), stage A5.3.
+//
+// Each live reference value is one owner of its object, with two exceptions that only borrow:
+// parameters, and slices that are only read, written, compared or passed to calls. The owner
+// of a borrowed slice lives at least as long as the slice. A field and a global cell are
+// owners too.
+//
+// The last use of an owner gives the object back, or moves it: to the result of `if` or of a
+// loop, to a carried value, to a field, or to the caller. A copy of an owner that is still
+// needed is a Retain event. An object with a Retain event cannot have a unique owner.
+//
+// On every path each owner gets exactly one move or Drop event. Branches that do not use a
+// value drop it at their start; `ret`, `break` and `next` drop everything that they leave.
+package highmir pure
+
+const (
+	maxUses   usize = 65536
+	maxEvents usize = 65536
+	maxOwners usize = 4096
+)
+
+type useAt struct {
+	pos  u32
+	next u32
+}
+
+type Event struct {
+	Retain bool // false: drop
+	Val    u32
+	Node   u32
+	Next   u32
+}
+
+type Owner struct {
+	Managed [MaxValues]bool // only these values get events
+	pos     [MaxNodes]u32
+	endPos  [MaxNodes]u32
+	inReg   [MaxNodes]u32
+	first   [MaxRegions]u32 // position before the first node
+	last    [MaxRegions]u32
+	parent  [MaxRegions]u32 // the node that has this region, 0 = function body
+	uses    [maxUses]useAt
+	useCnt  u32
+	use     [MaxValues]u32
+	home    [MaxValues]u32 // region where the value is defined
+	consumed [MaxValues]bool // some use needs an owner
+	borrow  [MaxValues]u32 // the value that owns for this slice, 0 = the value owns itself
+	nextOf  [MaxValues]u32 // list of the slices that borrow from a value
+	owned   [MaxValues]bool
+	index   [MaxValues]u32
+	list    [maxOwners]u32
+	listN   u32
+	trail   [maxEvents]u32
+	trailN  u32
+	Events  [maxEvents]Event // 0 is reserved
+	EventN  u32
+	Before  [MaxNodes]u32 // events before a loop starts
+	After   [MaxNodes]u32
+	Start   [MaxRegions]u32
+	clock   u32
+	Full    bool
+}
+
+func (w *Owner) tick() u32 { w.clock++; return w.clock }
+
+func (w *Owner) uses1(v u32, id u32) {
+	if v == 0 { return }
+	if usize(w.useCnt) >= maxUses { w.Full = true; return }
+	w.uses[w.useCnt] = useAt{pos: w.pos[id], next: w.use[v]}
+	w.use[v] = w.useCnt
+	w.useCnt++
+}
+
+func (w *Owner) define(v u32, r u32) {
+	w.use[v] = 0
+	w.home[v] = r
+	w.consumed[v] = false
+	w.borrow[v] = 0
+	w.nextOf[v] = 0
+	w.owned[v] = false
+}
+
+func isRef(g const *Graph, v u32) bool { return v != 0 && g.TypeOf(v) == TRef }
+
+func (w *Owner) scan(g const *Graph, r u32, by u32, depth u32) decreases(depth) {
+	if depth == 0 { w.Full = true; return }
+	w.parent[r] = by
+	w.first[r] = w.tick()
+	w.Start[r] = 0
+	id := g.Regions[r].First
+	for at := u32(0); at < g.NodeCount && id != 0; at++ {
+		n := g.Nodes[id]
+		w.pos[id] = w.tick()
+		w.endPos[id] = w.pos[id]
+		w.inReg[id] = r
+		w.Before[id] = 0
+		w.After[id] = 0
+		w.uses1(n.A, id)
+		w.uses1(n.B, id)
+		w.uses1(n.C, id)
+		for k := u32(0); k < n.ArgCount; k++ { w.uses1(g.Args[n.ArgStart+k], id) }
+		op := n.Op
+		if op == NYield || op == NRet || op == NBreak || op == NGlobalStore { w.consumed[n.A] = true }
+		if op == NStore { w.consumed[n.B] = true }
+		if op == NNext || op == NLoop { for k := u32(0); k < n.ArgCount; k++ { w.consumed[g.Args[n.ArgStart+k]] = true } }
+		if op == NIf {
+			w.scan(g, n.Then, id, depth-1)
+			w.scan(g, n.Else, id, depth-1)
+			w.endPos[id] = w.tick()
+		} else if op == NLoop {
+			for k := u32(0); k < n.ArgCount; k++ { w.define(g.Args[n.ArgStart+n.ArgCount+k], n.Then) }
+			w.scan(g, n.Then, id, depth-1)
+			w.endPos[id] = w.tick()
+		}
+		if n.Dst != 0 { w.define(n.Dst, r) }
+		id = n.Next
+	}
+	w.last[r] = w.tick()
+}
+
+// used reports a use of `v`, or of a slice that borrows from it, after `lo` and up to `hi`.
+func (w const *Owner) used(v u32, lo u32, hi u32) bool {
+	x := v
+	for step := usize(0); step < MaxValues && x != 0; step++ {
+		u := w.use[x]
+		for k := usize(0); k < maxUses && u != 0; k++ {
+			if w.uses[u].pos > lo && w.uses[u].pos <= hi { return true }
+			u = w.uses[u].next
+		}
+		x = w.nextOf[x]
+	}
+	return false
+}
+
+// live reports whether `v` can be used after position `at` of region `r` on some path.
+func (w const *Owner) live(g const *Graph, v u32, at u32, r u32) bool {
+	for up := u32(0); up <= MaxDepth; up++ {
+		if w.used(v, at, w.last[r]) { return true }
+		if r == w.home[v] { return false }
+		o := w.parent[r]
+		if o == 0 { return false }
+		// The next iteration can use a value from outside the loop again.
+		if g.Nodes[o].Op == NLoop && w.used(v, w.pos[o], w.endPos[o]) { return true }
+		at = w.endPos[o]
+		r = w.inReg[o]
+	}
+	return true
+}
+
+func (w *Owner) event(head *u32, retain bool, v u32, node u32) {
+	if usize(w.EventN) >= maxEvents { w.Full = true; return }
+	// Retain events come first, so an object that is kept and dropped does not die.
+	e := w.EventN
+	w.EventN++
+	w.Events[e] = Event{Retain: retain, Val: v, Node: node}
+	if *head == 0 || retain {
+		w.Events[e].Next = *head
+		*head = e
+		return
+	}
+	at := *head
+	for k := usize(0); k < maxEvents && w.Events[at].Next != 0; k++ { at = w.Events[at].Next }
+	w.Events[at].Next = e
+}
+
+func (w *Owner) own(v u32) {
+	if !w.Managed[v] { return }
+	if usize(w.listN) >= maxOwners { w.Full = true; return }
+	w.owned[v] = true
+	w.index[v] = w.listN
+	w.list[w.listN] = v
+	w.listN++
+}
+
+func (w *Owner) giveUp(v u32) {
+	w.owned[v] = false
+	if usize(w.trailN) >= maxEvents { w.Full = true; return }
+	w.trail[w.trailN] = v
+	w.trailN++
+}
+
+// undo returns to the state in front of a region.
+func (w *Owner) undo(mark u32, top u32) {
+	for i := mark; i < w.trailN; i++ { w.owned[w.trail[i]] = true }
+	w.trailN = mark
+	w.listN = top
+}
+
+// finish drops the owners that are not needed after position `at`.
+func (w *Owner) finish(g const *Graph, head *u32, at u32, r u32, node u32) {
+	for i := u32(0); i < w.listN; i++ {
+		v := w.list[i]
+		if w.owned[v] && !w.live(g, v, at, r) { w.event(head, false, v, node); w.giveUp(v) }
+	}
+}
+
+// pass moves `v` to a new owner, or makes a copy.
+func (w *Owner) pass(head *u32, v u32, move bool, node u32) {
+	if !w.Managed[v] { return }
+	if w.owned[v] && move { w.giveUp(v) } else { w.event(head, true, v, node) }
+}
+
+func (w *Owner) walk(g const *Graph, r u32, inLoop u32, depth u32) decreases(depth) {
+	if depth == 0 { w.Full = true; return }
+	w.finish(g, &w.Start[r], w.first[r], r, 0)
+	id := g.Regions[r].First
+	for at := u32(0); at < g.NodeCount && id != 0 && !w.Full; at++ {
+		n := g.Nodes[id]
+		op := n.Op
+		head := &w.After[id]
+		if op == NYield {
+			if isRef(g, n.A) { w.pass(head, n.A, !w.live(g, n.A, w.pos[id], r), id) }
+			w.finish(g, head, w.pos[id], r, id)
+			return
+		}
+		if op == NRet || op == NBreak || op == NNext {
+			// `low` is the first owner that this exit leaves.
+			var low u32 = inLoop
+			if op == NRet { low = 0 }
+			if op == NNext {
+				for k := u32(0); k < n.ArgCount; k++ {
+					v := g.Args[n.ArgStart+k]
+					if isRef(g, v) { w.pass(head, v, w.index[v] >= low, id) }
+				}
+			} else if isRef(g, n.A) { w.pass(head, n.A, w.index[n.A] >= low, id) }
+			for i := low; i < w.listN; i++ { if w.owned[w.list[i]] { w.event(head, false, w.list[i], id); w.giveUp(w.list[i]) } }
+			return
+		}
+		if op == NSlice && w.borrow[n.Dst] == 0 && w.Managed[n.Dst] {
+			w.pass(head, n.A, !w.live(g, n.A, w.pos[id], r), id)
+			w.own(n.Dst)
+		} else if op == NStore { w.pass(head, n.B, !w.live(g, n.B, w.pos[id], r), id) } else if op == NGlobalStore {
+			w.pass(head, n.A, !w.live(g, n.A, w.pos[id], r), id)
+		} else if op == NLoad || op == NGlobalLoad {
+			if w.Managed[n.Dst] { w.event(head, true, n.Dst, id) }
+			w.own(n.Dst)
+		} else if op == NIf {
+			mark := w.trailN
+			top := w.listN
+			w.walk(g, n.Then, inLoop, depth-1)
+			w.undo(mark, top)
+			w.walk(g, n.Else, inLoop, depth-1)
+			w.undo(mark, top)
+			// A branch that comes here gave up exactly the owners that are not needed later.
+			for i := u32(0); i < top; i++ { if w.owned[w.list[i]] && !w.live(g, w.list[i], w.endPos[id], r) { w.giveUp(w.list[i]) } }
+			if isRef(g, n.Dst) { w.own(n.Dst) }
+		} else if op == NLoop {
+			for k := u32(0); k < n.ArgCount; k++ {
+				v := g.Args[n.ArgStart+k]
+				if isRef(g, v) { w.pass(&w.Before[id], v, !w.live(g, v, w.pos[id], r), id) }
+			}
+			top := w.listN
+			mark := w.trailN
+			for k := u32(0); k < n.ArgCount; k++ {
+				v := g.Args[n.ArgStart+n.ArgCount+k]
+				if isRef(g, v) { w.own(v) }
+			}
+			w.walk(g, n.Then, top, depth-1)
+			w.undo(mark, top) // only `ret` gives up outer values
+			if isRef(g, n.Dst) { w.own(n.Dst) }
+		} else if isRef(g, n.Dst) && op != NSlice { w.own(n.Dst) }
+		w.finish(g, head, w.endPos[id], r, id)
+		id = n.Next
+	}
+}
+
+// Function computes the events of `f`. Set Managed first.
+func (w *Owner) Function(g const *Graph, f u32) bool {
+	w.clock = 0
+	w.useCnt = 1
+	w.listN = 0
+	w.trailN = 0
+	w.EventN = 1
+	w.Full = false
+	w.use[0] = 0
+	body := g.Funcs[f].Body
+	for k := u32(0); k < g.Funcs[f].ParamCount; k++ { w.define(g.Param(f, k), body) }
+	w.scan(g, body, 0, MaxDepth)
+	// A slice borrows if nothing needs it as an owner.
+	for v := u32(1); v < g.ValueCount; v++ { if g.Values[v].Func == f { w.index[v] = 0 } }
+	for id := u32(1); id < g.NodeCount; id++ {
+		n := g.Nodes[id]
+		if n.Op != NSlice || g.Values[n.Dst].Func != f || w.consumed[n.Dst] { continue }
+		w.borrow[n.Dst] = n.A
+	}
+	for v := u32(1); v < g.ValueCount; v++ {
+		if g.Values[v].Func != f || w.borrow[v] == 0 { continue }
+		root := w.borrow[v]
+		for step := usize(0); step < MaxValues && w.borrow[root] != 0; step++ { root = w.borrow[root] }
+		w.nextOf[v] = w.nextOf[root]
+		w.nextOf[root] = v
+	}
+	w.walk(g, body, 0, MaxDepth)
+	return !w.Full
+}
