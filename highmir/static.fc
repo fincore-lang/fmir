@@ -1,0 +1,254 @@
+// Variables of the program (`highmir/static.fc`), stage A8.0.
+//
+// A variable has a name, a type and one value, which is 0 and false in every part before the
+// first write. Its type is a number, bool, a structure or an array value.
+//
+//   var @main.x: struct(i32, array(4, u8))
+//
+//   %3: u8 = var_get @main.x[%1][%2]      one part: the path is a list of fields and elements
+//   var_set @main.x[%1], %4               without a path the whole value
+//
+// Each step of a path is an unsigned number. For a field it is a constant. An index out of
+// bounds traps. A variable has no address, so there is no other way to reach it, and no object,
+// no reference and no owner is behind it. Reading and writing have the effect State.
+//
+// The name is a part of the identity of a body, as the name of a primitive is. A stored body has
+// the name and the type of every variable that it uses, and the module has no list of its own.
+package highmir pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	MaxStatics usize = 2048
+	maxSteps_  u32   = 16 // of a path
+)
+
+type Static struct {
+	NameOff u32
+	NameLen u32
+	Type    u32
+}
+
+func isStatic(op u8) bool { return op == NVarGet || op == NVarSet }
+
+// IsStatic is for other packages.
+func IsStatic(op u8) bool { return isStatic(op) }
+
+func (g const *Graph) StaticName(v u32) const []byte { s := g.Statics[v]; return g.Names[usize(s.NameOff):usize(s.NameOff)+usize(s.NameLen)] }
+
+func (g const *Graph) FindStatic(name const []byte) (u32, bool) {
+	for v := u32(0); v < g.StaticCount; v++ { if sameBytes(g.StaticName(v), name) { return v, true } }
+	return 0, false
+}
+
+// NewStatic adds a variable. Validate asks for different names.
+func (g *Graph) NewStatic(name const []byte, ty u32) u32 {
+	if usize(g.StaticCount) >= MaxStatics || usize(g.NameLen)+len(name) > MaxNameBuf { g.Full = true; return 0 }
+	g.Statics[g.StaticCount] = Static{NameOff: g.NameLen, NameLen: u32(len(name)), Type: ty}
+	for i := usize(0); i < len(name); i++ { g.Names[usize(g.NameLen)+i] = name[i] }
+	g.NameLen += u32(len(name))
+	g.StaticCount++
+	return g.StaticCount - 1
+}
+
+// stepType is the type behind one step of a path.
+func (g const *Graph) stepType(ty u32, step u32) u32 {
+	if g.KindOf(ty) == TKVec { return g.Types[ty].Elem }
+	k, known := g.indexOf(step)
+	if !known || k >= u64(g.Types[ty].Len) { return TNone }
+	return g.PartType(ty, u32(k))
+}
+
+// pathType is the type of the part that a node reads or writes, TNone for a wrong path.
+func (g const *Graph) pathType(n const *Node) u32 {
+	if n.Imm >= g.StaticCount || n.ArgCount > maxSteps_ { return TNone }
+	ty := g.Statics[n.Imm].Type
+	for k := u32(0); k < n.ArgCount; k++ {
+		if !g.IsAggregate(ty) { return TNone }
+		ty = g.stepType(ty, g.Args[n.ArgStart+k])
+	}
+	return ty
+}
+
+func (g *Graph) VarGet(r u32, v u32, path const []u32) u32 {
+	n := Node{Op: NVarGet, Imm: v, ArgStart: g.withArgs(path), ArgCount: u32(len(path))}
+	return g.value(g.add(r, n, g.pathType(&n)))
+}
+
+func (g *Graph) VarSet(r u32, v u32, path const []u32, x u32) {
+	start := g.withArgs(path)
+	_ = g.add(r, Node{Op: NVarSet, Imm: v, A: x, ArgStart: start, ArgCount: u32(len(path))}, TNone)
+}
+
+// Validate
+
+func (c *Check) statics(g const *Graph) {
+	for v := u32(0); v < g.StaticCount; v++ {
+		ty := g.Statics[v].Type
+		if !isPlain(ty) && !(g.IsAggregate(ty) && c.wholeType(g, ty, maxNest)) { _ = c.fail(g, EType, 0, "a variable has a number type, bool, a structure or an array value") }
+		name := g.StaticName(v)
+		if len(name) == 0 { _ = c.fail(g, EName, 0, "the name of a variable is empty") }
+		for i := usize(0); i < len(name); i++ { if !isNameByte(name[i], i == 0) { _ = c.fail(g, EName, 0, "the name of a variable has a character other than letters, digits, `_` and `.`"); break } }
+		if first, _ := g.FindStatic(name); first != v { _ = c.fail(g, EName, 0, "the name of a variable is not unique") }
+	}
+}
+
+func (c *Check) static(g const *Graph, n const *Node) bool {
+	if n.Imm >= g.StaticCount { return c.fail(g, EOperand, 0, "the variable does not exist") }
+	if n.ArgCount > maxSteps_ || u64(n.ArgStart)+u64(n.ArgCount) > u64(g.ArgCount) { return c.fail(g, EArgCount, 0, "the path is too long") }
+	ty := g.Statics[n.Imm].Type
+	for k := u32(0); k < n.ArgCount; k++ {
+		step := g.Args[n.ArgStart+k]
+		if !c.useIndex(g, step) { return false }
+		if !g.IsAggregate(ty) { return c.fail(g, EOperand, step, "is a step into a number") }
+		ty = g.stepType(ty, step)
+		if ty == TNone { return c.fail(g, EOperand, step, "must be the constant number of a field") }
+	}
+	if n.Op == NVarGet { return c.dstIs(g, ty) }
+	return c.useAs(g, n.A, ty)
+}
+
+// Interpreters: the parts of all variables are at the bottom of the table of leaves.
+
+func (in *Interp) clearStatics(g const *Graph) bool {
+	for v := u32(0); v < g.StaticCount; v++ {
+		n := g.Leaves(g.Statics[v].Type)
+		if usize(in.partTop)+usize(n) > InterpParts { return false }
+		in.statics[v] = in.partTop
+		for k := u32(0); k < n; k++ { in.parts[in.partTop+k] = 0 }
+		in.partTop += n
+	}
+	return true
+}
+
+func (in *Interp) static(g const *Graph, base u32, n const *Node, f u32, id u32) (u64, bool) {
+	ty := g.Statics[n.Imm].Type
+	at := in.statics[n.Imm]
+	for k := u32(0); k < n.ArgCount; k++ {
+		step := g.Args[n.ArgStart+k]
+		i := in.slots[base+g.Values[step].Local]
+		if i >= u64(g.Types[ty].Len) { return 0, in.stop(RunTrap, TrapBounds, f, id) }
+		at += g.LeafAt(ty, u32(i))
+		ty = g.PartType(ty, u32(i))
+	}
+	if n.Op == NVarSet {
+		in.putPart(g, ty, at, in.slots[base+g.Values[n.A].Local])
+		in.effects++
+		return 0, true
+	}
+	if !g.IsAggregate(ty) { return in.parts[at], true }
+	to, ok := in.room(g.Leaves(ty), f, id) // a later write must not change this value
+	if !ok { return 0, false }
+	in.putPart(g, ty, to, u64(at))
+	return u64(to), true
+}
+
+// Lowering: one area of the module with 8 bytes for each leaf.
+
+func (lw *Lowering) placeStatics(g const *Graph, m *ir.Module) bool {
+	var n u32 = 0
+	for v := u32(0); v < g.StaticCount; v++ { lw.staticAt[v] = n; n += g.Leaves(g.Statics[v].Type) }
+	if g.StaticCount == 0 { return true }
+	if n == 0 { n = 1 }
+	ty := m.Types.InternArray(ir.TyI64, n)
+	if ty == ir.TyInvalid { lw.Error = "Low-MIR type table is full"; return false }
+	lw.statics = m.AddGlobal("fmir.statics", ty, ir.AddrGeneric, true, false)
+	return true
+}
+
+func (lw *Lowering) static(g const *Graph, m *ir.Module, n const *Node) (u32, bool) {
+	ty := g.Statics[n.Imm].Type
+	if g.Leaves(ty) == 0 && n.ArgCount == 0 { return lw.leafN, true }
+	p := lw.emit(m, ir.Inst{Op: ir.OpAddrGlobal, A: lw.statics}, ir.TyRawPtr)
+	leaf := lw.staticAt[n.Imm]
+	for k := u32(0); k < n.ArgCount; k++ {
+		step := g.Args[n.ArgStart+k]
+		if i, known := g.indexOf(step); known && i < u64(g.Types[ty].Len) {
+			leaf += g.LeafAt(ty, u32(i))
+			ty = g.PartType(ty, u32(i))
+			continue
+		}
+		idx := lw.wide(m, lw.low[step], g.Erase(g.TypeOf(step)))
+		lw.assertTrue(m, lw.cmp(m, ir.CmpULt, idx, lw.num(m, i64(g.Types[ty].Len))), ir.AssertBounds, "array index out of bounds")
+		ty = g.Types[ty].Elem
+		if g.Leaves(ty) > 0 { p = lw.emit(m, ir.Inst{Op: ir.OpIndexAddr, A: p, B: idx, C: g.Leaves(ty) * 8}, ir.TyRawPtr) }
+	}
+	if leaf > 0 { p = lw.emit(m, ir.Inst{Op: ir.OpFieldAddr, A: p, B: leaf * 8}, ir.TyRawPtr) }
+	if n.Op == NVarSet {
+		if g.IsAggregate(ty) { lw.spill(g, m, ty, lw.low[n.A], p) } else { _ = lw.emit(m, ir.Inst{Op: ir.OpStore, TypeID: lowInt2(ty, lw.lay.Word), A: p, B: lw.low[n.A]}, ir.TyVoid) }
+		return 0, true
+	}
+	if g.IsAggregate(ty) { return lw.fill(g, m, ty, p) }
+	return lw.emit(m, ir.Inst{Op: ir.OpLoad, A: p}, lowInt2(ty, lw.lay.Word)), true
+}
+
+// Text and bytes
+
+func (p *Printer) static(g const *Graph, out []byte, n const *Node) {
+	p.str(out, " @")
+	p.name(out, g.StaticName(n.Imm))
+	for k := u32(0); k < n.ArgCount; k++ { p.str(out, "["); p.val(out, g.Args[n.ArgStart+k]); p.str(out, "]") }
+	if n.Op == NVarSet { p.str(out, ", "); p.val(out, n.A) }
+}
+
+func (p *Printer) name(out []byte, s const []byte) { if p.pos+len(s) <= len(out) { ir.BufAppendBytes(out, &p.pos, s) } else { p.full = true } }
+
+func (p *Parser) variable(g *Graph, t const []byte) bool {
+	p.next(t)
+	if p.tok.kind != tkFunc || p.tok.a == p.tok.b { return p.fail("expected the name of a variable, for example @x") }
+	a := p.tok.a
+	b := p.tok.b
+	p.next(t)
+	if !p.want(t, ':', "expected : after the name of a variable") { return false }
+	ty, ok := p.ty(g, t)
+	if !ok { return false }
+	_ = g.NewStatic(t[a:b], ty)
+	return !g.Full || p.fail("a graph table is full")
+}
+
+// static parses var_get and var_set.
+func (p *Parser) static(g *Graph, t const []byte, r u32, ty u32) bool {
+	n := Node{Op: NVarGet}
+	if p.isWord(t, "var_set") { n.Op = NVarSet }
+	p.next(t)
+	if p.tok.kind != tkFunc { return p.fail("expected the name of a variable") }
+	v, known := g.FindStatic(t[p.tok.a:p.tok.b])
+	if !known { return p.fail("this variable has no declaration above") }
+	n.Imm = v
+	p.next(t)
+	var path [maxSteps_]u32
+	for p.isPunct('[') && n.ArgCount < maxSteps_ {
+		p.next(t)
+		x, ok := p.value(t)
+		if !ok || !p.want(t, ']', "expected ] after a step") { return false }
+		path[n.ArgCount] = x
+		n.ArgCount++
+	}
+	n.ArgStart = g.withArgs(path[:n.ArgCount])
+	if n.Op == NVarGet { return p.bind(g.value(g.add(r, n, ty))) }
+	if !p.want(t, ',', "expected , before the new value") { return false }
+	x, ok := p.value(t)
+	if !ok { return false }
+	n.A = x
+	_ = g.add(r, n, TNone)
+	return !g.Full || p.fail("a graph table is full")
+}
+
+func (d *Decoder) static(g *Graph, b const []byte, n *Node) {
+	size := usize(d.u32(b))
+	if !d.ok || size > len(b)-d.pos { d.ok = false; return }
+	from := d.pos
+	d.pos += size
+	ty := d.ty(g, b)
+	v, known := g.FindStatic(b[from:from+size])
+	if !known { v = g.NewStatic(b[from:from+size], ty) } else if g.Statics[v].Type != ty { d.ok = false }
+	if n.Imm != 0 { d.ok = false }
+	n.Imm = v
+}
+
+// sameStatic: both nodes use a variable with one name and one type.
+func sameStatic(a const *Graph, b const *Graph, n const *Node, o const *Node) bool {
+	return sameBytes(a.StaticName(n.Imm), b.StaticName(o.Imm)) && samePartsOf(a, b, a.Statics[n.Imm].Type, b.Statics[o.Imm].Type, maxNest)
+}

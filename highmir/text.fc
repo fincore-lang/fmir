@@ -38,7 +38,7 @@
 //     call @console.put(%0, %1)
 //
 // Structures and arrays as values have their own operations, see aggregate.fc, and so have
-// numbers with a fraction, see float.fc.
+// numbers with a fraction, see float.fc. Variables of the program are in static.fc.
 //
 // Parse accepts any white space between tokens; Print always writes the canonical form.
 // Parse checks syntax and names. Types, scopes and predicates are checked by Validate.
@@ -123,6 +123,8 @@ func OpName(op u8) string {
 	if op == NFLe { return "fle" }
 	if op == NFConv { return "fconvert" }
 	if op == NBits { return "reinterpret" }
+	if op == NVarGet { return "var_get" }
+	if op == NVarSet { return "var_set" }
 	return "unknown"
 }
 
@@ -445,6 +447,8 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 				if IsFloat(g.TypeOf(n.Dst)) { p.str(out, "bits ") }
 				p.number(out, g.TypeOf(n.Dst), n.Const())
 			}
+		} else if isStatic(op) {
+			p.static(g, out, &n)
 		} else if op == NMake {
 			p.str(out, " (")
 			p.list(g, out, n.ArgStart, n.ArgCount)
@@ -541,6 +545,14 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	p.pos = 0
 	p.full = false
+	for v := u32(0); v < g.StaticCount; v++ {
+		p.str(out, "var @")
+		p.name(out, g.StaticName(v))
+		p.str(out, ": ")
+		p.ty(g, out, g.Statics[v].Type)
+		p.str(out, "\n")
+	}
+	if g.StaticCount > 0 && g.FuncCount > 0 { p.str(out, "\n") }
 	for f := u32(0); f < g.FuncCount && !p.full; f++ {
 		p.nb.function(g, f)
 		if f > 0 { p.str(out, "\n") }
@@ -651,7 +663,7 @@ func (c *Comparer) sameRegion(a const *Graph, b const *Graph, r u32, s u32, dept
 	for at := u32(0); at < a.NodeCount && x != 0 && y != 0; at++ {
 		n := a.Nodes[x]
 		o := b.Nodes[y]
-		if n.Op != o.Op || n.Mode != o.Mode || n.Imm != o.Imm || n.High != o.High || n.Callee != o.Callee || n.ArgCount != o.ArgCount { return false }
+		if n.Op != o.Op || n.Mode != o.Mode || (n.Imm != o.Imm && !isStatic(n.Op)) || n.High != o.High || n.Callee != o.Callee || n.ArgCount != o.ArgCount { return false }
 		if !c.sameVal(n.Dst, o.Dst) || !c.sameVal(n.A, o.A) || !c.sameVal(n.B, o.B) || !c.sameVal(n.C, o.C) { return false }
 		if !c.sameType(a, b, a.TypeOf(n.Dst), b.TypeOf(o.Dst)) { return false }
 		for k := u32(0); k < n.ArgCount; k++ {
@@ -669,6 +681,7 @@ func (c *Comparer) sameRegion(a const *Graph, b const *Graph, r u32, s u32, dept
 			if !c.sameVal(n.Token, o.Token) || !c.sameType(a, b, a.TypeOf(n.Token), b.TypeOf(o.Token)) || !c.sameRegion(a, b, n.Then, o.Then, depth-1) { return false }
 			if n.Op == NCase && (!c.sameVal(a.Args[n.ArgStart], b.Args[o.ArgStart]) || !c.sameVal(a.Args[n.ArgStart+1], b.Args[o.ArgStart+1]) || !c.sameRegion(a, b, n.Else, o.Else, depth-1)) { return false }
 		}
+		if isStatic(n.Op) && !sameStatic(a, b, &n, &o) { return false }
 		if n.Op == NDatalog && !sameRules(a, b, &n, &o) { return false }
 		if n.Op == NIf && (!c.sameRegion(a, b, n.Then, o.Then, depth-1) || !c.sameRegion(a, b, n.Else, o.Else, depth-1)) { return false }
 		x = n.Next

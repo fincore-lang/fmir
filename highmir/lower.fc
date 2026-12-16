@@ -58,6 +58,8 @@ type Lowering struct {
 	fnFree u32
 	pools u32 // globals
 	cells u32
+	statics u32 // global with the variables of the program, see static.fc
+	staticAt [MaxStatics]u32 // first leaf of each
 	// Bytes of OpAlloca for each function: objects and local arrays, and other slots.
 	FrameObjects [MaxFuncs]u32
 	FrameSlots   [MaxFuncs]u32
@@ -720,6 +722,10 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			x, ok := lw.wholeNode(g, m, &n)
 			if !ok { return false }
 			v = x
+		} else if isStatic(op) {
+			x, ok := lw.static(g, m, &n)
+			if !ok { return false }
+			v = x
 		} else if hasBody(op) {
 			x, ends, ok := lw.inlineBody(g, m, pl, f, &n, id, level, depth-1)
 			if !ok { return false }
@@ -831,6 +837,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 		}
 		m.RegionInitBytes = (pl.ArenaBytes + 4095) & ^u32(4095)
 	}
+	if !lw.placeStatics(g, m) { return false }
 	if lw.Tasks.Used && !lw.prepareTasks(g, m) { return false }
 	for f := u32(0); f < g.FuncCount; f++ {
 		fn := g.Funcs[f]

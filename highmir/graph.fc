@@ -193,6 +193,10 @@ const (
 	NFConv u8 = 73 // Dst = A as the type of Dst
 	NBits  u8 = 74 // Dst = the pattern of A
 
+	// Variables of the program, see static.fc: Imm = variable, Args = path
+	NVarGet u8 = 75
+	NVarSet u8 = 76 // the part = A
+
 	MaxTasks     u32   = 255
 	MaxRules     usize = 1024
 	MaxAtoms     usize = 4096
@@ -313,6 +317,8 @@ type Graph struct {
 	RuleCount   u32
 	Atoms       [MaxAtoms]Atom
 	AtomCount   u32
+	Statics     [MaxStatics]Static
+	StaticCount u32
 	Names       [MaxNameBuf]byte
 	NameLen     u32
 	Full        bool // a table is full; the graph is not complete
@@ -339,6 +345,7 @@ func (g *Graph) Reset() {
 	g.ArgCount = 0
 	g.ParamCount = 0
 	g.NameLen = 0
+	g.StaticCount = 0
 	g.Full = false
 }
 

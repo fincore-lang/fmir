@@ -555,7 +555,7 @@ func (c *Check) region(g const *Graph, r u32, at place, depth u32) u8 decreases(
 			return endNone
 		}
 		op := n.Op
-		noDst := (op == NCall && n.Callee < g.FuncCount && g.Funcs[n.Callee].Result == TNone) || op == NDefer || op == NDispose || op == NPut || op == NWrite || op == NStore || op == NGlobalStore || op == NYield || op == NRet || op == NNext || op == NBreak
+		noDst := (op == NCall && n.Callee < g.FuncCount && g.Funcs[n.Callee].Result == TNone) || op == NDefer || op == NDispose || op == NPut || op == NWrite || op == NStore || op == NGlobalStore || op == NVarSet || op == NYield || op == NRet || op == NNext || op == NBreak
 		if op != NIf && op != NLoop && !hasBody(op) && noDst != (n.Dst == 0) { _ = c.fail(g, EStructure, 0, "result is missing or not allowed"); return endNone }
 		if op == NIf {
 			ty := g.TypeOf(n.Dst)
@@ -753,6 +753,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 	if op == NDatalog { return c.datalog(g, n) }
 	if isWhole(op) { return c.whole(g, n) }
 	if isFloatOp(op) { return c.float(g, n) }
+	if isStatic(op) { return c.static(g, n) }
 	if isTask(op) { return c.taskNode(g, n) }
 	return c.fail(g, ENode, 0, "unknown operation")
 }
@@ -831,6 +832,7 @@ func ValidateFor(g const *Graph, lay Layout, c *Check) bool {
 	if g.Full { return c.fail(g, EFull, 0, "a graph table is full, the graph is not complete") }
 	for v := u32(0); v < g.ValueCount; v++ { c.vis[v] = visNone }
 	for r := u32(0); r < g.RegionCount; r++ { c.regionSeen[r] = false }
+	c.statics(g)
 	for f := u32(0); f < g.FuncCount; f++ { _ = c.function(g, f) }
 	return c.OK
 }

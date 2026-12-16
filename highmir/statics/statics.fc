@@ -1,0 +1,21 @@
+// Programs with variables. fcodegen uses them too.
+package statics pure
+
+type Program struct {
+	Name string
+	Text string
+	Params u32
+	Cases [4][3]u64 // two arguments and the result; 1<<40 = a trap
+}
+
+const Trap u64 = 1099511627776
+const Count u32 = 2
+
+const counter = "var @n: u32\nvar @seen: array(3, bool)\n\nfunc @tick(%0: u32) effects [State] {\n  %1: u32 = var_get @n\n  %2: u32 = add.wrap %1, %0\n  var_set @n, %2\n  %3: bool = const true\n  var_set @seen[%0], %3\n  ret\n}\n\nfunc @f(%0: u32, %1: u32) -> u32 effects [State] {\n  call @tick(%0)\n  call @tick(%1)\n  %2: u32 = var_get @n\n  %3: u32 = const 1\n  %4: bool = var_get @seen[%3]\n  %5: u32 = if %4 {\n    %6: u32 = const 100\n    yield %6\n  } else {\n    yield %3\n  }\n  %7: u32 = mul.wrap %2, %5\n  ret %7\n}\n"
+
+const nested = "var @t: array(3, struct(u8, array(2, i64)))\nvar @empty: struct()\n\nfunc @f(%0: u8, %1: u8) -> i64 effects [State] {\n  %2: u8 = const 1\n  %3: i64 = const -7\n  var_set @t[%0][%2][%1], %3\n  %4: array(3, struct(u8, array(2, i64))) = var_get @t\n  %5: array(2, i64) = var_get @t[%0][%2]\n  %6: u8 = const 2\n  %7: struct(u8, array(2, i64)) = make (%6, %5)\n  %8: i64 = const 5\n  var_set @t[%0][%2][%2], %8\n  var_set @t[%6], %7\n  %9: i64 = var_get @t[%6][%2][%1]\n  %10: i64 = var_get @t[%0][%2][%1]\n  %11: i64 = const 100\n  %12: i64 = mul.wrap %9, %11\n  %13: i64 = add.wrap %12, %10\n  %14: struct(u8, array(2, i64)) = elem %4[%0]\n  %15: array(2, i64) = field %14, 1\n  %16: i64 = elem %15[%1]\n  %17: i64 = add.wrap %13, %16\n  %18: struct() = var_get @empty\n  var_set @empty, %18\n  ret %17\n}\n"
+
+func Get(i u32) Program {
+	if i == 0 { return Program{Name: "counter", Text: counter, Params: 2, Cases: [4][3]u64{[3]u64{1, 2, 300}, [3]u64{0, 2, 2}, [3]u64{1, 1, 200}, [3]u64{1, 3, Trap}}} }
+	return Program{Name: "nested", Text: nested, Params: 2, Cases: [4][3]u64{[3]u64{0, 0, 0xfffffffffffffd36}, [3]u64{1, 1, 0xfffffffffffffd42}, [3]u64{3, 0, Trap}, [3]u64{0, 2, Trap}}}
+}

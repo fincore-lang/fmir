@@ -5,7 +5,7 @@
 // then only functions whose contracts do not have them become values of this type.
 //
 //   Alloc        an object without a region
-//   State        a global cell, or an object behind a reference
+//   State        a global cell, a variable of the program, or an object behind a reference
 //   RegionAlloc  memory in a region of the caller
 //   RegionState  a buffer of the caller
 //   Yield        the function can suspend the task that runs it
@@ -54,7 +54,7 @@ func (g const *Graph) isLocal(t u32, f u32) bool { return t != 0 && g.Values[t].
 func (g const *Graph) effectOf(n const *Node, f u32) u32 {
 	op := n.Op
 	if op == NNewBuf || op == NNewObj { return EffAlloc }
-	if op == NLoad || op == NStore || op == NSlice || op == NGlobalLoad || op == NGlobalStore { return EffState }
+	if op == NLoad || op == NStore || op == NSlice || op == NGlobalLoad || op == NGlobalStore || isStatic(op) { return EffState }
 	if op == NRead || op == NWrite {
 		ty := g.TypeOf(n.A)
 		if g.KindOf(ty) == TKArray { return 0 }

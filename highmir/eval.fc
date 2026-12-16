@@ -87,6 +87,7 @@ type Interp struct {
 	objs    [InterpObjs]object
 	objTop  u32
 	globals [MaxGlobals]u64
+	statics [MaxStatics]u32 // place in parts, see static.fc
 	parts   [InterpParts]u64 // leaves of structures and array values
 	partTop u32
 	effects u32 // writes, allocations and stores so far
@@ -405,6 +406,8 @@ func (in *Interp) region(g const *Graph, f u32, base u32, r u32, depth u32) (u64
 			v, ok = in.array(g, &n, a, b, c, f, id)
 		} else if isWhole(op) {
 			v, ok = in.wholeNode(g, base, &n, f, id)
+		} else if isStatic(op) {
+			v, ok = in.static(g, base, &n, f, id)
 		} else if op == NDatalog {
 			v, ok = in.solve(g, base, &n, f, id)
 		} else if isTask(op) { ok = in.stop(RunInvalid, TrapNone, f, id) } else { // Machine runs tasks
@@ -584,6 +587,7 @@ func (in *Interp) Run(g const *Graph, lay Layout, f u32, args const []u64, maxSt
 		if args[k] > lim { return Outcome{Status: RunInvalid} }
 		in.slots[k] = args[k]
 	}
+	if !in.clearStatics(g) { return Outcome{Status: RunLimit} }
 	in.slotTop = g.Funcs[f].ValCount
 	v, _ := in.call(g, f, 0, InterpDepth)
 	if in.status == RunExit { return Outcome{Status: RunExit, Value: in.result, Steps: in.steps} }

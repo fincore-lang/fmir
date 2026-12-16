@@ -209,7 +209,11 @@ func (e const *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decrea
 		b.u32(e.num(n.A))
 		b.u32(e.num(n.B))
 		b.u32(e.num(n.C))
-		b.u32(n.Imm)
+		if isStatic(n.Op) {
+			b.u32(0)
+			b.bytes(g.StaticName(n.Imm))
+			e.ty(g, b, g.Statics[n.Imm].Type)
+		} else { b.u32(n.Imm) }
 		if n.Op == NConst && Bits(g.TypeOf(n.Dst), MaxWord) > 32 { b.u32(n.High) }
 		if hasCallee(n.Op) {
 			d, _ := e.depOf(n.Callee)
@@ -236,7 +240,7 @@ func (e const *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decrea
 
 func hasCallee(op u8) bool { return op == NCall || op == NFuncRef || op == NStart || op == NDefer }
 
-func hasArgs(op u8) bool { return op == NStart || op == NCall || op == NCallInd || op == NLoop || op == NNext || op == NDatalog || op == NMake }
+func hasArgs(op u8) bool { return op == NStart || op == NCall || op == NCallInd || op == NLoop || op == NNext || op == NDatalog || op == NMake || isStatic(op) }
 
 // Body writes the canonical body of `f`. `specs` holds the spec ID of every function. After
 // the call e.deps lists the functions behind the dependency positions.
@@ -509,6 +513,7 @@ func (d *Decoder) region(g *Graph, b const []byte, r u32, targets const []u32, d
 		n.B = d.operand(b)
 		n.C = d.operand(b)
 		n.Imm = d.u32(b)
+		if isStatic(op) { d.static(g, b, &n); if !d.ok { return false } }
 		if op == NConst { if Bits(ty, MaxWord) > 32 { n.High = d.u32(b) } else { n.High = u32(Extend(ty, u64(n.Imm), MaxWord) >> 32) } }
 		if op == NIf {
 			node := g.If(r, n.A, ty)

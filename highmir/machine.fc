@@ -470,7 +470,7 @@ func (w *Machine) step(g const *Graph) {
 		v = a
 	} else if op == NFuncRef { v = u64(n.Callee) + 1 } else if op == NAlloc || ((op == NRead || op == NWrite) && g.KindOf(g.TypeOf(n.A)) == TKArray) {
 		v, ok = in.array(g, &n, a, b, w.get(g, base, n.C), f, id)
-	} else if isWhole(op) { v, ok = in.wholeNode(g, base, &n, f, id) } else if op == NDatalog { v, ok = in.solve(g, base, &n, f, id) } else {
+	} else if isWhole(op) { v, ok = in.wholeNode(g, base, &n, f, id) } else if isStatic(op) { v, ok = in.static(g, base, &n, f, id) } else if op == NDatalog { v, ok = in.solve(g, base, &n, f, id) } else {
 		if op == NNewBuf || op == NNewObj {
 			if usize(in.objTop) < InterpObjs { w.dead[in.objTop] = false; w.loan[in.objTop] = 0; w.home[in.objTop] = 0 }
 		} else if op == NRead || op == NWrite || op == NSlice || op == NLoad || op == NStore { if !w.usable(a, f, id) { return } }
@@ -517,6 +517,7 @@ func (w *Machine) Run(g const *Graph, lay Layout, f u32, args const []u64, maxSt
 	t.caller = 0
 	t.prompt = 0
 	w.prompts[0] = promptState{live: 1}
+	if !in.clearStatics(g) { return Outcome{Status: RunLimit} }
 	b, ok := w.enterCall(g, 0, f, 0)
 	for k := usize(0); k < len(args) && ok; k++ {
 		ty := g.Erase(g.TypeOf(g.Param(f, u32(k))))

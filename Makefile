@@ -16,6 +16,7 @@ test:
 	$(FINC) test -v ./highmir/ints
 	$(FINC) test -v ./highmir/wholes
 	$(FINC) test -v ./highmir/floats
+	$(FINC) test -v ./highmir/statics
 	$(FINC) test -v ./highmir/samples
 	$(FINC) test -v ./blake3
 	$(FINC) test -v ./store

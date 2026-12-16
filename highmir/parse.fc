@@ -648,6 +648,7 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		return p.task(g, t, r, op, ty, depth-1)
 	}
 	if p.isWord(t, "call") || p.isWord(t, "call_indirect") || (ty != TNone && p.isWord(t, "func_ref")) { return p.call(g, t, r, ty) }
+	if (ty != TNone && p.isWord(t, "var_get")) || (ty == TNone && p.isWord(t, "var_set")) { return p.static(g, t, r, ty) }
 	if ty == TNone {
 		if p.isWord(t, "next") {
 			p.next(t)
@@ -895,6 +896,7 @@ func Parse(text const []byte, g *Graph, p *Parser) bool {
 	p.callN = 0
 	p.next(text)
 	for at := usize(0); at <= len(text) && p.tok.kind != tkEnd; at++ {
+		if p.isWord(text, "var") { if !p.variable(g, text) { return false }; continue }
 		if !p.function(g, text) { return false }
 	}
 	for i := u32(0); i < p.callN; i++ {
