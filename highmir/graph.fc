@@ -298,6 +298,7 @@ type Region struct {
 	Func  u32
 	First u32
 	Last  u32
+	Up    u32 // the region around it, 0 = body of the function
 }
 
 type Func struct {
@@ -454,6 +455,18 @@ func (g *Graph) Pred(op u8, a u32, b u32) u32 {
 	g.Preds[g.PredCount] = Pred{Op: op, A: a, B: b}
 	g.PredCount++
 	return g.PredCount - 1
+}
+
+// Encloses: region `inner` is `r` or inside it.
+func (g const *Graph) Encloses(r u32, inner u32) bool {
+	for step := u32(0); step < g.RegionCount && inner != 0; step++ { if inner == r { return true }; inner = g.Regions[inner].Up }
+	return false
+}
+
+func (g *Graph) inside(r u32) u32 {
+	q := g.newRegion(g.Regions[r].Func)
+	if q != 0 { g.Regions[q].Up = r }
+	return q
 }
 
 func (g *Graph) newRegion(f u32) u32 {
@@ -628,8 +641,8 @@ func (g *Graph) RefineTo(r u32, v u32, ty u32) u32 { return g.value(g.add(r, Nod
 func (g *Graph) If(r u32, cond u32, ty u32) u32 {
 	if r >= g.RegionCount { g.Full = true; return 0 }
 	f := g.Regions[r].Func
-	thenR := g.newRegion(f)
-	elseR := g.newRegion(f)
+	thenR := g.inside(r)
+	elseR := g.inside(r)
 	return g.add(r, Node{Op: NIf, A: cond, Then: thenR, Else: elseR}, ty)
 }
 
@@ -679,7 +692,7 @@ func (g *Graph) Loop(r u32, inits const []u32, tys const []u32, ty u32) u32 {
 	n := u32(len(inits))
 	for i := u32(0); i < n; i++ { g.Args[start+i] = inits[i] }
 	g.ArgCount += 2 * n
-	node := g.add(r, Node{Op: NLoop, ArgStart: start, ArgCount: n, Then: g.newRegion(f)}, ty)
+	node := g.add(r, Node{Op: NLoop, ArgStart: start, ArgCount: n, Then: g.inside(r)}, ty)
 	for i := u32(0); i < n; i++ { g.Args[start+n+i] = g.newValue(f, tys[i]) }
 	return node
 }

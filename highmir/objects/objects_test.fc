@@ -5,6 +5,7 @@ import (
 	"github.com/fincore-lang/fmir/eval"
 	"github.com/fincore-lang/fmir/highmir"
 	"github.com/fincore-lang/fmir/highmir/objects"
+	"github.com/fincore-lang/fmir/highmir/samples"
 	"github.com/fincore-lang/fmir/ir"
 )
 
@@ -120,4 +121,31 @@ func TestNamesOfTypes(t *testing.T) {
 	if highmir.Parse(const []byte(bad), &g, &pa) { t.Error("two definitions") }
 	bad2 := "func @f() {\n  %0: str = text \"\\4A\"\n  ret\n}\n"
 	if highmir.Parse(const []byte(bad2), &g, &pa) { t.Error("one spelling for each byte") }
+}
+
+var wider [32768]byte
+
+// The programs with buffers of A4 to A7 with other elements and indexes, for both words.
+func TestBuffersWithEveryInteger(t *testing.T) {
+	types := [5]u32{highmir.TU8, highmir.TU16, highmir.TU32, highmir.TU64, highmir.TUsize}
+	lw.HeapBytes = 65536
+	for i := u32(0); i < objects.Buffers; i++ {
+		code, top := objects.Buffer(i)
+		for q := usize(0); q < 5; q++ {
+			n, ok := samples.Widen(const []byte(code), types[q], wider[:])
+			if !ok || !highmir.Parse(wider[:n], &g, &pa) || !highmir.Validate(&g, &chk) { t.Error(code); return }
+			for bits := u32(32); bits <= 64; bits = bits * 2 {
+				lay := highmir.Words(bits)
+				if !highmir.Lower(&g, lay, &m, &lw, "buffers") { say(t, code, const []byte(lw.Error)); return }
+				f, _ := g.FindFunc(const []byte("f"))
+				for a := u64(0); a <= top+1; a += 1 + top/12 {
+					args := [1]u64{a}
+					low := [1]i64{i64(a)}
+					r := it.Run(&g, lay, f, args[:], 100000)
+					l := vm.Run(&m, f, low[:], 1000000)
+					if (r.Status != highmir.RunOk && r.Status != highmir.RunTrap) || l.Trap != (r.Status == highmir.RunTrap) || (l.OK && u64(l.IntVal) != r.Value) { say(t, code, const []byte("EvalVM")); return }
+				}
+			}
+		}
+	}
 }

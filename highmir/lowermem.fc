@@ -347,8 +347,8 @@ func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const
 	if op == NSlice { return lw.cut(g, m, n) }
 	if op == NText {
 		if n.High == 0 { return lw.pack(m, lw.num(m, 0), lw.num(m, 0), 0, 2) }
-		s := lw.emit(m, ir.Inst{Op: ir.OpConstBytes, A: m.Strings.InternStr(string(g.TextOf(n)))}, ir.TyStr)
-		p := lw.emit(m, ir.Inst{Op: ir.OpFatData, A: s}, ir.TyRawPtr)
+		// The result is only the address, so the check of the translation has a term for it.
+		p := lw.emit(m, ir.Inst{Op: ir.OpConstBytes, A: m.Strings.InternStr(string(g.TextOf(n)))}, ir.TyRawPtr)
 		return lw.pack(m, lw.number(m, p), lw.num(m, i64(n.High)), 0, 2)
 	}
 	if op == NCopy {
