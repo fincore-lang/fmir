@@ -38,6 +38,7 @@ const (
 	InterpObjs  usize = 4096
 	InterpCells usize = 65536
 	FieldBytes  u64   = 8 // one field holds one reference
+	TraceWords  usize = 262144
 	InterpDepth u32   = 512 // calls and nested regions together
 )
 
@@ -61,7 +62,22 @@ type object struct {
 	node  u32
 }
 
+// Trace has the calls of extern functions in their order: function, number of arguments,
+// arguments. The result of an extern function is 0.
+type Trace struct {
+	W [TraceWords]u64
+	N u32
+}
+
+func (t *Trace) add(v u64) bool {
+	if usize(t.N) >= TraceWords { return false }
+	t.W[t.N] = v
+	t.N++
+	return true
+}
+
 type Interp struct {
+	Out     Trace
 	heap    [InterpHeap]byte
 	heapTop u32
 	cells   [InterpCells]u64
@@ -454,12 +470,23 @@ func (in *Interp) Usage(resultIsRef bool) Usage {
 	return u
 }
 
+// outside records a call of an extern function.
+func (in *Interp) outside(g const *Graph, f u32, base u32) (u64, bool) {
+	n := g.Funcs[f].ParamCount
+	ok := in.Out.add(u64(f)) && in.Out.add(u64(n))
+	for k := u32(0); k < n && ok; k++ { ok = in.Out.add(in.slots[base+k]) }
+	if !ok { return 0, in.stop(RunLimit, TrapNone, f, 0) }
+	in.effects++
+	return 0, in.enter(g, base, g.Funcs[f].Result, 0, TrapResult, f, 0)
+}
+
 func (in *Interp) call(g const *Graph, f u32, base u32, depth u32) (u64, bool) decreases(depth) {
 	if depth == 0 { return 0, in.stop(RunLimit, TrapNone, f, 0) }
 	mark := in.memTop
 	for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
 		if !in.enter(g, base, g.TypeOf(g.Param(f, k)), in.slots[base+k], TrapParam, f, 0) { return 0, false }
 	}
+	if g.Funcs[f].Extern { return in.outside(g, f, base) }
 	v, sig := in.region(g, f, base, g.Funcs[f].Body, depth-1)
 	in.memTop = mark
 	if sig != sigRet || !in.enter(g, base, g.Funcs[f].Result, v, TrapResult, f, 0) { return 0, false }
@@ -479,6 +506,7 @@ func (in const *Interp) fits(g const *Graph, ty u32, f u32) bool {
 // Run calls function `f` of a validated graph.
 func (in *Interp) Run(g const *Graph, f u32, args const []u64, maxSteps u32) Outcome {
 	in.slotTop = 0
+	in.Out.N = 0
 	in.memTop = 0
 	in.heapTop = 0
 	in.cellTop = 0

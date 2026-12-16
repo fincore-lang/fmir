@@ -11,7 +11,8 @@ import (
 
 const (
 	VMMaxMem      usize = 262144 // 256 KiB flat virtual memory
-	VMMaxFrames   usize = 64
+	VMMaxFrames   usize = 256
+	VMTrace       usize = 262144
 	VMMaxVals     usize = 4096
 	VMMaxRegions  usize = 32
 	VMMaxHeapObjs usize = 256
@@ -92,6 +93,8 @@ type Result struct {
 }
 
 type VM struct {
+	Out         [VMTrace]u64 // calls of functions without blocks: function, number of arguments, arguments
+	OutN        u32
 	Mem         [VMMaxMem]byte
 	Vals        [ir.MaxVals]i64
 	FVal        [ir.MaxVals]f64
@@ -115,6 +118,7 @@ type VM struct {
 
 func (vm *VM) Reset(m const *ir.Module) {
 	vm.FrameDepth = 0
+	vm.OutN = 0
 	vm.SaveTop = 0
 	vm.StackTop = VMStackBase
 	vm.RegionTop = VMRegionBase
@@ -707,6 +711,16 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 				ins.A = u32(fid)
 			}
 			callee := m.Funcs[ins.A]
+			if callee.BlockCount == 0 && op == ir.OpCall {
+				// Code of the target: the call is recorded, its result is 0.
+				if usize(vm.OutN)+usize(ins.C)+2 > VMTrace { return Result{Trap: true, TrapCode: 5, Steps: step} }
+				vm.Out[vm.OutN] = u64(ins.A)
+				vm.Out[vm.OutN+1] = u64(ins.C)
+				vm.OutN += 2
+				for k := u32(0); k < ins.C; k++ { vm.Out[vm.OutN] = u64(vm.Vals[m.Args[ins.B+k]]); vm.OutN++ }
+				if ins.Dst != 0 { vm.Vals[ins.Dst] = 0 }
+				continue
+			}
 			mark := vm.SaveTop
 			if !vm.saveActive(m, ins.A) {
 				return Result{Trap: true, TrapCode: 5, Steps: step}

@@ -31,6 +31,12 @@
 //       d0(v0, v1) :- d0(v0, v2), i0(v2, v1)
 //     }
 //
+// An extern function has only its contract. A function without a result has no `->`, and its
+// call is a statement:
+//
+//   extern @console.put(%0: u8, %1: u8) effects [FileWrite]
+//     call @console.put(%0, %1)
+//
 // Parse accepts any white space between tokens; Print always writes the canonical form.
 // Parse checks syntax and names. Types, scopes and predicates are checked by Validate.
 package highmir pure
@@ -486,7 +492,7 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	for f := u32(0); f < g.FuncCount && !p.full; f++ {
 		p.nb.function(g, f)
 		if f > 0 { p.str(out, "\n") }
-		p.str(out, "func @")
+		if g.Funcs[f].Extern { p.str(out, "extern @") } else { p.str(out, "func @") }
 		if p.pos+len(g.Name(f)) <= len(out) { ir.BufAppendBytes(out, &p.pos, g.Name(f)) } else { p.full = true }
 		p.str(out, "(")
 		for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
@@ -495,9 +501,13 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 			p.str(out, ": ")
 			p.ty(g, out, g.TypeOf(g.Param(f, k)))
 		}
-		p.str(out, ") -> ")
-		p.ty(g, out, g.Funcs[f].Result)
+		p.str(out, ")")
+		if g.Funcs[f].Result != TNone {
+			p.str(out, " -> ")
+			p.ty(g, out, g.Funcs[f].Result)
+		}
 		if g.Funcs[f].Effects != 0 { p.str(out, " effects "); p.effects(out, g.Funcs[f].Effects) }
+		if g.Funcs[f].Extern { p.str(out, "\n"); continue }
 		p.str(out, " {\n")
 		p.region(g, out, g.Funcs[f].Body, 1, MaxDepth)
 		p.str(out, "}\n")
@@ -616,7 +626,7 @@ func Equal(a const *Graph, b const *Graph, c *Comparer) bool {
 		for k := u32(0); k < a.Funcs[f].ParamCount; k++ {
 			if !c.sameType(a, b, a.TypeOf(a.Param(f, k)), b.TypeOf(b.Param(f, k))) { return false }
 		}
-		if a.Funcs[f].Effects != b.Funcs[f].Effects || !c.sameType(a, b, a.Funcs[f].Result, b.Funcs[f].Result) { return false }
+		if a.Funcs[f].Extern != b.Funcs[f].Extern || a.Funcs[f].Effects != b.Funcs[f].Effects || !c.sameType(a, b, a.Funcs[f].Result, b.Funcs[f].Result) { return false }
 		if !c.sameRegion(a, b, a.Funcs[f].Body, b.Funcs[f].Body, MaxDepth) { return false }
 	}
 	return true

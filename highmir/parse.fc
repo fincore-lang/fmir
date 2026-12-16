@@ -547,6 +547,54 @@ func (p *Parser) indexed(t const []byte) (u32, u32, bool) {
 	return a, b, true
 }
 
+// call parses call, call_indirect and func_ref. `ty` is TNone for a call without a result.
+func (p *Parser) call(g *Graph, t const []byte, r u32, ty u32) bool {
+	if p.isWord(t, "call_indirect") {
+		p.next(t)
+		a, ok := p.value(t)
+		if !ok || !p.want(t, '(', "expected ( after the function value") { return false }
+		var vs [64]u32
+		k, okV := p.values(t, vs[:], ')')
+		if !okV { return false }
+		v := g.value(g.add(r, Node{Op: NCallInd, A: a, ArgStart: g.withArgs(vs[:k]), ArgCount: u32(k)}, ty))
+		return ty == TNone || p.bind(v)
+	}
+	isRef := p.isWord(t, "func_ref")
+	p.next(t)
+	if p.tok.kind != tkFunc || p.tok.a == p.tok.b { return p.fail("expected a function name, for example @f") }
+	na := p.tok.a
+	nb := p.tok.b
+	p.next(t)
+	if isRef {
+		if usize(p.callN) >= 4096 { return p.fail("too many calls") }
+		v := g.value(g.add(r, Node{Op: NFuncRef}, ty))
+		p.callNode[p.callN] = g.Regions[r].Last
+		p.callA[p.callN] = na
+		p.callB[p.callN] = nb
+		p.callN++
+		return ty == TNone || p.bind(v)
+	}
+	if !p.want(t, '(', "expected ( after the function name") { return false }
+	var args [64]u32
+	cnt := usize(0)
+	for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
+		if cnt > 0 && !p.want(t, ',', "expected , between arguments") { return false }
+		v, ok := p.value(t)
+		if !ok { return false }
+		if cnt >= 64 { return p.fail("more than 64 arguments") }
+		args[cnt] = v
+		cnt++
+	}
+	p.next(t)
+	if usize(p.callN) >= 4096 { return p.fail("too many calls") }
+	v := g.callTyped(r, 0, args[:cnt], ty)
+	p.callNode[p.callN] = g.Regions[r].Last
+	p.callA[p.callN] = na
+	p.callB[p.callN] = nb
+	p.callN++
+	return ty == TNone || p.bind(v)
+}
+
 // operation parses the part after `%N: type =`, or a statement without a result (ty = TNone).
 func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) bool decreases(depth) {
 	if depth == 0 { return p.fail("regions are nested too deep") }
@@ -568,6 +616,7 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		if (op == NDefer || op == NDispose || op == NPut) != (ty == TNone) && !hasBody(op) { return p.fail("the operation needs a result, or has none") }
 		return p.task(g, t, r, op, ty, depth-1)
 	}
+	if p.isWord(t, "call") || p.isWord(t, "call_indirect") || (ty != TNone && p.isWord(t, "func_ref")) { return p.call(g, t, r, ty) }
 	if ty == TNone {
 		if p.isWord(t, "next") {
 			p.next(t)
@@ -663,14 +712,6 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		k, okK := p.number(t)
 		if !okK { return false }
 		n = Node{Op: NLoad, A: a, Imm: k}
-	} else if p.isWord(t, "call_indirect") {
-		p.next(t)
-		a, ok := p.value(t)
-		if !ok || !p.want(t, '(', "expected ( after the function value") { return false }
-		var vs [64]u32
-		k, okV := p.values(t, vs[:], ')')
-		if !okV { return false }
-		n = Node{Op: NCallInd, A: a, ArgStart: g.withArgs(vs[:k]), ArgCount: u32(k)}
 	} else if p.isWord(t, "refine") || p.isWord(t, "not") || p.isWord(t, "bit_not") || p.isWord(t, "convert.wrap") || p.isWord(t, "convert.trap") {
 		n.Op = NNot
 		if p.isWord(t, "refine") { n.Op = NRefine }
@@ -686,41 +727,6 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		a, b, ok := p.indexed(t)
 		if !ok { return false }
 		n = Node{Op: NRead, A: a, B: b}
-	} else if p.isWord(t, "call") || p.isWord(t, "func_ref") {
-		isRef := p.isWord(t, "func_ref")
-		p.next(t)
-		if p.tok.kind != tkFunc || p.tok.a == p.tok.b { return p.fail("expected a function name, for example @f") }
-		na := p.tok.a
-		nb := p.tok.b
-		p.next(t)
-		if isRef {
-			if usize(p.callN) >= 4096 { return p.fail("too many calls") }
-			v := g.value(g.add(r, Node{Op: NFuncRef}, ty))
-			p.callNode[p.callN] = g.Regions[r].Last
-			p.callA[p.callN] = na
-			p.callB[p.callN] = nb
-			p.callN++
-			return p.bind(v)
-		}
-		if !p.want(t, '(', "expected ( after the function name") { return false }
-		var args [64]u32
-		cnt := usize(0)
-		for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
-			if cnt > 0 && !p.want(t, ',', "expected , between arguments") { return false }
-			v, ok := p.value(t)
-			if !ok { return false }
-			if cnt >= 64 { return p.fail("more than 64 arguments") }
-			args[cnt] = v
-			cnt++
-		}
-		p.next(t)
-		if usize(p.callN) >= 4096 { return p.fail("too many calls") }
-		v := g.callTyped(r, 0, args[:cnt], ty)
-		p.callNode[p.callN] = g.Regions[r].Last
-		p.callA[p.callN] = na
-		p.callB[p.callN] = nb
-		p.callN++
-		return p.bind(v)
 	} else {
 		for k := NUlt; k <= NOr; k++ {
 			if k >= NAdd && k <= NMul { continue }
@@ -766,10 +772,12 @@ func (p *Parser) region(g *Graph, t const []byte, r u32, depth u32) bool decreas
 }
 
 func (p *Parser) function(g *Graph, t const []byte) bool {
-	if !p.isWord(t, "func") { return p.fail("expected func") }
+	outside := p.isWord(t, "extern")
+	if !outside && !p.isWord(t, "func") { return p.fail("expected func or extern") }
 	p.next(t)
 	if p.tok.kind != tkFunc || p.tok.a == p.tok.b { return p.fail("expected a function name, for example @f") }
-	f := g.NewFunc(t[p.tok.a:p.tok.b])
+	var f u32 = 0
+	if outside { f = g.NewExtern(t[p.tok.a:p.tok.b]) } else { f = g.NewFunc(t[p.tok.a:p.tok.b]) }
 	if g.Full { return p.fail("a graph table is full") }
 	p.count = 0
 	p.next(t)
@@ -783,16 +791,19 @@ func (p *Parser) function(g *Graph, t const []byte) bool {
 		if !ok || !p.bind(g.AddParam(f, ty)) { return false }
 	}
 	p.next(t)
-	if !p.want(t, '>', "expected -> before the result type") { return false }
-	rt, okR := p.ty(g, t)
-	if !okR { return false }
-	g.SetResult(f, rt)
+	if p.isPunct('>') {
+		p.next(t)
+		rt, okR := p.ty(g, t)
+		if !okR { return false }
+		g.SetResult(f, rt)
+	}
 	if p.isWord(t, "effects") {
 		p.next(t)
 		e, okE := p.effects(t)
 		if !okE { return false }
 		g.SetEffects(f, e)
 	}
+	if outside { return true }
 	return p.want(t, '{', "expected { before the function body") && p.region(g, t, g.Body(f), MaxDepth*2)
 }
 

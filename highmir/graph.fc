@@ -11,6 +11,10 @@
 // Arithmetic names its overflow rule: `wrap` keeps the low bits, `trap` stops the program.
 // The integer types are in int.fc.
 //
+// An extern function has a contract and effects but no body: the target gives its code, see
+// the profiles in fcodegen. Its name is the name of the primitive, so it is a part of its
+// identity. A function can have no result; then its calls define no value.
+//
 // The builder never fails in the middle. It only reports full tables (Graph.Full); all other
 // mistakes are reported by Validate.
 package highmir pure
@@ -253,6 +257,7 @@ type Func struct {
 	ValCount   u32
 	Effects    u32 // see effect.fc
 	Stated     bool
+	Extern     bool
 }
 
 // Graph holds one module. Index 0 of every table except Funcs is reserved.
@@ -407,6 +412,16 @@ func (g *Graph) NewFunc(name const []byte) u32 {
 	for i := usize(0); i < len(name); i++ { g.Names[usize(g.NameLen)+i] = name[i] }
 	g.NameLen += u32(len(name))
 	g.Funcs[f].Body = g.newRegion(f)
+	return f
+}
+
+// NewExtern starts a primitive of the target. State its effects with SetEffects.
+func (g *Graph) NewExtern(name const []byte) u32 {
+	f := g.NewFunc(name)
+	if g.Full { return 0 }
+	g.Funcs[f].Body = 0
+	g.Funcs[f].Extern = true
+	g.Funcs[f].Stated = true
 	return f
 }
 

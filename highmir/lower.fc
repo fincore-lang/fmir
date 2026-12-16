@@ -19,7 +19,7 @@
 // Every check of the interpreter stays: nil, kind, bounds, size. Lower without a plan reports
 // such a node in lw.Error. Datalog nodes are not translated.
 //
-// Function `f` of the graph becomes FuncID `f` of the module.
+// Function `f` of the graph becomes FuncID `f` of the module. An extern function has no blocks.
 package highmir pure
 
 import (
@@ -71,6 +71,12 @@ func lowType(g const *Graph, ty u32) u32 {
 	if g.Erase(ty) == TBool { return ir.TyBool }
 	if g.KindOf(ty) == TKRef || g.KindOf(ty) == TKFn || isToken(g.KindOf(ty)) { return ir.TyI64 }
 	return lowInt(g.Erase(ty))
+}
+
+// lowResult is the result type of a function.
+func lowResult(g const *Graph, f u32) u32 {
+	if g.Funcs[f].Result == TNone { return ir.TyVoid }
+	return lowType(g, g.Funcs[f].Result)
 }
 
 func lowInt(ty u32) u32 {
@@ -506,6 +512,7 @@ func (lw *Lowering) call(g const *Graph, m *ir.Module, pl const *Plan, n const *
 			if lw.extra[i].node == id { _ = m.AddArg(lw.extra[i].low); more++ }
 		}
 	}
+	if n.Dst == 0 { return lw.emit(m, ir.Inst{Op: ir.OpCall, A: callee, B: start, C: n.ArgCount + more}, ir.TyVoid) }
 	return lw.emit(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: callee, B: start, C: n.ArgCount + more}, lowType(g, g.TypeOf(n.Dst)))
 }
 
@@ -726,12 +733,12 @@ func LowerPlanned(g const *Graph, pl const *Plan, m *ir.Module, lw *Lowering, na
 		for k := u32(0); k <= fn.ParamCount; k++ {
 			ty := fn.Result
 			if k < fn.ParamCount { ty = g.TypeOf(g.Param(f, k)) }
-			simple := isBoolOrInt(g.Erase(ty)) || isToken(g.KindOf(ty))
+			simple := ty == TNone || isBoolOrInt(g.Erase(ty)) || isToken(g.KindOf(ty))
 			if !simple && (!pl.Active || (g.KindOf(ty) != TKRef && g.KindOf(ty) != TKFn)) { lw.Error = "only integer and bool parameters and results have a translation without a plan"; return false }
 		}
 		for k := u32(0); k < fn.ParamCount; k++ { ptys[k] = lowType(g, g.TypeOf(g.Param(f, k))) }
 		for k := u32(0); k < hidden; k++ { ptys[fn.ParamCount+k] = ir.TyI64 }
-		if m.AddFunc(string(g.Name(f)), ptys[:fn.ParamCount+hidden], lowType(g, fn.Result)) != f { lw.Error = "Low-MIR function table is full"; return false }
+		if m.AddFunc(string(g.Name(f)), ptys[:fn.ParamCount+hidden], lowResult(g, f)) != f { lw.Error = "Low-MIR function table is full"; return false }
 		for k := u32(0); k < fn.ParamCount; k++ { lw.low[g.Param(f, k)] = m.FuncParamVal(f, k) }
 	}
 	if pl.Active {
@@ -753,6 +760,7 @@ func LowerPlanned(g const *Graph, pl const *Plan, m *ir.Module, lw *Lowering, na
 	if lw.Tasks.Used && !lw.prepareTasks(g, m) { return false }
 	for f := u32(0); f < g.FuncCount; f++ {
 		fn := g.Funcs[f]
+		if fn.Extern { continue } // the profile of the target adds the blocks
 		lw.fid = f
 		lw.token = 0
 		lw.extraN = 0

@@ -31,6 +31,7 @@ const (
 	ProofHeader = "fmir.proof.1\x00"
 
 	clauseEffects u8 = 1
+	externBody    u8 = 255 // in the place of the first operation; then the name of the primitive
 )
 
 // Blob is an output buffer. Full means that the object is too large; its bytes are not valid.
@@ -237,6 +238,7 @@ func (e *Encoder) Body(g const *Graph, f u32, specs const [][32]byte, b *Blob) {
 		b.u8(0) // the position is open: no implementation is fixed in the body
 		b.raw(specs[e.deps[i]][:])
 	}
+	if g.Funcs[f].Extern { b.u8(externBody); b.bytes(g.Name(f)); return }
 	e.region(g, b, g.Funcs[f].Body, MaxDepth)
 }
 
@@ -580,6 +582,14 @@ func (d *Decoder) Function(g *Graph, name const []byte, spec const []byte, body 
 	for k := u32(0); k < nd && d.ok; k++ {
 		if d.u8(body) != 0 { return false }
 		_ = d.id(body)
+	}
+	if d.pos < len(body) && body[d.pos] == externBody {
+		d.pos++
+		n := usize(d.u32(body))
+		if n != len(name) || n > len(body)-d.pos || !sameBytes(body[d.pos:d.pos+n], name) { return false }
+		g.Funcs[f].Extern = true
+		g.Funcs[f].Body = 0
+		return d.ok && d.pos+n == len(body) && !g.Full
 	}
 	_ = d.region(g, body, g.Body(f), targets, MaxDepth)
 	return d.ok && d.pos == len(body) && !g.Full

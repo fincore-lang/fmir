@@ -543,7 +543,7 @@ func (c *Check) region(g const *Graph, r u32, at place, depth u32) u8 decreases(
 			return endNone
 		}
 		op := n.Op
-		noDst := op == NDefer || op == NDispose || op == NPut || op == NWrite || op == NStore || op == NGlobalStore || op == NYield || op == NRet || op == NNext || op == NBreak
+		noDst := (op == NCall && n.Callee < g.FuncCount && g.Funcs[n.Callee].Result == TNone) || op == NDefer || op == NDispose || op == NPut || op == NWrite || op == NStore || op == NGlobalStore || op == NYield || op == NRet || op == NNext || op == NBreak
 		if op != NIf && op != NLoop && !hasBody(op) && noDst != (n.Dst == 0) { _ = c.fail(g, EStructure, 0, "result is missing or not allowed"); return endNone }
 		if op == NIf {
 			ty := g.TypeOf(n.Dst)
@@ -694,6 +694,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 		if op == NCall { return c.args(g, n, n.Callee, TNone) && c.dstIs(g, g.Erase(g.Funcs[n.Callee].Result)) }
 		ty := g.TypeOf(n.Dst)
 		fn := g.Funcs[n.Callee]
+		if fn.Result == TNone || fn.Extern { return c.fail(g, EType, 0, "a function without a result and a primitive of the target are no values") }
 		if g.KindOf(ty) != TKFn || !c.scalarType(g, ty) { return c.fail(g, EType, 0, "`func_ref` needs a function type") }
 		ok := g.Types[ty].Len == fn.ParamCount && g.Types[ty].Elem == g.Erase(fn.Result)
 		for k := u32(0); k < fn.ParamCount && ok; k++ { ok = g.Args[g.Types[ty].Pred+k] == g.Erase(g.TypeOf(g.Param(n.Callee, k))) }
@@ -771,7 +772,12 @@ func (c *Check) function(g const *Graph, f u32) bool {
 		if !c.scalarType(g, g.TypeOf(p)) { return false }
 		c.open(p)
 	}
-	if !c.scalarType(g, fn.Result) { return false }
+	if fn.Result != TNone && !c.scalarType(g, fn.Result) { return false }
+	if fn.Extern {
+		for k := u32(0); k < fn.ParamCount; k++ { if !isBoolOrInt(g.Erase(g.TypeOf(g.Param(f, k)))) { return c.fail(g, EType, g.Param(f, k), "a primitive of the target takes only integers and bool") } }
+		if fn.Result != TNone && !isBoolOrInt(g.Erase(fn.Result)) { return c.fail(g, EType, 0, "a primitive of the target gives an integer or bool") }
+		return fn.Body == 0
+	}
 	if c.region(g, fn.Body, place{}, MaxDepth) == endNone || !c.tasks(g, f) { return false }
 	c.node = 0
 	if more := g.effectsOf(f) & ^fn.Effects; more != 0 {

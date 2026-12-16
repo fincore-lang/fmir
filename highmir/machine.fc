@@ -157,7 +157,14 @@ func (w *Machine) call(g const *Graph, f u32, base u32, n const *Node, id u32, c
 	b, ok := w.enterCall(g, w.cur, callee, id)
 	if !ok { return false }
 	for k := u32(0); k < n.ArgCount; k++ { w.Mem.slots[b+k] = w.get(g, base, g.Args[n.ArgStart+k]) }
-	return w.checkParams(g, callee, b, id) && w.push(g, control{kind: ctlCall, node: id, f: callee, base: b, at: g.Regions[g.Funcs[callee].Body].First})
+	if !w.checkParams(g, callee, b, id) { return false }
+	if g.Funcs[callee].Extern {
+		v, fine := w.Mem.outside(g, callee, b)
+		w.tasks[w.cur].top -= g.Funcs[callee].ValCount
+		w.set(g, base, n.Dst, v)
+		return fine
+	}
+	return w.push(g, control{kind: ctlCall, node: id, f: callee, base: b, at: g.Regions[g.Funcs[callee].Body].First})
 }
 
 // begin starts a task.
@@ -467,6 +474,7 @@ func (w *Machine) step(g const *Graph) {
 // Run calls function `f` of a validated graph. Its parameters are numbers or bool, or nil.
 func (w *Machine) Run(g const *Graph, f u32, args const []u64, maxSteps u32) Outcome {
 	in := &w.Mem
+	in.Out.N = 0
 	in.memTop = 0
 	in.heapTop = 0
 	in.cellTop = 0

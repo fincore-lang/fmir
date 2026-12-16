@@ -357,7 +357,7 @@ func (lw *Lowering) cancelled(g const *Graph, m *ir.Module, f u32) {
 	b.fork(m, b.isZero(m, b.get(m, cur, 88, ir.TyI64)), on, gone)
 	lw.block = gone
 	lw.unwind(g, m, 0, true)
-	m.EmitRet(lw.block, m.EmitConstInt(lw.block, lowType(g, g.Funcs[f].Result), 0))
+	if g.Funcs[f].Result == TNone { m.EmitRet(lw.block, 0) } else { m.EmitRet(lw.block, m.EmitConstInt(lw.block, lowType(g, g.Funcs[f].Result), 0)) }
 	lw.block = on
 }
 
