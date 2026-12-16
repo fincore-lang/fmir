@@ -583,6 +583,9 @@ func (g *Graph) If(r u32, cond u32, ty u32) u32 {
 	return g.add(r, Node{Op: NIf, A: cond, Then: thenR, Else: elseR}, ty)
 }
 
+// NoResult: both branches leave, so the node gives no value.
+func (g *Graph) NoResult(node u32) { g.Nodes[node].Dst = 0 }
+
 func (g const *Graph) Then(node u32) u32 { return g.Nodes[node].Then }
 func (g const *Graph) Else(node u32) u32 { return g.Nodes[node].Else }
 func (g const *Graph) Result(node u32) u32 { return g.Nodes[node].Dst }

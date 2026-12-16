@@ -156,3 +156,13 @@ func (p const *Pred) Number() u64 {
 }
 
 func isNumber(op u8) bool { return op == PU8 || op == PWide || op == PNeg }
+
+// Number gives the pattern of a value that is the result of NConst.
+func (g const *Graph) Number(v u32) (u64, bool) { return g.indexOf(v) }
+
+// ConstU64 adds the number `v` with type `ty`. The result is 0 if the type cannot hold it for
+// every target.
+func (g *Graph) ConstU64(r u32, ty u32, v u64) u32 {
+	if v > Greatest(ty, 16) { return 0 }
+	return g.ConstInt(r, ty, v)
+}
