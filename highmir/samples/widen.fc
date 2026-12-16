@@ -1,0 +1,67 @@
+// The same programs with other integers (`highmir/samples/widen.fc`), stage A8.0.
+package samples pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+)
+
+func wordAt(t const []byte, at usize, w const []byte) bool {
+	if at+len(w) > len(t) { return false }
+	for k := usize(0); k < len(w); k++ { if t[at+k] != w[k] { return false } }
+	return true
+}
+
+func letter(c byte) bool { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' }
+
+// Widen writes `code` with integer type `ty` in the place of u8, also for the values of
+// tasks. A signed type gets the signed order. It returns false when the program needs u8: for
+// the bytes of a buffer, for numbers of tasks and for host operations. An array index must
+// be unsigned.
+func Widen(code const []byte, ty u32, out []byte) (usize, bool) {
+	name := const []byte(highmir.IntName(ty))
+	n := usize(0)
+	never := [9]string{"ref", "buf", "view", "region_buf", "live", "count", "host", "new_buf", "new_obj"}
+	inSusp := false
+	var put [64]byte
+	for at := usize(0); at < len(code); at++ {
+		first := at == 0 || !letter(code[at-1])
+		if first && (code[at] >= 'a' && code[at] <= 'z') {
+			for k := usize(0); k < 9; k++ {
+				w := const []byte(never[k])
+				if wordAt(code, at, w) && (at+len(w) == len(code) || !letter(code[at+len(w)])) { return 0, false }
+			}
+		}
+		if code[at] == '[' && highmir.IsSigned(ty) && at+1 < len(code) && !(code[at+1] >= 'A' && code[at+1] <= 'Z') { return 0, false } // not a list of effects
+		from := usize(0)
+		m := usize(0)
+		if first && wordAt(code, at, const []byte("u8")) {
+			for k := usize(0); k < len(name); k++ { put[m] = name[k]; m++ }
+			from = 2
+		} else if first && highmir.IsSigned(ty) && (wordAt(code, at, const []byte("ult")) || wordAt(code, at, const []byte("ule"))) {
+			put[0] = 's'
+			m = 1
+			from = 1
+		} else if first && wordAt(code, at, const []byte("susp(")) { inSusp = true } else if inSusp && code[at] == ')' {
+			m = types(&put, name, false)
+			inSusp = false
+		} else if first && wordAt(code, at, const []byte("as %")) { m = types(&put, name, true) }
+		if n+m+1 > len(out) { return 0, false }
+		for k := usize(0); k < m && k < 64; k++ { out[n] = put[k]; n++ }
+		if from == 0 { out[n] = code[at]; n++ } else { at += from - 1 }
+	}
+	return n, true
+}
+
+// types writes ", T -> T" of a right to suspend, or "(T -> T, T) " of a prompt.
+func types(put *[64]byte, name const []byte, prompt bool) usize {
+	m := usize(0)
+	parts := [4]string{", ", " -> ", "", ""}
+	if prompt { parts = [4]string{"(", " -> ", ", ", ") "} }
+	for p := usize(0); p < 4; p++ {
+		b := const []byte(parts[p])
+		for k := usize(0); k < len(b) && m < 64; k++ { put[m] = b[k]; m++ }
+		if p == 3 || (!prompt && p >= 1) && p != 1 { continue }
+		for k := usize(0); k < len(name) && m < 64; k++ { put[m] = name[k]; m++ }
+	}
+	return m
+}

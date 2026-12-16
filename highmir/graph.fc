@@ -8,7 +8,8 @@
 // the node that uses them. Arguments of a call were evaluated by earlier nodes, from left to
 // right. Predicates have no effects and evaluate both operands, left first.
 //
-// Arithmetic on u8 names its overflow rule: `wrap` is modulo 256, `trap` stops the program.
+// Arithmetic names its overflow rule: `wrap` keeps the low bits, `trap` stops the program.
+// The integer types are in int.fc.
 //
 // The builder never fails in the middle. It only reports full tables (Graph.Full); all other
 // mistakes are reported by Validate.
@@ -31,6 +32,15 @@ const (
 	TU8   u32 = 1
 	TBool u32 = 2
 	TRef  u32 = 3 // reference to an object, or nil
+	TI8   u32 = 4
+	TU16  u32 = 5
+	TI16  u32 = 6
+	TU32  u32 = 7
+	TI32  u32 = 8
+	TU64  u32 = 9
+	TI64  u32 = 10
+	TUsize u32 = 11
+	firstType u32 = 12 // of the types that a graph adds
 
 	TKNone    u8 = 0
 	TKU8      u8 = 1
@@ -45,17 +55,20 @@ const (
 	// different from every other token, so a value of one prompt has no type of another.
 	TKRegion  u8 = 8  // the right to use a region
 	TKBuf     u8 = 9  // buffer in region Pred; Len = 1: only for reading
-	TKPrompt  u8 = 10 // prompt in region Pred
-	TKSusp    u8 = 11 // the right to suspend the current task; region Pred
+	TKPrompt  u8 = 10 // prompt in region Pred; its tasks request Elem, get Len and end with Excl
+	TKSusp    u8 = 11 // the right to suspend the current task; region Pred, request Elem, get Len
 	TKStep    u8 = 12 // result of start or resume in prompt Pred; must be used once
 	TKCont    u8 = 13 // suspended task of prompt Pred; must be used once
 	TKQueue   u8 = 14 // queue of suspended tasks of prompt Pred
+	TKI8      u8 = 16 // the integer types in the order of their IDs, up to TKUsize
+	TKUsize   u8 = 23
+	tkSuspOf    u8 = 65 // only in canonical bytes: TKSusp with other types than u8
 	tkFnWithout u8 = 64 // only in canonical bytes: TKFn with excluded effects
 
 	// Predicate nodes
 	PSelf  u8 = 1 // the refined value
 	PValue u8 = 2 // a parameter or a value that is visible where the type is used (A = ValueID)
-	PU8    u8 = 3 // constant A
+	PU8    u8 = 3 // constant A of any integer type
 	PBool  u8 = 4 // constant A (0 or 1)
 	PUlt   u8 = 5
 	PUle   u8 = 6
@@ -64,6 +77,10 @@ const (
 	PAnd   u8 = 9
 	POr    u8 = 10
 	PNot   u8 = 11
+	PSlt   u8 = 12 // signed
+	PSle   u8 = 13
+	PWide  u8 = 14 // constant B:A, at least 2^32
+	PNeg   u8 = 15 // constant -(B:A), below 0
 
 	// Nodes
 	NConst  u8 = 1  // Dst = Imm
@@ -99,7 +116,7 @@ const (
 	NGlobalStore u8 = 27 // global cell Imm = A
 	NFuncRef     u8 = 28 // Dst = the function Callee
 	NCallInd     u8 = 29 // Dst = A(Args...)
-	NRem         u8 = 30 // Dst = A % B, unsigned; B == 0 traps
+	NRem         u8 = 30 // Dst = A % B; B == 0 traps
 
 	// Dst = loop with carried values. Args has ArgCount initial values and then the ArgCount
 	// carried values, which are defined at the start of Then. NNext starts the next
@@ -129,6 +146,18 @@ const (
 	NTake      u8 = 47 // Dst = first task of queue A; an empty queue traps
 	NCount     u8 = 48 // Dst = number of tasks in queue A
 	NHost      u8 = 49 // Dst = host operation Imm(A) with effect bit Mode
+
+	// Integers (stage A8.0), see int.fc
+	NSlt  u8 = 50 // Dst = A < B, signed
+	NSle  u8 = 51
+	NDiv  u8 = 52 // Dst = A / B; B == 0 traps
+	NBand u8 = 53
+	NBor  u8 = 54
+	NBxor u8 = 55
+	NBnot u8 = 56
+	NShl  u8 = 57 // Dst = A << B
+	NShr  u8 = 58 // Dst = A >> B with the sign of A for a signed type
+	NConv u8 = 59 // Dst = A as the type of Dst, overflow rule in Mode
 
 	MaxTasks     u32   = 255
 	MaxRules     usize = 1024
@@ -177,6 +206,7 @@ type Node struct {
 	B        u32
 	C        u32
 	Imm      u32
+	High     u32 // NConst: the upper half
 	Callee   u32
 	ArgStart u32
 	ArgCount u32
@@ -257,7 +287,8 @@ func (g *Graph) Reset() {
 	g.Types[TU8] = Type{Kind: TKU8}
 	g.Types[TBool] = Type{Kind: TKBool}
 	g.Types[TRef] = Type{Kind: TKRef}
-	g.TypeCount = 4
+	for t := TI8; t <= TUsize; t++ { g.Types[t] = Type{Kind: kindOfInt(t)} }
+	g.TypeCount = firstType
 	g.RuleCount = 0
 	g.AtomCount = 0
 	g.PredCount = 1
@@ -295,7 +326,7 @@ func (g *Graph) addType(t Type) u32 {
 }
 
 func (g *Graph) Array(elem u32, n u32) u32 {
-	for i := u32(4); i < g.TypeCount; i++ {
+	for i := firstType; i < g.TypeCount; i++ {
 		if g.Types[i].Kind == TKArray && g.Types[i].Elem == elem && g.Types[i].Len == n { return i }
 	}
 	return g.addType(Type{Kind: TKArray, Elem: elem, Len: n})
@@ -303,7 +334,7 @@ func (g *Graph) Array(elem u32, n u32) u32 {
 
 // Rel returns the type of relations with `arity` columns.
 func (g *Graph) Rel(arity u32) u32 {
-	for i := u32(4); i < g.TypeCount; i++ {
+	for i := firstType; i < g.TypeCount; i++ {
 		if g.Types[i].Kind == TKRel && g.Types[i].Len == arity { return i }
 	}
 	return g.addType(Type{Kind: TKRel, Len: arity})
@@ -331,7 +362,7 @@ func (g const *Graph) SameRep(a u32, b u32) bool {
 	y := g.Types[b]
 	if x.Kind != y.Kind || x.Len != y.Len { return false }
 	if x.Kind == TKRel { return true }
-	if x.Kind >= TKRegion { return x.Pred == y.Pred }
+	if isToken(x.Kind) { return x.Pred == y.Pred && x.Elem == y.Elem }
 	if x.Kind != TKFn || x.Elem != y.Elem { return false }
 	for i := u32(0); i < x.Len; i++ {
 		if g.Args[x.Pred+i] != g.Args[y.Pred+i] { return false }
@@ -445,7 +476,23 @@ func (g *Graph) value(node u32) u32 {
 	return g.Nodes[node].Dst
 }
 
-func (g *Graph) ConstU8(r u32, k u32) u32 { return g.value(g.add(r, Node{Op: NConst, Imm: k}, TU8)) }
+func (g *Graph) ConstU8(r u32, k u32) u32 { return g.ConstInt(r, TU8, u64(k)) }
+
+// ConstInt adds a constant; `v` is its pattern, see int.fc.
+func (g *Graph) ConstInt(r u32, ty u32, v u64) u32 { return g.value(g.add(r, Node{Op: NConst, Imm: u32(v), High: u32(v >> 32)}, ty)) }
+
+// PredInt is an integer constant in a predicate. `neg` gives the number -v.
+func (g *Graph) PredInt(v u64, neg bool) u32 {
+	if neg { return g.Pred(PNeg, u32(v), u32(v>>32)) }
+	if (v >> 32) != 0 { return g.Pred(PWide, u32(v), u32(v>>32)) }
+	return g.Pred(PU8, u32(v), 0)
+}
+
+// intOf is the type of an operation on `a`. Validate reports an operand of another kind.
+func (g const *Graph) intOf(a u32) u32 {
+	if ty := g.Erase(g.TypeOf(a)); IsInt(ty) { return ty }
+	return TU8
+}
 
 func (g *Graph) ConstBool(r u32, b bool) u32 {
 	var k u32 = 0
@@ -453,11 +500,17 @@ func (g *Graph) ConstBool(r u32, b bool) u32 {
 	return g.value(g.add(r, Node{Op: NConst, Imm: k}, TBool))
 }
 
-// Compare adds NUlt, NUle, NEq or NNe.
+// Compare adds NUlt, NUle, NSlt, NSle, NEq or NNe.
 func (g *Graph) Compare(r u32, op u8, a u32, b u32) u32 { return g.value(g.add(r, Node{Op: op, A: a, B: b}, TBool)) }
 
 // Arith adds NAdd, NSub or NMul with overflow rule ModeWrap or ModeTrap.
-func (g *Graph) Arith(r u32, op u8, mode u8, a u32, b u32) u32 { return g.value(g.add(r, Node{Op: op, Mode: mode, A: a, B: b}, TU8)) }
+func (g *Graph) Arith(r u32, op u8, mode u8, a u32, b u32) u32 { return g.value(g.add(r, Node{Op: op, Mode: mode, A: a, B: b}, g.intOf(a))) }
+
+// Bitwise adds NDiv, NRem, NBand, NBor, NBxor, NShl or NShr, and NBnot with b = 0.
+func (g *Graph) Bitwise(r u32, op u8, a u32, b u32) u32 { return g.value(g.add(r, Node{Op: op, A: a, B: b}, g.intOf(a))) }
+
+// Convert changes the integer type of `a`.
+func (g *Graph) Convert(r u32, mode u8, a u32, ty u32) u32 { return g.value(g.add(r, Node{Op: NConv, Mode: mode, A: a}, ty)) }
 
 // Logic adds NAnd, NOr, or NNot (with b = 0).
 func (g *Graph) Logic(r u32, op u8, a u32, b u32) u32 { return g.value(g.add(r, Node{Op: op, A: a, B: b}, TBool)) }
@@ -541,7 +594,7 @@ func (g *Graph) AddRule(atoms const []Atom) {
 	for i := usize(0); i < len(atoms); i++ { g.Atoms[g.AtomCount] = atoms[i]; g.AtomCount++ }
 }
 
-func (g *Graph) Rem(r u32, a u32, b u32) u32 { return g.value(g.add(r, Node{Op: NRem, A: a, B: b}, TU8)) }
+func (g *Graph) Rem(r u32, a u32, b u32) u32 { return g.Bitwise(r, NRem, a, b) }
 func (g *Graph) Nil(r u32) u32 { return g.value(g.add(r, Node{Op: NNil}, TRef)) }
 func (g *Graph) NewBuf(r u32, count u32, elemBytes u32) u32 { return g.value(g.add(r, Node{Op: NNewBuf, A: count, Imm: elemBytes}, TRef)) }
 func (g *Graph) NewObj(r u32, fields u32) u32 { return g.value(g.add(r, Node{Op: NNewObj, Imm: fields}, TRef)) }
@@ -569,11 +622,33 @@ func (g *Graph) CallIndirect(r u32, fn u32, args const []u32) u32 {
 
 // Of returns the type of `kind` for a token. `flag` is 1 for a buffer that is only read.
 func (g *Graph) Of(kind u8, token u32, flag u32) u32 {
-	for i := u32(4); i < g.TypeCount; i++ {
+	if kind == TKSusp { return g.SuspOf(token, TU8, TU8) }
+	if kind == TKPrompt { return g.PromptOf(token, TU8, TU8, TU8) }
+	for i := firstType; i < g.TypeCount; i++ {
 		if g.Types[i].Kind == kind && g.Types[i].Pred == token && g.Types[i].Len == flag { return i }
 	}
 	return g.addType(Type{Kind: kind, Pred: token, Len: flag})
 }
+
+// SuspOf is the right to suspend: the task gives a `req` and gets a `back`.
+func (g *Graph) SuspOf(region u32, req u32, back u32) u32 { return g.tasksOf(TKSusp, region, req, back, 0) }
+
+// PromptOf is the type of a prompt whose tasks have such a right and end with an `out`.
+func (g *Graph) PromptOf(region u32, req u32, back u32, out u32) u32 { return g.tasksOf(TKPrompt, region, req, back, out) }
+
+func (g *Graph) tasksOf(kind u8, region u32, req u32, back u32, out u32) u32 {
+	want := Type{Kind: kind, Pred: region, Elem: req, Len: back, Excl: out}
+	for i := firstType; i < g.TypeCount; i++ {
+		t := g.Types[i]
+		if t.Kind == kind && t.Pred == region && t.Elem == req && t.Len == back && t.Excl == out { return i }
+	}
+	return g.addType(want)
+}
+
+// promptOf returns the type of the prompt of a step, a task or a queue.
+func (g const *Graph) promptOf(v u32) Type { return g.Types[g.TypeOf(g.Types[g.TypeOf(v)].Pred)] }
+
+func (t const *Type) plainTasks() bool { return t.Elem == TU8 && t.Len == TU8 && (t.Kind == TKSusp || t.Excl == TU8) }
 
 // body adds node `n` with a region and a token of type `tokenTy`.
 func (g *Graph) body(r u32, n Node, ty u32, tokenTy u32) u32 {
@@ -590,7 +665,8 @@ func (g const *Graph) Token(node u32) u32 { return g.Nodes[node].Token }
 
 // Region opens a region around Then(node). Prompt does the same for a prompt.
 func (g *Graph) Region(r u32, ty u32) u32 { return g.body(r, Node{Op: NRegion}, ty, g.Of(TKRegion, 0, 0)) }
-func (g *Graph) Prompt(r u32, region u32, tasks u32, ty u32) u32 { return g.body(r, Node{Op: NPrompt, A: region, Imm: tasks}, ty, g.Of(TKPrompt, region, 0)) }
+func (g *Graph) Prompt(r u32, region u32, tasks u32, ty u32) u32 { return g.PromptWith(r, region, tasks, TU8, TU8, TU8, ty) }
+func (g *Graph) PromptWith(r u32, region u32, tasks u32, req u32, back u32, out u32, ty u32) u32 { return g.body(r, Node{Op: NPrompt, A: region, Imm: tasks}, ty, g.PromptOf(region, req, back, out)) }
 func (g *Graph) RegionBuf(r u32, region u32, bytes u32) u32 { return g.value(g.add(r, Node{Op: NRegionBuf, A: region, Imm: bytes}, g.Of(TKBuf, region, 0))) }
 func (g *Graph) Defer(r u32, region u32, callee u32, v u32) { _ = g.add(r, Node{Op: NDefer, A: region, Callee: callee, B: v}, TNone) }
 
@@ -599,17 +675,18 @@ func (g *Graph) Start(r u32, prompt u32, callee u32, args const []u32) u32 {
 	return g.value(g.add(r, Node{Op: NStart, A: prompt, Callee: callee, ArgStart: start, ArgCount: u32(len(args))}, g.Of(TKStep, prompt, 0)))
 }
 
-func (g *Graph) Suspend(r u32, right u32, req u32) u32 { return g.value(g.add(r, Node{Op: NSuspend, A: right, B: req}, TU8)) }
+func (g *Graph) Suspend(r u32, right u32, req u32) u32 { return g.value(g.add(r, Node{Op: NSuspend, A: right, B: req}, g.Types[g.TypeOf(right)].Len)) }
 
 // Case takes a step apart. Token(node) is the result of a finished task; Request and Task are
 // the values of the other region.
 func (g *Graph) Case(r u32, step u32, ty u32) u32 {
 	prompt := g.Types[g.TypeOf(step)].Pred
-	node := g.body(r, Node{Op: NCase, A: step}, ty, TU8)
+	how := g.promptOf(step)
+	node := g.body(r, Node{Op: NCase, A: step}, ty, how.Excl)
 	if node == 0 { return 0 }
 	f := g.Regions[r].Func
 	g.Nodes[node].Else = g.newRegion(f)
-	pair := [2]u32{g.newValue(f, TU8), g.newValue(f, g.Of(TKCont, prompt, 0))}
+	pair := [2]u32{g.newValue(f, how.Elem), g.newValue(f, g.Of(TKCont, prompt, 0))}
 	g.Nodes[node].ArgStart = g.withArgs(pair[:])
 	return node
 }

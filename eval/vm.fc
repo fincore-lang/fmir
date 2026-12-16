@@ -374,6 +374,18 @@ func (vm *VM) restoreTo(mark u32) {
 }
 
 // Run executes function `funcID` with integer `args` up to `maxSteps` fuel.
+// canonical extends the low bits of `v` to 64 bits by the sign of an integer type, like the
+// backends do. Values of other types do not change.
+func canonical(m const *ir.Module, ty u32, v i64) i64 {
+	if ty == ir.TyBool { return v & 0xFF }
+	if ty >= m.Types.TypeCount || m.Types.Types[ty].Kind != ir.TKInt { return v }
+	n := m.Types.Types[ty].A
+	if n == 0 || n >= 64 { return v }
+	s := u64(64 - n)
+	if m.Types.Types[ty].B == 1 { return (v << s) >> s }
+	return i64(u64(v<<s) >> s)
+}
+
 func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32) Result {
 	vm.Reset(m)
 	if funcID >= m.FuncCount {
@@ -465,6 +477,7 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			if ins.Aux == ir.BinShl { vm.Vals[ins.Dst] = a << u64(b&63) }
 			if ins.Aux == ir.BinLShr { vm.Vals[ins.Dst] = i64(u64(a) >> u64(b&63)) }
 			if ins.Aux == ir.BinAShr { vm.Vals[ins.Dst] = a >> u64(b&63) }
+			if ins.Dst != 0 { vm.Vals[ins.Dst] = canonical(m, ins.TypeID, vm.Vals[ins.Dst]) }
 			if ins.Aux == ir.BinFAdd { vm.FVal[ins.Dst] = fa + fb }
 			if ins.Aux == ir.BinFSub { vm.FVal[ins.Dst] = fa - fb }
 			if ins.Aux == ir.BinFMul { vm.FVal[ins.Dst] = fa * fb }
@@ -515,8 +528,13 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			} else if ins.Aux == ir.CastFPToSI {
 				vm.Vals[ins.Dst] = i64(vm.FVal[ins.A])
 			} else if ins.Aux == ir.CastTrunc {
-				sz := m.Types.SizeOf(ins.TypeID)
-				if sz == 1 { vm.Vals[ins.Dst] = vm.Vals[ins.A] & 0xFF } else if sz == 2 { vm.Vals[ins.Dst] = vm.Vals[ins.A] & 0xFFFF } else if sz == 4 { vm.Vals[ins.Dst] = vm.Vals[ins.A] & 0xFFFFFFFF } else { vm.Vals[ins.Dst] = vm.Vals[ins.A] }
+				vm.Vals[ins.Dst] = canonical(m, ins.TypeID, vm.Vals[ins.A])
+			} else if ins.Aux == ir.CastZExt || ins.Aux == ir.CastSExt {
+				// The width comes from the operand, the sign from the operation.
+				s := u64(64 - 8*m.Types.SizeOf(m.ValType[ins.A])) & 63
+				x := vm.Vals[ins.A] << s
+				if ins.Aux == ir.CastSExt { x = x >> s } else { x = i64(u64(x) >> s) }
+				vm.Vals[ins.Dst] = canonical(m, ins.TypeID, x)
 			} else {
 				vm.Vals[ins.Dst] = vm.Vals[ins.A]
 				vm.FVal[ins.Dst] = vm.FVal[ins.A]
@@ -628,7 +646,7 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			if sz == 0 { sz = 8 }
 			v, ok := vm.readU64(u32(vm.Vals[ins.A])+ins.B, sz)
 			if !ok { return Result{Trap: true, TrapCode: 1, Steps: step} }
-			vm.Vals[ins.Dst] = i64(v)
+			vm.Vals[ins.Dst] = canonical(m, ins.TypeID, i64(v))
 		} else if op == ir.OpStore {
 			sz := m.Types.SizeOf(ins.TypeID)
 			if sz == 0 { sz = 8 }

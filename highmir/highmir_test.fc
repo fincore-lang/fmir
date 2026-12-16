@@ -221,7 +221,7 @@ func TestRejectsBadPredicates(t *testing.T) {
 	rejects(t, "func @f(%0: {u8 | 8}) -> u8 {\n  ret %0\n}\n", highmir.EPredBool, "must have type bool")
 	rejects(t, "func @f(%0: u8) -> u8 {\n  %1: {u8 | %0} = refine %0\n  ret %1\n}\n", highmir.EPredBool, "@f: %1 = refine: the predicate")
 	rejects(t, "func @f(%0: {u8 | and(self, true)}) -> u8 {\n  ret %0\n}\n", highmir.EPredType, "need bool")
-	rejects(t, "func @f(%0: {bool | ult(self, 8)}) -> u8 {\n  %1: u8 = const 1\n  ret %1\n}\n", highmir.EPredType, "need u8")
+	rejects(t, "func @f(%0: {bool | ult(self, 8)}) -> u8 {\n  %1: u8 = const 1\n  ret %1\n}\n", highmir.EPredType, "compared with another type")
 	rejects(t, "func @f(%0: {u8 | eq(self, true)}) -> u8 {\n  ret %0\n}\n", highmir.EPredType, "two operands of one type")
 	rejects(t, "func @f(%0: {u8 | ult(self, 300)}) -> u8 {\n  ret %0\n}\n", highmir.EPredType, "does not fit in u8")
 
@@ -289,7 +289,7 @@ func TestParserReportsPositionAndReason(t *testing.T) {
 		"func @f(%0: u8) -> u8 {\n  %1: {[2]u8 | true} = refine %0\n  ret %0\n}\n",
 		"func @f(%0: u8) -> u8 {\n  ret %0\n",
 	}
-	why := [8]string{".wrap or .trap", "order of their definition", "bool constant is true or false", "not in the text", "expected a constant", "expected a predicate", "expected u8 or bool", "expected a value definition"}
+	why := [8]string{".wrap or .trap", "order of their definition", "bool constant is true or false", "not in the text", "expected a constant", "expected a predicate", "expected an integer type or bool", "expected a value definition"}
 	for i := usize(0); i < 8; i++ {
 		if highmir.Parse(const []byte(bad[i]), &g, &pa) { t.Error(bad[i]) }
 		if !has(pa.Message(), why[i]) { t.Error(why[i]) }

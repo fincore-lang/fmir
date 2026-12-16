@@ -22,6 +22,8 @@ type token struct {
 	kind u8
 	ch   byte // tkPunct: the character, '>' for ->
 	num  u32
+	wide u64 // tkNum: the whole number
+	neg  bool // tkNum: with a minus
 	a    usize // text range of a word or name
 	b    usize
 }
@@ -71,19 +73,25 @@ func (p *Parser) next(t const []byte) {
 		p.tok = token{kind: kind, a: start, b: p.pos}
 		return
 	}
-	if ch == '%' || (ch >= '0' && ch <= '9') {
+	minus := ch == '-' && p.pos+1 < len(t) && t[p.pos+1] >= '0' && t[p.pos+1] <= '9'
+	if ch == '%' || minus || (ch >= '0' && ch <= '9') {
 		kind := tkNum
+		if minus { p.pos++ }
 		if ch == '%' { kind = tkVal; p.pos++ }
 		first := p.pos
 		var wide u64 = 0
-		for p.pos < len(t) && t[p.pos] >= '0' && t[p.pos] <= '9' && wide <= 0xFFFFFFFF {
-			wide = wide*10 + u64(t[p.pos]-'0')
+		big := false
+		for p.pos < len(t) && t[p.pos] >= '0' && t[p.pos] <= '9' {
+			d := u64(t[p.pos] - '0')
+			if wide > (0xFFFFFFFFFFFFFFFF-d)/10 { big = true }
+			wide = wide*10 + d
 			p.pos++
 		}
-		n := u32(wide)
+		if kind == tkVal && wide > 0xFFFFFFFF { big = true }
+		if minus && (wide == 0 || wide > u64(1)<<63) { big = true }
 		// No empty number and no leading zero: each number has one spelling.
-		if p.pos == first || wide > 0xFFFFFFFF || (p.pos > first+1 && t[first] == '0') { kind = tkBad }
-		p.tok = token{kind: kind, num: n}
+		if p.pos == first || big || (p.pos > first+1 && t[first] == '0') { kind = tkBad }
+		p.tok = token{kind: kind, num: u32(wide), wide: wide, neg: minus}
 		return
 	}
 	p.pos++
@@ -132,15 +140,16 @@ func (p *Parser) pred(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 		return g.Pred(PValue, v, 0), true
 	}
 	if p.tok.kind == tkNum {
-		k := p.tok.num
+		k := p.tok.wide
+		neg := p.tok.neg
 		p.next(t)
-		return g.Pred(PU8, k, 0), true
+		return g.PredInt(k, neg), true
 	}
 	var op u8 = 0
 	if p.isWord(t, "self") { p.next(t); return g.Pred(PSelf, 0, 0), true }
 	if p.isWord(t, "true") { p.next(t); return g.Pred(PBool, 1, 0), true }
 	if p.isWord(t, "false") { p.next(t); return g.Pred(PBool, 0, 0), true }
-	for k := PUlt; k <= PNot; k++ {
+	for k := PUlt; k <= PSle; k++ {
 		if p.isWord(t, predOpName(k)) { op = k }
 	}
 	if op == 0 { return 0, p.fail("expected a predicate: self, a value, a constant or an operation") }
@@ -160,17 +169,18 @@ func (p *Parser) pred(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 }
 
 func (p *Parser) scalar(t const []byte) (u32, bool) {
-	if p.isWord(t, "u8") { p.next(t); return TU8, true }
+	for k := TU8; k <= TUsize; k++ {
+		if IsInt(k) && p.isWord(t, IntName(k)) { p.next(t); return k, true }
+	}
 	if p.isWord(t, "bool") { p.next(t); return TBool, true }
-	return TNone, p.fail("expected u8 or bool")
+	return TNone, p.fail("expected an integer type or bool")
 }
 
 func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
 	if p.isPunct('[') {
 		p.next(t)
-		if p.tok.kind != tkNum { return 0, p.fail("expected an array length") }
-		n := p.tok.num
-		p.next(t)
+		n, okN := p.number(t)
+		if !okN { return 0, false }
 		if !p.want(t, ']', "expected ] after the array length") { return 0, false }
 		e, ok := p.scalar(t)
 		if !ok { return 0, false }
@@ -225,8 +235,19 @@ func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
 			p.next(t)
 			if !p.want(t, '(', "expected ( before the region or the prompt") { return 0, false }
 			v, ok := p.value(t)
-			if !ok || !p.want(t, ')', "expected ) after the region or the prompt") { return 0, false }
-			return g.Of(k, v, flag), true
+			if !ok { return 0, false }
+			how := g.Of(k, v, flag)
+			if k == TKSusp && p.isPunct(',') {
+				p.next(t)
+				a, okA := p.scalar(t)
+				if !okA || !p.want(t, '>', "expected -> before the type of the answer") { return 0, false }
+				b, okB := p.scalar(t)
+				if !okB { return 0, false }
+				if a == TU8 && b == TU8 { return 0, p.fail("the types u8 -> u8 are not written") }
+				how = g.SuspOf(v, a, b)
+			}
+			if !p.want(t, ')', "expected ) after the region or the prompt") { return 0, false }
+			return how, true
 		}
 	}
 	return p.scalar(t)
@@ -256,7 +277,7 @@ func (p *Parser) plain(t const []byte) (u32, bool) {
 }
 
 func (p *Parser) number(t const []byte) (u32, bool) {
-	if p.tok.kind != tkNum { return 0, p.fail("expected a number") }
+	if p.tok.kind != tkNum || p.tok.neg || p.tok.wide > 0xFFFFFFFF { return 0, p.fail("expected a number below 2^32") }
 	n := p.tok.num
 	p.next(t)
 	return n, true
@@ -298,7 +319,7 @@ func (p *Parser) atom(t const []byte, inputs u32, a *Atom) bool {
 	if !p.want(t, '(', "expected ( after the relation") { return false }
 	for k := u32(0); k <= MaxArity; k++ {
 		if k == MaxArity { return p.fail("a relation has up to 4 columns") }
-		if v, ok := p.indexOf(t, 'v'); ok { a.Terms[k] = DTerm{Kind: DVar, Val: v} } else if p.tok.kind == tkNum { a.Terms[k] = DTerm{Kind: DNum, Val: p.tok.num} } else if p.isWord(t, "_") { a.Terms[k] = DTerm{Kind: DAny} } else { return p.fail("expected v0, v1, ..., a number or _") }
+		if v, ok := p.indexOf(t, 'v'); ok { a.Terms[k] = DTerm{Kind: DVar, Val: v} } else if p.tok.kind == tkNum && !p.tok.neg && p.tok.wide <= 65535 { a.Terms[k] = DTerm{Kind: DNum, Val: p.tok.num} } else if p.isWord(t, "_") { a.Terms[k] = DTerm{Kind: DAny} } else { return p.fail("expected v0, v1, ..., a number or _") }
 		p.next(t)
 		if !p.isPunct(',') { break }
 		p.next(t)
@@ -428,10 +449,22 @@ func (p *Parser) task(g *Graph, t const []byte, r u32, op u8, ty u32, depth u32)
 		if op == NRegion { tokenTy = g.Of(TKRegion, 0, 0) }
 		if op == NPrompt {
 			tokenTy = g.Of(TKPrompt, n.A, 0)
+			if p.isPunct('(') {
+				p.next(t)
+				a, okA := p.scalar(t)
+				if !okA || !p.want(t, '>', "expected -> before the type of the answer") { return false }
+				b, okB := p.scalar(t)
+				if !okB || !p.want(t, ',', "expected , before the result of a task") { return false }
+				c, okC := p.scalar(t)
+				if !okC || !p.want(t, ')', "expected ) after the types of the tasks") { return false }
+				if a == TU8 && b == TU8 && c == TU8 { return p.fail("the types u8 -> u8, u8 are not written") }
+				tokenTy = g.PromptOf(n.A, a, b, c)
+			}
 			if !p.isWord(t, "as") { return p.fail("expected as before the name of the prompt") }
 			p.next(t)
 		}
 		if op == NCase {
+			tokenTy = g.promptOf(n.A).Excl
 			if !p.isWord(t, "done") { return p.fail("expected done") }
 			p.next(t)
 		}
@@ -450,7 +483,7 @@ func (p *Parser) task(g *Graph, t const []byte, r u32, op u8, ty u32, depth u32)
 		if !p.fresh(t) { return false }
 		f := g.Regions[r].Func
 		var pair [2]u32
-		pair[0] = g.newValue(f, TU8)
+		pair[0] = g.newValue(f, g.promptOf(n.A).Elem)
 		if !p.bind(pair[0]) || !p.want(t, ',', "expected , before the task") || !p.fresh(t) { return false }
 		pair[1] = g.newValue(f, g.Of(TKCont, g.Types[g.TypeOf(n.A)].Pred, 0))
 		if !p.bind(pair[1]) { return false }
@@ -590,8 +623,15 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 	if p.isWord(t, "const") {
 		p.next(t)
 		n.Op = NConst
-		if p.isWord(t, "true") { n.Imm = 1 } else if p.isWord(t, "false") { n.Imm = 0 } else if p.tok.kind == tkNum { n.Imm = p.tok.num } else { return p.fail("expected a constant") }
-		if (p.tok.kind == tkNum) != (ty == TU8) { return p.fail("a u8 constant is a number, a bool constant is true or false") }
+		if p.isWord(t, "true") { n.Imm = 1 } else if p.isWord(t, "false") { n.Imm = 0 } else if p.tok.kind == tkNum {
+			x := p.tok.wide
+			if p.tok.neg { x = 0 - x }
+			// Validate reports a number outside the type; here only the sign of the text is lost.
+			if IsInt(ty) && p.tok.neg != (IsSigned(ty) && (x>>63) != 0) { return p.fail("constant does not fit in its type") }
+			n.Imm = u32(x)
+			n.High = u32(x >> 32)
+		} else { return p.fail("expected a constant") }
+		if (p.tok.kind == tkNum) != IsInt(ty) { return p.fail("an integer constant is a number, a bool constant is true or false") }
 		p.next(t)
 	} else if p.isWord(t, "alloc") {
 		p.next(t)
@@ -631,9 +671,12 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		k, okV := p.values(t, vs[:], ')')
 		if !okV { return false }
 		n = Node{Op: NCallInd, A: a, ArgStart: g.withArgs(vs[:k]), ArgCount: u32(k)}
-	} else if p.isWord(t, "refine") || p.isWord(t, "not") {
+	} else if p.isWord(t, "refine") || p.isWord(t, "not") || p.isWord(t, "bit_not") || p.isWord(t, "convert.wrap") || p.isWord(t, "convert.trap") {
 		n.Op = NNot
 		if p.isWord(t, "refine") { n.Op = NRefine }
+		if p.isWord(t, "bit_not") { n.Op = NBnot }
+		if p.isWord(t, "convert.wrap") { n.Op = NConv; n.Mode = ModeWrap }
+		if p.isWord(t, "convert.trap") { n.Op = NConv; n.Mode = ModeTrap }
 		p.next(t)
 		a, ok := p.value(t)
 		if !ok { return false }
@@ -683,6 +726,7 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 			if k >= NAdd && k <= NMul { continue }
 			if p.isWord(t, OpName(k)) { n.Op = k }
 		}
+		for k := NSlt; k <= NShr; k++ { if k != NBnot && p.isWord(t, OpName(k)) { n.Op = k } }
 		if p.isWord(t, "rem") { n.Op = NRem }
 		if p.isWord(t, "slice") { n.Op = NSlice }
 		if p.isWord(t, "add.wrap") { n.Op = NAdd; n.Mode = ModeWrap }

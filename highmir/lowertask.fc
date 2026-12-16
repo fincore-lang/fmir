@@ -70,9 +70,9 @@ type taskWork struct {
 }
 
 func (lw *Lowering) usesTasks(g const *Graph) bool {
-	for i := u32(1); i < g.NodeCount; i++ { if g.Nodes[i].Op >= NRegion { return true } }
+	for i := u32(1); i < g.NodeCount; i++ { if isTask(g.Nodes[i].Op) { return true } }
 	for f := u32(0); f < g.FuncCount; f++ {
-		for k := u32(0); k < g.Funcs[f].ParamCount; k++ { if g.KindOf(g.TypeOf(g.Param(f, k))) >= TKRegion { return true } }
+		for k := u32(0); k < g.Funcs[f].ParamCount; k++ { if isToken(g.KindOf(g.TypeOf(g.Param(f, k)))) { return true } }
 	}
 	return false
 }
@@ -164,13 +164,17 @@ func emitBody(g const *Graph, m *ir.Module, f u32) u32 {
 		if k < 2 { args[k] = b.num(m, 0); continue }
 		x := b.get(m, t, 120+(k-2)*8, ir.TyI64)
 		ty := lowType(g, g.TypeOf(g.Param(f, k)))
-		if ty != ir.TyI64 { x = b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, A: x}, ty) }
+		if ty != ir.TyI64 {
+			how := ir.CastTrunc
+			if m.Types.SizeOf(ty) == 8 { how = ir.CastBitcast }
+			x = b.op(m, ir.Inst{Op: ir.OpCast, Aux: how, A: x}, ty)
+		}
 		args[k] = x
 	}
 	start := m.ArgCount
 	for k := u32(0); k < n && k < 64; k++ { _ = m.AddArg(args[k]) }
-	r := b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: f, B: start, C: n}, ir.TyU8)
-	b.set(m, t, 80, ir.TyI64, b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, A: r}, ir.TyI64))
+	r := b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: f, B: start, C: n}, lowType(g, g.Funcs[f].Result))
+	b.set(m, t, 80, ir.TyI64, b.word(m, r, g.Erase(g.Funcs[f].Result)))
 	b.done(m)
 	return e
 }
@@ -335,8 +339,9 @@ func (lw *Lowering) unwind(g const *Graph, m *ir.Module, mark u32, cancel bool) 
 			b.block = run
 			b.set(m, d.flag, 0, ir.TyI64, b.num(m, 0))
 			start := m.ArgCount
-			_ = m.AddArg(b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, A: b.get(m, d.flag, 8, ir.TyI64)}, ir.TyU8))
-			_ = b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: g.Nodes[d.node].Callee, B: start, C: 1}, ir.TyU8)
+			h := g.Nodes[d.node].Callee
+			_ = m.AddArg(b.value(m, b.get(m, d.flag, 8, ir.TyI64), g.Erase(g.TypeOf(g.Param(h, 0)))))
+			_ = b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: h, B: start, C: 1}, lowType(g, g.Funcs[h].Result))
 			b.jump(m, skip)
 			lw.block = skip
 		}
@@ -361,6 +366,23 @@ func canSuspend(g const *Graph, f u32) bool {
 	return false
 }
 
+// word keeps a number or a truth value in 64 bits, and value gets it back.
+func (b *build) word(m *ir.Module, v u32, ty u32) u32 {
+	if ty == TI64 { return v }
+	how := ir.CastZExt
+	if Bits(ty) == 64 { how = ir.CastBitcast } else if IsSigned(ty) { how = ir.CastSExt }
+	return b.op(m, ir.Inst{Op: ir.OpCast, Aux: how, A: v}, ir.TyI64)
+}
+
+func (b *build) value(m *ir.Module, v u32, ty u32) u32 {
+	if ty == TI64 { return v }
+	how := ir.CastTrunc
+	if Bits(ty) == 64 { how = ir.CastBitcast }
+	low := lowInt(ty)
+	if ty == TBool { low = ir.TyBool }
+	return b.op(m, ir.Inst{Op: ir.OpCast, Aux: how, A: v}, low)
+}
+
 func (lw *Lowering) byte(m *ir.Module, x u32) u32 { return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, A: x}, ir.TyU8) }
 
 // inlineBody translates region, prompt and case. `ends` is true when nothing comes after it.
@@ -380,13 +402,13 @@ func (lw *Lowering) inlineBody(g const *Graph, m *ir.Module, pl const *Plan, f u
 		b.fork(m, b.isZero(m, b.get(m, s, 24, ir.TyI64)), done, waits)
 		lw.block = done
 		b = lw.at(m)
-		lw.low[n.Token] = lw.byte(m, b.get(m, s, 80, ir.TyI64))
+		lw.low[n.Token] = b.value(m, b.get(m, s, 80, ir.TyI64), g.TypeOf(n.Token))
 		b.call(m, w.fnFinish, s)
 		if !lw.region(g, m, pl, f, n.Then, n.Dst, level, depth-1) { return 0, false, false }
 		if x { lw.jump(m, join) }
 		lw.block = waits
 		b = lw.at(m)
-		lw.low[g.Args[n.ArgStart]] = lw.byte(m, b.get(m, s, 32, ir.TyI64))
+		lw.low[g.Args[n.ArgStart]] = b.value(m, b.get(m, s, 32, ir.TyI64), g.TypeOf(g.Args[n.ArgStart]))
 		lw.low[g.Args[n.ArgStart+1]] = s
 		if !lw.region(g, m, pl, f, n.Else, n.Dst, level, depth-1) { return 0, false, false }
 		if y { lw.jump(m, join) }
@@ -432,7 +454,7 @@ func (lw *Lowering) taskNode(g const *Graph, m *ir.Module, f u32, n const *Node,
 	if op == NDefer {
 		for k := u32(0); k < w.deferN; k++ {
 			if w.defers[k].node != id { continue }
-			b.set(m, w.defers[k].flag, 8, ir.TyI64, lw.widen(m, lw.low[n.B]))
+			b.set(m, w.defers[k].flag, 8, ir.TyI64, b.word(m, lw.low[n.B], g.Erase(g.TypeOf(n.B))))
 			b.set(m, w.defers[k].flag, 0, ir.TyI64, b.num(m, 1))
 		}
 		return 0, true
@@ -447,7 +469,7 @@ func (lw *Lowering) taskNode(g const *Graph, m *ir.Module, f u32, n const *Node,
 		for k := u32(0); k < n.ArgCount; k++ {
 			v := g.Args[n.ArgStart+k]
 			x := lw.low[v]
-			if lowType(g, g.TypeOf(v)) != ir.TyI64 { x = lw.widen(m, x) }
+			if ty := g.Erase(g.TypeOf(v)); IsInt(ty) { x = lw.wide(m, x, ty) } else if ty == TBool { x = lw.widen(m, x) }
 			b.set(m, t, 120+k*8, ir.TyI64, x)
 		}
 		fn := b.op(m, ir.Inst{Op: ir.OpFuncAddr, A: w.Entry[n.Callee] - 1}, ir.TyRawPtr)
@@ -459,14 +481,15 @@ func (lw *Lowering) taskNode(g const *Graph, m *ir.Module, f u32, n const *Node,
 		return t, true
 	}
 	if op == NResume {
-		_ = b.op(m, ir.Inst{Op: ir.OpContResume, Aux: 1, A: lw.low[n.B], B: lw.widen(m, lw.low[n.C])}, ir.TyI64)
+		_ = b.op(m, ir.Inst{Op: ir.OpContResume, Aux: 1, A: lw.low[n.B], B: b.word(m, lw.low[n.C], g.Erase(g.TypeOf(n.C)))}, ir.TyI64)
 		return lw.low[n.B], true
 	}
 	if op == NDispose { b.call(m, w.fnDispose, lw.low[n.B]); return 0, true }
 	if op == NSuspend {
-		r := b.op(m, ir.Inst{Op: ir.OpContYield, Aux: 1, A: b.num(m, 1), B: lw.widen(m, lw.low[n.B]), C: b.num(m, 0)}, ir.TyI64)
+		r := b.op(m, ir.Inst{Op: ir.OpContYield, Aux: 1, A: b.num(m, 1), B: b.word(m, lw.low[n.B], g.Erase(g.TypeOf(n.B))), C: b.num(m, 0)}, ir.TyI64)
 		lw.cancelled(g, m, f)
-		return lw.byte(m, r), true
+		b = lw.at(m)
+		return b.value(m, r, g.TypeOf(n.Dst)), true
 	}
 	if op == NLive { return lw.byte(m, b.get(m, a, 0, ir.TyI64)), true }
 	if op == NCount { return lw.byte(m, b.get(m, a, 8, ir.TyI64)), true }

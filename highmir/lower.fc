@@ -2,7 +2,9 @@
 //
 // The result is a normal ir.Module in strict SSA form (ir.ValidateModuleStrict):
 //   if with a result  -> OpAlloca slot before the branch, OpStore in each branch, OpLoad after
-//   u8 arithmetic     -> 64-bit arithmetic, then a range check (trap) or OpCast/CastTrunc
+//   arithmetic        -> 64-bit arithmetic, then a range check (trap) or OpCast/CastTrunc.
+//                        With 64 bits the check is a condition on the operands or a division.
+//   array element     -> OpIndexAddr with the size of the element
 //   refined types     -> the predicate as Low-MIR code and OpAssert at the same transitions
 //   loop              -> a slot for each carried value, a header block and an exit block
 //   local array       -> OpAlloca and OpZeroInit; OpAssert/AssertBounds before each access
@@ -67,7 +69,19 @@ type frameSlot struct {
 
 func lowType(g const *Graph, ty u32) u32 {
 	if g.Erase(ty) == TBool { return ir.TyBool }
-	if g.KindOf(ty) == TKRef || g.KindOf(ty) == TKFn || g.KindOf(ty) >= TKRegion { return ir.TyI64 }
+	if g.KindOf(ty) == TKRef || g.KindOf(ty) == TKFn || isToken(g.KindOf(ty)) { return ir.TyI64 }
+	return lowInt(g.Erase(ty))
+}
+
+func lowInt(ty u32) u32 {
+	if ty == TI8 { return ir.TyI8 }
+	if ty == TU16 { return ir.TyU16 }
+	if ty == TI16 { return ir.TyI16 }
+	if ty == TU32 { return ir.TyU32 }
+	if ty == TI32 { return ir.TyI32 }
+	if ty == TU64 { return ir.TyU64 }
+	if ty == TI64 { return ir.TyI64 }
+	if ty == TUsize { return ir.TyU64 }
 	return ir.TyU8
 }
 
@@ -88,16 +102,22 @@ func (lw *Lowering) cmp(m *ir.Module, op u8, a u32, b u32) u32 {
 	return m.EmitCmp(lw.block, op, a, b)
 }
 
-func (lw *Lowering) pred(g const *Graph, m *ir.Module, p u32, self u32, depth u32) u32 decreases(depth) {
+func (lw *Lowering) pred(g const *Graph, m *ir.Module, p u32, self u32, base u32, depth u32) u32 decreases(depth) {
 	if depth == 0 || p == 0 { return 0 }
 	n := g.Preds[p]
 	if n.Op == PSelf { return self }
 	if n.Op == PValue { return lw.low[n.A] }
-	if n.Op == PU8 { return m.EmitConstInt(lw.block, ir.TyU8, i64(n.A)) }
+	if isNumber(n.Op) { return m.EmitConstInt(lw.block, lowInt(base), i64(n.Number())) }
 	if n.Op == PBool { return m.EmitConstInt(lw.block, ir.TyBool, i64(n.A)) }
-	a := lw.pred(g, m, n.A, self, depth-1)
+	// A number has the type of the other side.
+	if n.Op != PNot && n.Op != PAnd && n.Op != POr {
+		if x := g.predInt(n.A, base); x != TNone { base = x } else if y := g.predInt(n.B, base); y != TNone { base = y } else { base = TU64 }
+	}
+	a := lw.pred(g, m, n.A, self, base, depth-1)
 	if n.Op == PNot { return lw.emit(m, ir.Inst{Op: ir.OpUnary, Aux: ir.UnNot, A: a}, ir.TyBool) }
-	b := lw.pred(g, m, n.B, self, depth-1)
+	b := lw.pred(g, m, n.B, self, base, depth-1)
+	if n.Op == PSlt { return lw.cmp(m, ir.CmpSLt, a, b) }
+	if n.Op == PSle { return lw.cmp(m, ir.CmpSLe, a, b) }
 	if n.Op == PUlt { return lw.cmp(m, ir.CmpULt, a, b) }
 	if n.Op == PUle { return lw.cmp(m, ir.CmpULe, a, b) }
 	if n.Op == PEq { return lw.cmp(m, ir.CmpEq, a, b) }
@@ -106,21 +126,138 @@ func (lw *Lowering) pred(g const *Graph, m *ir.Module, p u32, self u32, depth u3
 	return m.EmitBin(lw.block, ir.BinOr, ir.TyBool, a, b)
 }
 
+// predInt returns the integer type of predicate operand `p`, or TNone for a number. `self`
+// has the type `base` at the top of a predicate.
+func (g const *Graph) predInt(p u32, self u32) u32 {
+	n := g.Preds[p]
+	if n.Op == PSelf { return self }
+	if n.Op == PValue { return g.Erase(g.TypeOf(n.A)) }
+	return TNone
+}
+
 // enter emits the check that low value `v` satisfies type `ty`.
 func (lw *Lowering) enter(g const *Graph, m *ir.Module, ty u32, v u32, why string) {
 	if g.KindOf(ty) != TKRefined { return }
-	lw.assertTrue(m, lw.pred(g, m, g.Types[ty].Pred, v, MaxDepth), ir.AssertUser, why)
+	lw.assertTrue(m, lw.pred(g, m, g.Types[ty].Pred, v, g.Types[ty].Elem, MaxDepth), ir.AssertUser, why)
 }
 
 func (lw *Lowering) widen(m *ir.Module, v u32) u32 {
 	return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, A: v}, ir.TyI64)
 }
 
+// wide gives an integer as i64, with its sign.
+func (lw *Lowering) wide(m *ir.Module, v u32, ty u32) u32 {
+	if Bits(ty) == 64 {
+		if ty == TI64 { return v }
+		return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastBitcast, A: v}, ir.TyI64)
+	}
+	if IsSigned(ty) { return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastSExt, A: v}, ir.TyI64) }
+	return lw.widen(m, v)
+}
+
+// narrow gives the low bits of an i64 as type `ty`.
+func (lw *Lowering) narrow(m *ir.Module, v u32, ty u32) u32 {
+	if ty == TI64 { return v }
+	how := ir.CastTrunc
+	if Bits(ty) == 64 { how = ir.CastBitcast }
+	return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: how, A: v}, lowInt(ty))
+}
+
+func (lw *Lowering) bin(m *ir.Module, op u8, a u32, b u32) u32 { return m.EmitBin(lw.block, op, ir.TyI64, a, b) }
+
+// choose is c ? a : b for numbers of 64 bits. It uses a mask, because the check of the
+// translation in fcodegen/tval has rules for each of these instructions.
+func (lw *Lowering) choose(m *ir.Module, c u32, a u32, b u32) u32 {
+	mask := lw.bin(m, ir.BinSub, lw.num(m, 0), lw.widen(m, c))
+	return lw.bin(m, ir.BinXor, b, lw.bin(m, ir.BinAnd, lw.bin(m, ir.BinXor, a, b), mask))
+}
+
+func (lw *Lowering) both(m *ir.Module, op u8, a u32, b u32) u32 { return m.EmitBin(lw.block, op, ir.TyBool, a, b) }
+
+// divide emits a division whose divisor was checked. The machine stops at MIN / -1, so the
+// divisor -1 is replaced by 1 and the quotient changes its sign.
+func (lw *Lowering) divide(m *ir.Module, a u32, b u32, signed bool) u32 {
+	if !signed { return lw.bin(m, ir.BinUDiv, a, b) }
+	minus := lw.cmp(m, ir.CmpEq, b, lw.num(m, -1))
+	q := lw.bin(m, ir.BinSDiv, a, lw.choose(m, minus, lw.num(m, 1), b))
+	return lw.choose(m, minus, lw.bin(m, ir.BinSub, lw.num(m, 0), q), q)
+}
+
+// fits64 is the condition that the exact result fits in 64 bits. `r` has its low bits.
+func (lw *Lowering) fits64(m *ir.Module, op u8, signed bool, a u32, b u32, r u32) u32 {
+	zero := lw.num(m, 0)
+	if op == NAdd && !signed { return lw.cmp(m, ir.CmpULe, a, r) }
+	if op == NSub && !signed { return lw.cmp(m, ir.CmpULe, b, a) }
+	if op == NAdd { return lw.cmp(m, ir.CmpSLe, zero, lw.bin(m, ir.BinAnd, lw.bin(m, ir.BinXor, a, r), lw.bin(m, ir.BinXor, b, r))) }
+	if op == NSub { return lw.cmp(m, ir.CmpSLe, zero, lw.bin(m, ir.BinAnd, lw.bin(m, ir.BinXor, a, b), lw.bin(m, ir.BinXor, a, r))) }
+	// a == 0, or r / a == b; for signed numbers -1 * MIN needs its own condition.
+	none := lw.cmp(m, ir.CmpEq, a, zero)
+	d := lw.choose(m, none, lw.num(m, 1), a)
+	ok := lw.both(m, ir.BinOr, none, lw.cmp(m, ir.CmpEq, lw.divide(m, r, d, signed), b))
+	if !signed { return ok }
+	least := lw.num(m, i64(Least(TI64)))
+	bad := lw.both(m, ir.BinAnd, lw.cmp(m, ir.CmpEq, a, lw.num(m, -1)), lw.cmp(m, ir.CmpEq, b, least))
+	return lw.both(m, ir.BinAnd, ok, lw.emit(m, ir.Inst{Op: ir.OpUnary, Aux: ir.UnNot, A: bad}, ir.TyBool))
+}
+
+// integer translates the operations of int.fc.
+func (lw *Lowering) integer(g const *Graph, m *ir.Module, n const *Node) u32 {
+	op := n.Op
+	ty := g.TypeOf(n.Dst)
+	from := g.Erase(g.TypeOf(n.A))
+	signed := IsSigned(ty)
+	a := lw.wide(m, lw.low[n.A], from)
+	if op == NConv {
+		v := lw.narrow(m, a, ty)
+		if n.Mode == ModeTrap {
+			ok := lw.cmp(m, ir.CmpEq, lw.wide(m, v, ty), a)
+			if (Bits(ty) == 64 || Bits(from) == 64) && signed != IsSigned(from) { ok = lw.both(m, ir.BinAnd, ok, lw.cmp(m, ir.CmpSLe, lw.num(m, 0), a)) }
+			lw.assertTrue(m, ok, ir.AssertNoOverflow, "the converted value changes")
+		}
+		return v
+	}
+	if op == NBnot { return lw.narrow(m, lw.bin(m, ir.BinXor, a, lw.num(m, -1)), ty) }
+	b := lw.wide(m, lw.low[n.B], g.Erase(g.TypeOf(n.B)))
+	if op == NShl || op == NShr {
+		// The number of places can be large, the machine looks only at its low bits.
+		small := lw.cmp(m, ir.CmpULt, b, lw.num(m, 64))
+		how := ir.BinShl
+		rest := lw.num(m, 0)
+		if op == NShr {
+			how = ir.BinLShr
+			if signed { how = ir.BinAShr; rest = lw.bin(m, ir.BinAShr, a, lw.num(m, 63)) }
+		}
+		x := lw.bin(m, how, a, lw.bin(m, ir.BinAnd, b, lw.num(m, 63)))
+		return lw.narrow(m, lw.choose(m, small, x, rest), ty)
+	}
+	if op == NBand { return lw.narrow(m, lw.bin(m, ir.BinAnd, a, b), ty) }
+	if op == NBor { return lw.narrow(m, lw.bin(m, ir.BinOr, a, b), ty) }
+	if op == NBxor { return lw.narrow(m, lw.bin(m, ir.BinXor, a, b), ty) }
+	if op == NDiv || op == NRem {
+		lw.assertTrue(m, lw.cmp(m, ir.CmpNe, b, lw.num(m, 0)), ir.AssertDivZero, "division by zero")
+		if op == NDiv { return lw.narrow(m, lw.divide(m, a, b, signed), ty) }
+		if !signed { return lw.narrow(m, lw.bin(m, ir.BinURem, a, b), ty) }
+		return lw.narrow(m, lw.bin(m, ir.BinSub, a, lw.bin(m, ir.BinMul, lw.divide(m, a, b, true), b)), ty)
+	}
+	how := ir.BinAdd
+	if op == NSub { how = ir.BinSub } else if op == NMul { how = ir.BinMul }
+	r := lw.bin(m, how, a, b)
+	if n.Mode == ModeTrap {
+		var ok u32 = 0
+		if Bits(ty) == 64 { ok = lw.fits64(m, op, signed, a, b, r) } else if signed { ok = lw.cmp(m, ir.CmpEq, lw.wide(m, lw.narrow(m, r, ty), ty), r) } else {
+			// A negative difference is a large unsigned number, so one comparison is enough.
+			ok = lw.cmp(m, ir.CmpULe, r, lw.num(m, i64(Greatest(ty))))
+		}
+		lw.assertTrue(m, ok, ir.AssertNoOverflow, "integer overflow")
+	}
+	return lw.narrow(m, r, ty)
+}
+
 func (lw *Lowering) elemAddr(g const *Graph, m *ir.Module, n const *Node) u32 {
-	idx := lw.widen(m, lw.low[n.B])
+	idx := lw.wide(m, lw.low[n.B], g.Erase(g.TypeOf(n.B)))
 	ln := m.EmitConstInt(lw.block, ir.TyI64, i64(g.Types[g.TypeOf(n.A)].Len))
 	lw.assertTrue(m, lw.cmp(m, ir.CmpULt, idx, ln), ir.AssertBounds, "array index out of bounds")
-	return lw.emit(m, ir.Inst{Op: ir.OpIndexAddr, A: lw.low[n.A], B: idx, C: 1}, ir.TyRawPtr)
+	return lw.emit(m, ir.Inst{Op: ir.OpIndexAddr, A: lw.low[n.A], B: idx, C: SizeOf(g.Types[g.TypeOf(n.A)].Elem)}, ir.TyRawPtr)
 }
 
 func (lw *Lowering) newSlot(g const *Graph, m *ir.Module, v u32) {
@@ -184,7 +321,7 @@ func (lw *Lowering) slots(g const *Graph, m *ir.Module, pl const *Plan, r u32, d
 			lw.Tasks.loop = id
 			if !lw.slots(g, m, pl, n.Then, depth-1) { return false }
 			lw.Tasks.loop = outer
-		} else if n.Op >= NRegion {
+		} else if isTask(n.Op) {
 			if !lw.taskSlots(g, m, &n, id) { return false }
 			if hasBody(n.Op) && !lw.slots(g, m, pl, n.Then, depth-1) { return false }
 			if n.Op == NCase && !lw.slots(g, m, pl, n.Else, depth-1) { return false }
@@ -196,7 +333,7 @@ func (lw *Lowering) slots(g const *Graph, m *ir.Module, pl const *Plan, r u32, d
 			site := m.AddAllocSite(lw.fid, ty, arr.Len)
 			if site == 0 || ty == ir.TyInvalid { lw.Error = "Low-MIR allocation or type table is full"; return false }
 			lw.slot[n.Dst] = lw.emit(m, ir.Inst{Op: ir.OpAlloca, TypeID: ty, A: site}, m.Types.InternPtr(ty, ir.AddrStack, true))
-			lw.FrameObjects[lw.fid] += (arr.Len + 7) & ^u32(7)
+			lw.FrameObjects[lw.fid] += (arr.Len*SizeOf(arr.Elem) + 7) & ^u32(7)
 		} else if !lw.objectSlots(m, pl, &n, id) { return false }
 		id = n.Next
 	}
@@ -237,7 +374,7 @@ func (lw *Lowering) object(m *ir.Module, ref u32, kind u32) (u32, u32) {
 }
 
 // allocate returns the address of a new object with a header and a payload of zeros.
-func (lw *Lowering) allocate(m *ir.Module, pl const *Plan, n const *Node, id u32) u32 {
+func (lw *Lowering) allocate(g const *Graph, m *ir.Module, pl const *Plan, n const *Node, id u32) u32 {
 	k := pl.OfNode[id]
 	if k == 0 { return 0 }
 	s := pl.Sites[k-1]
@@ -247,7 +384,10 @@ func (lw *Lowering) allocate(m *ir.Module, pl const *Plan, n const *Node, id u32
 	var kind i64 = 2
 	if n.Op == NNewBuf {
 		kind = 1
-		size = b.bin(m, ir.BinMul, lw.widen(m, lw.low[n.A]), size)
+		count := lw.wide(m, lw.low[n.A], g.Erase(g.TypeOf(n.A)))
+		// The product must not wrap.
+		if Bits(g.Erase(g.TypeOf(n.A))) == 64 && n.Imm != 0 { b.must(m, m.EmitCmp(b.block, ir.CmpULe, count, b.num(m, i64(0xFFFFFFFF/n.Imm))), ir.AssertNoOverflow, "size of a buffer") }
+		size = b.bin(m, ir.BinMul, count, size)
 		bytes = size
 	}
 	if s.Stride < ObjHeader { return 0 }
@@ -323,7 +463,7 @@ func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const
 	if op == NEq { return b.eq(m, ir.CmpEq, a, lw.low[n.B]), true }
 	if op == NNe { return b.eq(m, ir.CmpNe, a, lw.low[n.B]), true }
 	if op == NNewBuf || op == NNewObj {
-		p := lw.allocate(m, pl, n, id)
+		p := lw.allocate(g, m, pl, n, id)
 		if p == 0 { lw.Error = "an allocation has no place in the plan" }
 		return p, p != 0
 	}
@@ -338,9 +478,10 @@ func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const
 	}
 	if op == NSlice || op == NRead || op == NWrite {
 		p, off := lw.object(m, a, 1)
-		idx := lw.widen(m, lw.low[n.B])
+		idx := lw.wide(m, lw.low[n.B], g.Erase(g.TypeOf(n.B)))
 		at := b.bin(m, ir.BinAdd, off, idx)
 		size := b.get(m, p, 0, ir.TyU16)
+		if Bits(g.Erase(g.TypeOf(n.B))) == 64 { b.must(m, m.EmitCmp(b.block, ir.CmpULe, idx, size), ir.AssertBounds, "index out of bounds") } // the sum can wrap
 		if op == NSlice {
 			b.must(m, m.EmitCmp(b.block, ir.CmpULe, at, size), ir.AssertBounds, "slice out of bounds")
 			return b.bin(m, ir.BinAdd, a, b.bin(m, ir.BinShl, idx, b.num(m, refShift))), true
@@ -446,11 +587,15 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			lw.jump(m, lb.header)
 			return true
 		} else if op == NConst {
-			v = m.EmitConstInt(lw.block, lowType(g, g.TypeOf(n.Dst)), i64(n.Imm))
+			v = m.EmitConstInt(lw.block, lowType(g, g.TypeOf(n.Dst)), i64(n.Const()))
 		} else if op == NUlt {
 			v = lw.cmp(m, ir.CmpULt, a, b)
 		} else if op == NUle {
 			v = lw.cmp(m, ir.CmpULe, a, b)
+		} else if op == NSlt {
+			v = lw.cmp(m, ir.CmpSLt, a, b)
+		} else if op == NSle {
+			v = lw.cmp(m, ir.CmpSLe, a, b)
 		} else if (op == NEq || op == NNe) && g.TypeOf(n.A) != TRef {
 			if op == NEq { v = lw.cmp(m, ir.CmpEq, a, b) } else { v = lw.cmp(m, ir.CmpNe, a, b) }
 		} else if op == NAnd {
@@ -459,22 +604,8 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			v = m.EmitBin(lw.block, ir.BinOr, ir.TyBool, a, b)
 		} else if op == NNot {
 			v = lw.emit(m, ir.Inst{Op: ir.OpUnary, Aux: ir.UnNot, A: a}, ir.TyBool)
-		} else if op == NAdd || op == NSub || op == NMul || op == NRem {
-			bin := ir.BinAdd
-			if op == NSub { bin = ir.BinSub } else if op == NMul { bin = ir.BinMul } else if op == NRem { bin = ir.BinURem }
-			wa := lw.widen(m, a)
-			wb := lw.widen(m, b)
-			if op == NRem {
-				zero := m.EmitConstInt(lw.block, ir.TyI64, 0)
-				lw.assertTrue(m, lw.cmp(m, ir.CmpNe, wb, zero), ir.AssertDivZero, "remainder by zero")
-			}
-			wide := m.EmitBin(lw.block, bin, ir.TyI64, wa, wb)
-			if n.Mode == ModeTrap {
-				// A negative difference is a large unsigned number, so one comparison is enough.
-				top := m.EmitConstInt(lw.block, ir.TyI64, 255)
-				lw.assertTrue(m, lw.cmp(m, ir.CmpULe, wide, top), ir.AssertNoOverflow, "u8 overflow")
-			}
-			v = lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, A: wide}, ir.TyU8)
+		} else if op == NAdd || op == NSub || op == NMul || op == NRem || (op >= NDiv && op <= NConv) {
+			v = lw.integer(g, m, &n)
 		} else if op == NRefine {
 			lw.enter(g, m, g.TypeOf(n.Dst), a, "refined value")
 			v = a
@@ -483,7 +614,8 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			if canSuspend(g, n.Callee) { lw.cancelled(g, m, f) }
 		} else if op == NAlloc {
 			v = lw.slot[n.Dst]
-			_ = lw.emit(m, ir.Inst{Op: ir.OpZeroInit, A: v, B: g.Types[g.TypeOf(n.Dst)].Len}, ir.TyVoid)
+			arr := g.Types[g.TypeOf(n.Dst)]
+			_ = lw.emit(m, ir.Inst{Op: ir.OpZeroInit, A: v, B: arr.Len * SizeOf(arr.Elem)}, ir.TyVoid)
 		} else if op == NRead && g.KindOf(g.TypeOf(n.A)) == TKArray {
 			v = lw.emit(m, ir.Inst{Op: ir.OpLoad, A: lw.elemAddr(g, m, &n)}, lowType(g, g.TypeOf(n.Dst)))
 		} else if op == NWrite && g.KindOf(g.TypeOf(n.A)) == TKArray {
@@ -540,7 +672,7 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			if !ok { return false }
 			if ends { return true }
 			v = x
-		} else if op >= NRegion {
+		} else if isTask(op) {
 			x, ok := lw.taskNode(g, m, f, &n, id)
 			if !ok { return false }
 			v = x
@@ -594,8 +726,8 @@ func LowerPlanned(g const *Graph, pl const *Plan, m *ir.Module, lw *Lowering, na
 		for k := u32(0); k <= fn.ParamCount; k++ {
 			ty := fn.Result
 			if k < fn.ParamCount { ty = g.TypeOf(g.Param(f, k)) }
-			simple := g.Erase(ty) == TU8 || g.Erase(ty) == TBool || g.KindOf(ty) >= TKRegion
-			if !simple && (!pl.Active || (g.KindOf(ty) != TKRef && g.KindOf(ty) != TKFn)) { lw.Error = "only u8 and bool parameters and results have a translation without a plan"; return false }
+			simple := isBoolOrInt(g.Erase(ty)) || isToken(g.KindOf(ty))
+			if !simple && (!pl.Active || (g.KindOf(ty) != TKRef && g.KindOf(ty) != TKFn)) { lw.Error = "only integer and bool parameters and results have a translation without a plan"; return false }
 		}
 		for k := u32(0); k < fn.ParamCount; k++ { ptys[k] = lowType(g, g.TypeOf(g.Param(f, k))) }
 		for k := u32(0); k < hidden; k++ { ptys[fn.ParamCount+k] = ir.TyI64 }

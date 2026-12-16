@@ -41,6 +41,8 @@ const (
 	visNone   u8 = 0
 	visOpen   u8 = 1
 	visClosed u8 = 2
+
+	tLiteral u32 = 0xFFFFFFFF // a number in a predicate takes the type of the other operand
 )
 
 type Error struct {
@@ -128,9 +130,9 @@ func (c *Check) predType(g const *Graph, p u32, selfTy u32, depth u32) (u32, boo
 	if p == 0 || p >= g.PredCount { return TNone, c.fail(g, EPredType, 0, "predicate is missing") }
 	n := g.Preds[p]
 	if n.Op == PSelf { return selfTy, true }
-	if n.Op == PU8 {
-		if n.A > 255 { return TNone, c.fail(g, EPredType, 0, "predicate constant does not fit in u8") }
-		return TU8, true
+	if isNumber(n.Op) {
+		if (n.Op == PU8 && n.B != 0) || (n.Op == PWide && n.B == 0) || (n.Op == PNeg && (n.Number()>>63) == 0) { return TNone, c.fail(g, EPredType, 0, "a predicate constant has the wrong form") }
+		return tLiteral, true
 	}
 	if n.Op == PBool {
 		if n.A > 1 { return TNone, c.fail(g, EPredType, 0, "predicate constant is not true or false") }
@@ -144,8 +146,8 @@ func (c *Check) predType(g const *Graph, p u32, selfTy u32, depth u32) (u32, boo
 			return TNone, c.fail(g, EPredScope, n.A, "in a predicate belongs to a closed branch and is not visible here")
 		}
 		ty := g.Erase(g.TypeOf(n.A))
-		if g.KindOf(ty) == TKArray { return TNone, c.fail(g, EEscape, n.A, "in a predicate is an array; a predicate can refer only to u8 and bool") }
-		if ty != TU8 && ty != TBool { return TNone, c.fail(g, EPredType, n.A, "in a predicate must have type u8 or bool") }
+		if g.KindOf(ty) == TKArray { return TNone, c.fail(g, EEscape, n.A, "in a predicate is an array; a predicate can refer only to integers and bool") }
+		if !IsInt(ty) && ty != TBool { return TNone, c.fail(g, EPredType, n.A, "in a predicate must have an integer type or bool") }
 		return ty, true
 	}
 	a, okA := c.predType(g, n.A, selfTy, depth-1)
@@ -160,8 +162,14 @@ func (c *Check) predType(g const *Graph, p u32, selfTy u32, depth u32) (u32, boo
 		if a != TBool || b != TBool { return TNone, c.fail(g, EPredType, 0, "`and` and `or` in a predicate need bool") }
 		return TBool, true
 	}
-	if n.Op == PUlt || n.Op == PUle {
-		if a != TU8 || b != TU8 { return TNone, c.fail(g, EPredType, 0, "`ult` and `ule` in a predicate need u8") }
+	// A number takes the type of the other side. Two numbers are compared with 64 bits.
+	signed := n.Op == PSlt || n.Op == PSle
+	if a == tLiteral && b == tLiteral { a = TU64; if signed { a = TI64 }; b = a; if !numberFits(&g.Preds[n.A], a) || !numberFits(&g.Preds[n.B], a) { return TNone, c.misfit(g, a) } }
+	if a == tLiteral { if !IsInt(b) || !numberFits(&g.Preds[n.A], b) { return TNone, c.misfit(g, b) }; a = b }
+	if b == tLiteral { if !IsInt(a) || !numberFits(&g.Preds[n.B], a) { return TNone, c.misfit(g, a) }; b = a }
+	if n.Op == PUlt || n.Op == PUle || signed {
+		if a != b || !IsInt(a) { return TNone, c.fail(g, EPredType, 0, "an order in a predicate needs two operands of one integer type") }
+		if IsSigned(a) != signed { return TNone, c.fail(g, EPredType, 0, "`ult` and `ule` need an unsigned type, `slt` and `sle` a signed one") }
 		return TBool, true
 	}
 	if n.Op == PEq || n.Op == PNe {
@@ -171,37 +179,54 @@ func (c *Check) predType(g const *Graph, p u32, selfTy u32, depth u32) (u32, boo
 	return TNone, c.fail(g, EPredType, 0, "unknown operation in a predicate")
 }
 
+func numberFits(p const *Pred, ty u32) bool {
+	v := p.Number()
+	if p.Op != PNeg && IsSigned(ty) && (v>>63) != 0 { return false }
+	return (p.Op != PNeg || IsSigned(ty)) && Fits(ty, v)
+}
+
+func (c *Check) misfit(g const *Graph, ty u32) bool {
+	if !IsInt(ty) { return c.fail(g, EPredType, 0, "a number in a predicate is compared with another type") }
+	var b [80]byte
+	n := usize(0)
+	ir.BufAppendStr(b[:], &n, "predicate constant does not fit in ")
+	ir.BufAppendStr(b[:], &n, IntName(ty))
+	return c.fail(g, EPredType, 0, string(b[:n]))
+}
+
+func isBoolOrInt(ty u32) bool { return ty == TBool || IsInt(ty) }
+
 // scalarType checks a type used for a parameter, a result or a scalar value, at the current point.
 func (c *Check) scalarType(g const *Graph, ty u32) bool {
 	k := g.KindOf(ty)
-	if k == TKU8 || k == TKBool || k == TKRef { return true }
+	if isBoolOrInt(ty) || k == TKRef { return true }
 	if k == TKStep || k == TKCont {
 		t := g.Types[ty].Pred
 		if g.KindOf(g.TypeOf(t)) != TKPrompt { return c.fail(g, EType, t, "is not a prompt") }
 		return c.use(g, t)
 	}
-	if k >= TKRegion { return c.fail(g, EEscape, 0, "a region, a buffer, a prompt and a queue cannot leave their place as a result or a carried value") }
+	if isToken(k) { return c.fail(g, EEscape, 0, "a region, a buffer, a prompt and a queue cannot leave their place as a result or a carried value") }
 	if k == TKRel {
 		if g.Types[ty].Len == 0 || g.Types[ty].Len > MaxArity { return c.fail(g, EType, 0, "a relation has between 1 and 4 columns") }
 		return true
 	}
 	if k == TKFn {
 		t := g.Types[ty]
-		ok := t.Elem == TU8 || t.Elem == TBool || t.Elem == TRef
+		ok := isBoolOrInt(t.Elem) || t.Elem == TRef
 		for i := u32(0); i < t.Len; i++ {
 			p := g.Args[t.Pred+i]
-			if p != TU8 && p != TBool && p != TRef { ok = false }
+			if !isBoolOrInt(p) && p != TRef { ok = false }
 		}
-		if !ok { return c.fail(g, EType, 0, "a function value can use only u8, bool and ref") }
+		if !ok { return c.fail(g, EType, 0, "a function value can use only integers, bool and ref") }
 		return true
 	}
 	if k == TKArray { return c.fail(g, EEscape, 0, "an array type is not allowed here; a local array cannot leave its function or branch") }
 	if k != TKRefined { return c.fail(g, EType, 0, "type is missing") }
 	base := g.Types[ty].Elem
-	if base != TU8 && base != TBool { return c.fail(g, EType, 0, "a refined type needs the base u8 or bool") }
+	if !isBoolOrInt(base) { return c.fail(g, EType, 0, "a refined type needs the base bool or an integer type") }
 	pt, ok := c.predType(g, g.Types[ty].Pred, base, MaxDepth)
 	if !ok { return false }
-	if pt != TBool { return c.fail(g, EPredBool, 0, "the predicate of a refined type must have type bool, it has type u8") }
+	if pt != TBool { return c.fail(g, EPredBool, 0, "the predicate of a refined type must have type bool") }
 	return true
 }
 
@@ -226,19 +251,29 @@ func (c *Check) useAs(g const *Graph, v u32, want u32) bool {
 		return true
 	}
 	if (k == TKStep || k == TKCont) && g.KindOf(ty) == k { return c.fail(g, EPrompt, v, "belongs to another prompt") }
-	if k == TKU8 { return c.fail2(g, v, "must have type u8, it has type ", ty) }
-	if k == TKBool { return c.fail2(g, v, "must have type bool, it has type ", ty) }
-	if k == TKRef { return c.fail2(g, v, "must have type ref, it has type ", ty) }
-	if k == TKRel { return c.fail2(g, v, "must be a relation with the right number of columns, it has type ", ty) }
-	return c.fail2(g, v, "must have the same function type, it has type ", ty)
+	if IsInt(want) { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
+	if k == TKBool { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
+	if k == TKRef { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
+	if k == TKRel { return c.fail2(g, v, "must be a relation with the right number of columns", TNone, ", it has type ", ty) }
+	return c.fail2(g, v, "must have the same function type", TNone, ", it has type ", ty)
 }
 
-func (c *Check) fail2(g const *Graph, v u32, what string, ty u32) bool {
+func typeWord(g const *Graph, ty u32) string {
+	k := g.KindOf(ty)
+	if IsInt(ty) { return IntName(ty) }
+	if k == TKBool { return "bool" }
+	if k == TKRef { return "ref" }
+	if k == TKFn { return "fn" }
+	return "rel"
+}
+
+func (c *Check) fail2(g const *Graph, v u32, what string, want u32, mid string, ty u32) bool {
 	var b [160]byte
 	n := usize(0)
 	ir.BufAppendStr(b[:], &n, what)
-	k := g.KindOf(ty)
-	if k == TKU8 { ir.BufAppendStr(b[:], &n, "u8") } else if k == TKBool { ir.BufAppendStr(b[:], &n, "bool") } else if k == TKRef { ir.BufAppendStr(b[:], &n, "ref") } else if k == TKFn { ir.BufAppendStr(b[:], &n, "fn") } else { ir.BufAppendStr(b[:], &n, "rel") }
+	if want != TNone { ir.BufAppendStr(b[:], &n, typeWord(g, want)) }
+	ir.BufAppendStr(b[:], &n, mid)
+	ir.BufAppendStr(b[:], &n, typeWord(g, ty))
 	return c.fail(g, EOperand, v, string(b[:n]))
 }
 
@@ -268,7 +303,7 @@ func (c *Check) args(g const *Graph, n const *Node, callee u32, fnTy u32) bool {
 	if fnTy != TNone { want = g.Types[fnTy].Len } else { want = g.Funcs[callee].ParamCount }
 	if n.ArgCount != want || u64(n.ArgStart)+u64(n.ArgCount) > u64(g.ArgCount) { return c.fail(g, EArgCount, 0, "wrong number of arguments") }
 	for k := u32(0); k < n.ArgCount; k++ {
-		if fnTy == TNone && g.KindOf(g.TypeOf(g.Param(callee, k))) >= TKRegion {
+		if fnTy == TNone && isToken(g.KindOf(g.TypeOf(g.Param(callee, k)))) {
 			if !c.placed(g, n, callee, k, 0) { return false }
 			continue
 		}
@@ -291,6 +326,7 @@ func (c *Check) placed(g const *Graph, n const *Node, callee u32, k u32, first u
 	if want.Kind != have.Kind { return c.fail(g, EOperand, v, "must be a region, a buffer or a right to suspend, as the function says") }
 	if want.Kind == TKRegion { return true }
 	if want.Kind == TKSusp && first != 0 { return c.fail(g, EOperand, v, "is the right of another task") }
+	if want.Kind == TKSusp && (want.Elem != have.Elem || want.Len != have.Len) { return c.fail(g, EOperand, v, "suspends with other types") }
 	// The region of the parameter is an earlier parameter: compare with its argument.
 	j := g.Values[want.Pred].Local
 	var region u32 = 0
@@ -307,10 +343,13 @@ func (c *Check) start(g const *Graph, n const *Node) bool {
 	f := n.Callee
 	if n.ArgCount+2 != g.Funcs[f].ParamCount { return c.fail(g, EArgCount, 0, "wrong number of arguments") }
 	if g.KindOf(g.TypeOf(g.Param(f, 0))) != TKRegion || g.KindOf(g.TypeOf(g.Param(f, 1))) != TKSusp || g.Types[g.TypeOf(g.Param(f, 1))].Pred != g.Param(f, 0) { return c.fail(g, EOperand, 0, "a task needs the parameters region and susp(region) first") }
-	if g.Erase(g.Funcs[f].Result) != TU8 { return c.fail(g, EOperand, 0, "the result of a task must be u8") }
+	how := g.Types[g.TypeOf(n.A)]
+	right := g.Types[g.TypeOf(g.Param(f, 1))]
+	if right.Elem != how.Elem || right.Len != how.Len { return c.fail(g, EOperand, 0, "the task suspends with other types than the prompt has") }
+	if g.Erase(g.Funcs[f].Result) != how.Excl { return c.fail(g, EOperand, 0, "the result of the task has another type than the prompt has") }
 	for k := u32(2); k < g.Funcs[f].ParamCount; k++ {
 		ty := g.Erase(g.TypeOf(g.Param(f, k)))
-		if g.KindOf(ty) >= TKRegion { if !c.placed(g, n, f, k, 2) { return false } } else if !c.useAs(g, g.Args[n.ArgStart+k-2], ty) { return false }
+		if isToken(g.KindOf(ty)) { if !c.placed(g, n, f, k, 2) { return false } } else if !c.useAs(g, g.Args[n.ArgStart+k-2], ty) { return false }
 	}
 	return c.dstOf(g, n, TKStep, n.A)
 }
@@ -349,15 +388,16 @@ func (c *Check) taskNode(g const *Graph, n const *Node) bool {
 		return c.useKind(g, n.A, TKRegion) && c.dstOf(g, n, TKBuf, n.A)
 	}
 	if op == NDefer {
-		if !c.useKind(g, n.A, TKRegion) || !c.useAs(g, n.B, TU8) { return false }
+		if !c.useKind(g, n.A, TKRegion) || !c.use(g, n.B) { return false }
 		if n.Callee >= g.FuncCount { return c.fail(g, EOperand, 0, "callee does not exist") }
 		q := g.Funcs[n.Callee]
-		if q.ParamCount != 1 || g.Erase(g.TypeOf(g.Param(n.Callee, 0))) != TU8 || g.Erase(q.Result) != TU8 { return c.fail(g, EOperand, 0, "a deferred function has type fn(u8) -> u8") }
+		if q.ParamCount != 1 || !isBoolOrInt(g.Erase(g.TypeOf(g.Param(n.Callee, 0)))) || !isBoolOrInt(g.Erase(q.Result)) { return c.fail(g, EOperand, 0, "a deferred function has one parameter, and both types are bool or an integer") }
+		if !c.useAs(g, n.B, g.Erase(g.TypeOf(g.Param(n.Callee, 0)))) { return false }
 		if (q.Effects & EffYield) != 0 { return c.fail(g, EEffect, 0, "a deferred function must not have the effect Yield") }
 		return true
 	}
-	if op == NSuspend { return c.useKind(g, n.A, TKSusp) && c.useAs(g, n.B, TU8) && c.dstIs(g, TU8) }
-	if op == NResume { return c.useKind(g, n.A, TKPrompt) && c.taskOf(g, n.B, n.A) && c.useAs(g, n.C, TU8) && c.dstOf(g, n, TKStep, n.A) }
+	if op == NSuspend { return c.useKind(g, n.A, TKSusp) && c.useAs(g, n.B, g.Types[g.TypeOf(n.A)].Elem) && c.dstIs(g, g.Types[g.TypeOf(n.A)].Len) }
+	if op == NResume { return c.useKind(g, n.A, TKPrompt) && c.taskOf(g, n.B, n.A) && c.useAs(g, n.C, g.Types[g.TypeOf(n.A)].Len) && c.dstOf(g, n, TKStep, n.A) }
 	if op == NDispose { return c.useKind(g, n.A, TKPrompt) && c.taskOf(g, n.B, n.A) }
 	if op == NLive { return c.useKind(g, n.A, TKPrompt) && c.dstIs(g, TU8) }
 	if op == NQueue {
@@ -379,17 +419,21 @@ func (c *Check) opened(g const *Graph, id u32, at place, depth u32) u8 decreases
 	if depth == 0 { _ = c.fail(g, EDepth, 0, "regions are nested too deep"); return endNone }
 	n := g.Nodes[id]
 	ty := g.TypeOf(n.Dst)
-	var token u8 = TKU8
+	var token u8 = TKNone
 	if n.Op == NRegion { token = TKRegion }
 	if n.Op == NPrompt {
 		token = TKPrompt
 		if n.Imm == 0 || n.Imm > MaxTasks { _ = c.fail(g, ENode, 0, "a prompt has between 1 and 255 tasks"); return endNone }
 		if !c.useKind(g, n.A, TKRegion) { return endNone }
 	}
-	if n.Op == NCase && !c.useKind(g, n.A, TKStep) { return endNone }
+	if n.Op == NCase {
+		if !c.useKind(g, n.A, TKStep) { return endNone }
+		token = g.KindOf(g.promptOf(n.A).Excl)
+	}
 	if n.Dst != 0 && !c.scalarType(g, ty) { return endNone }
 	v := n.Token
 	if v == 0 || v >= g.ValueCount || g.Values[v].Func != c.fn || c.vis[v] != visNone || g.KindOf(g.TypeOf(v)) != token { _ = c.fail(g, EStructure, v, "is not a new value of the right type"); return endNone }
+	if w := g.Types[g.TypeOf(v)]; token == TKPrompt && (!isBoolOrInt(w.Elem) || !isBoolOrInt(w.Len) || !isBoolOrInt(w.Excl)) { _ = c.fail(g, EType, v, "the types of the tasks must be bool or integers"); return endNone }
 	if token == TKPrompt && g.Types[g.TypeOf(v)].Pred != n.A { _ = c.fail(g, EPrompt, v, "has another region"); return endNone }
 	mark := c.openTop
 	c.open(v)
@@ -401,7 +445,7 @@ func (c *Check) opened(g const *Graph, id u32, at place, depth u32) u8 decreases
 		q := g.Args[n.ArgStart+k]
 		if q == 0 || q >= g.ValueCount || g.Values[q].Func != c.fn || c.vis[q] != visNone { _ = c.fail(g, EStructure, q, "has a second definition"); return endNone }
 		t := g.Types[g.TypeOf(q)]
-		if (k == 0 && t.Kind != TKU8) || (k == 1 && (t.Kind != TKCont || t.Pred != g.Types[g.TypeOf(n.A)].Pred)) { _ = c.fail(g, EType, q, "has the wrong type"); return endNone }
+		if (k == 0 && g.TypeOf(q) != g.promptOf(n.A).Elem) || (k == 1 && (t.Kind != TKCont || t.Pred != g.Types[g.TypeOf(n.A)].Pred)) { _ = c.fail(g, EType, q, "has the wrong type"); return endNone }
 		c.open(q)
 	}
 	c.node = id
@@ -573,26 +617,71 @@ func (c *Check) region(g const *Graph, r u32, at place, depth u32) u8 decreases(
 	return end
 }
 
+// useInt checks an operand of any integer type and returns the type.
+func (c *Check) useInt(g const *Graph, v u32) (u32, bool) {
+	if !c.use(g, v) { return TNone, false }
+	ty := g.Erase(g.TypeOf(v))
+	if !IsInt(ty) { return TNone, c.useAs(g, v, TU8) }
+	return ty, true
+}
+
+// useInts checks two operands of one integer type.
+func (c *Check) useInts(g const *Graph, n const *Node) (u32, bool) {
+	ty, ok := c.useInt(g, n.A)
+	return ty, ok && c.useAs(g, n.B, ty)
+}
+
+// useIndex checks an index, a size or a number of places of a shift.
+func (c *Check) useIndex(g const *Graph, v u32) bool {
+	ty, ok := c.useInt(g, v)
+	if ok && !IsUnsigned(ty) { return c.fail(g, EOperand, v, "must have an unsigned type") }
+	return ok
+}
+
 // simple checks an operation without regions.
 func (c *Check) simple(g const *Graph, n const *Node) bool {
 	op := n.Op
 	if op == NConst {
 		ty := g.TypeOf(n.Dst)
-		if (ty != TU8 || n.Imm > 255) && (ty != TBool || n.Imm > 1) { return c.fail(g, ENode, 0, "constant does not fit in its type") }
+		if (!IsInt(ty) || !Fits(ty, n.Const())) && (ty != TBool || n.Const() > 1) { return c.fail(g, ENode, 0, "constant does not fit in its type") }
 		return true
 	}
-	if op == NUlt || op == NUle { return c.useAs(g, n.A, TU8) && c.useAs(g, n.B, TU8) && c.dstIs(g, TBool) }
+	if op == NUlt || op == NUle || op == NSlt || op == NSle {
+		ty, ok := c.useInts(g, n)
+		if !ok { return false }
+		if IsSigned(ty) != (op == NSlt || op == NSle) { return c.fail(g, EOperand, n.A, "has the wrong sign: `ult` and `ule` need an unsigned type, `slt` and `sle` a signed one") }
+		return c.dstIs(g, TBool)
+	}
 	if op == NEq || op == NNe {
 		if !c.use(g, n.A) || !c.use(g, n.B) { return false }
 		want := g.Erase(g.TypeOf(n.A))
-		if want != TBool && want != TRef { want = TU8 }
+		if want != TBool && want != TRef && !IsInt(want) { want = TU8 }
 		return c.useAs(g, n.A, want) && c.useAs(g, n.B, want) && c.dstIs(g, TBool)
 	}
 	if op == NAdd || op == NSub || op == NMul {
 		if n.Mode != ModeWrap && n.Mode != ModeTrap { return c.fail(g, ENode, 0, "arithmetic needs an overflow rule: wrap or trap") }
-		return c.useAs(g, n.A, TU8) && c.useAs(g, n.B, TU8) && c.dstIs(g, TU8)
+		ty, ok := c.useInts(g, n)
+		return ok && c.dstIs(g, ty)
 	}
-	if op == NRem { return c.useAs(g, n.A, TU8) && c.useAs(g, n.B, TU8) && c.dstIs(g, TU8) }
+	if n.Mode != ModeNone && op != NConv && op != NHost { return c.fail(g, ENode, 0, "this operation has no overflow rule") }
+	if op == NRem || op == NDiv || op == NBand || op == NBor || op == NBxor {
+		ty, ok := c.useInts(g, n)
+		return ok && c.dstIs(g, ty)
+	}
+	if op == NBnot {
+		ty, ok := c.useInt(g, n.A)
+		return ok && c.dstIs(g, ty)
+	}
+	if op == NShl || op == NShr {
+		ty, ok := c.useInt(g, n.A)
+		return ok && c.useIndex(g, n.B) && c.dstIs(g, ty)
+	}
+	if op == NConv {
+		if n.Mode != ModeWrap && n.Mode != ModeTrap { return c.fail(g, ENode, 0, "a conversion needs an overflow rule: wrap or trap") }
+		if !IsInt(g.TypeOf(n.Dst)) { return c.fail(g, EType, 0, "a conversion gives an integer type") }
+		_, ok := c.useInt(g, n.A)
+		return ok
+	}
 	if op == NAnd || op == NOr { return c.useAs(g, n.A, TBool) && c.useAs(g, n.B, TBool) && c.dstIs(g, TBool) }
 	if op == NNot { return c.useAs(g, n.A, TBool) && c.dstIs(g, TBool) }
 	if op == NRefine {
@@ -622,22 +711,22 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 		ty := g.TypeOf(n.Dst)
 		if g.KindOf(ty) != TKArray { return c.fail(g, EType, 0, "`alloc` needs an array type") }
 		at := g.Types[ty]
-		if at.Elem != TU8 && at.Elem != TBool { return c.fail(g, EType, 0, "array elements must have type u8 or bool") }
+		if !isBoolOrInt(at.Elem) { return c.fail(g, EType, 0, "array elements must have an integer type or bool") }
 		if at.Len == 0 || at.Len > MaxArrayLen { return c.fail(g, EType, 0, "array length must be between 1 and 1024") }
 		return true
 	}
-	if op == NRead { return c.useArray(g, n.A) && c.useAs(g, n.B, TU8) && c.dstIs(g, elemOf(g, n.A)) }
-	if op == NWrite { return c.useArray(g, n.A) && c.useAs(g, n.B, TU8) && c.useAs(g, n.C, elemOf(g, n.A)) }
+	if op == NRead { return c.useArray(g, n.A) && c.useIndex(g, n.B) && c.dstIs(g, elemOf(g, n.A)) }
+	if op == NWrite { return c.useArray(g, n.A) && c.useIndex(g, n.B) && c.useAs(g, n.C, elemOf(g, n.A)) }
 	if op == NNil { return c.dstIs(g, TRef) }
 	if op == NNewBuf {
 		if n.Imm == 0 { return c.fail(g, ENode, 0, "element size must not be 0") }
-		return c.useAs(g, n.A, TU8) && c.dstIs(g, TRef)
+		return c.useIndex(g, n.A) && c.dstIs(g, TRef)
 	}
 	if op == NNewObj {
 		if n.Imm > MaxFields { return c.fail(g, ENode, 0, "an object has up to 64 fields") }
 		return c.dstIs(g, TRef)
 	}
-	if op == NSlice { return c.useAs(g, n.A, TRef) && c.useAs(g, n.B, TU8) && c.dstIs(g, TRef) }
+	if op == NSlice { return c.useAs(g, n.A, TRef) && c.useIndex(g, n.B) && c.dstIs(g, TRef) }
 	if op == NLoad || op == NStore {
 		if n.Imm >= MaxFields { return c.fail(g, ENode, 0, "field number must be below 64") }
 		if op == NLoad { return c.useAs(g, n.A, TRef) && c.dstIs(g, TRef) }
@@ -649,7 +738,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 		return c.useAs(g, n.A, TRef)
 	}
 	if op == NDatalog { return c.datalog(g, n) }
-	if op >= NRegion { return c.taskNode(g, n) }
+	if isTask(op) { return c.taskNode(g, n) }
 	return c.fail(g, ENode, 0, "unknown operation")
 }
 
@@ -675,9 +764,10 @@ func (c *Check) function(g const *Graph, f u32) bool {
 			r := g.Types[g.TypeOf(p)].Pred
 			if !c.use(g, r) { return false }
 			if g.KindOf(g.TypeOf(r)) != TKRegion { return c.fail(g, EType, r, "must be a region") }
+			if w := g.Types[g.TypeOf(p)]; pk == TKSusp && (!isBoolOrInt(w.Elem) || !isBoolOrInt(w.Len)) { return c.fail(g, EType, p, "suspends with a type that is not bool or an integer") }
 			c.open(p)
 			continue
-		} else if pk > TKRegion { return c.fail(g, EEscape, 0, "a prompt, a step, a task and a queue stay in the function of their prompt") }
+		} else if isToken(pk) { return c.fail(g, EEscape, 0, "a prompt, a step, a task and a queue stay in the function of their prompt") }
 		if !c.scalarType(g, g.TypeOf(p)) { return false }
 		c.open(p)
 	}

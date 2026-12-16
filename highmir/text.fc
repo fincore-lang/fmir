@@ -89,6 +89,16 @@ func OpName(op u8) string {
 	if op == NTake { return "take" }
 	if op == NCount { return "count" }
 	if op == NHost { return "host" }
+	if op == NSlt { return "slt" }
+	if op == NSle { return "sle" }
+	if op == NDiv { return "div" }
+	if op == NBand { return "bit_and" }
+	if op == NBor { return "bit_or" }
+	if op == NBxor { return "bit_xor" }
+	if op == NBnot { return "bit_not" }
+	if op == NShl { return "shl" }
+	if op == NShr { return "shr" }
+	if op == NConv { return "convert" }
 	return "unknown"
 }
 
@@ -100,6 +110,8 @@ func predOpName(op u8) string {
 	if op == PAnd { return "and" }
 	if op == POr { return "or" }
 	if op == PNot { return "not" }
+	if op == PSlt { return "slt" }
+	if op == PSle { return "sle" }
 	return "unknown"
 }
 
@@ -167,6 +179,13 @@ func (p *Printer) num(out []byte, k u32) {
 	ir.BufAppendU64(out, &p.pos, u64(k))
 }
 
+// number writes a pattern as a value of type `ty`.
+func (p *Printer) number(out []byte, ty u32, v u64) {
+	if p.pos+21 > len(out) { p.full = true; return }
+	if IsSigned(ty) && (v>>63) != 0 { ir.BufAppendStr(out, &p.pos, "-"); v = 0 - v }
+	ir.BufAppendU64(out, &p.pos, v)
+}
+
 func (p *Printer) val(out []byte, v u32) {
 	p.str(out, "%")
 	p.num(out, p.nb.Num[v])
@@ -177,7 +196,7 @@ func (p *Printer) pred(g const *Graph, out []byte, id u32, depth u32) decreases(
 	n := g.Preds[id]
 	if n.Op == PSelf { p.str(out, "self"); return }
 	if n.Op == PValue { p.val(out, n.A); return }
-	if n.Op == PU8 { p.num(out, n.A); return }
+	if isNumber(n.Op) { if n.Op == PNeg { p.number(out, TI64, n.Number()) } else { p.number(out, TU64, n.Number()) }; return }
 	if n.Op == PBool {
 		if n.A != 0 { p.str(out, "true") } else { p.str(out, "false") }
 		return
@@ -200,7 +219,7 @@ func (p *Printer) list(g const *Graph, out []byte, start u32, n u32) {
 }
 
 func (p *Printer) base(out []byte, t u32) {
-	if t == TBool { p.str(out, "bool") } else if t == TRef { p.str(out, "ref") } else { p.str(out, "u8") }
+	if t == TBool { p.str(out, "bool") } else if t == TRef { p.str(out, "ref") } else { p.str(out, IntName(t)) }
 }
 
 func (p *Printer) datalog(g const *Graph, out []byte, n const *Node, level u32) {
@@ -252,21 +271,22 @@ func (p *Printer) ty(g const *Graph, out []byte, t u32) {
 		return
 	}
 	if k == TKRegion { p.str(out, "region"); return }
-	if k >= TKBuf {
+	if isToken(k) {
 		p.str(out, tokenTypeName(k, g.Types[t].Len))
 		p.str(out, "(")
 		p.val(out, g.Types[t].Pred)
+		if k == TKSusp && !g.Types[t].plainTasks() { p.str(out, ", "); p.base(out, g.Types[t].Elem); p.str(out, " -> "); p.base(out, g.Types[t].Len) }
 		p.str(out, ")")
 		return
 	}
-	if k == TKU8 { p.str(out, "u8") } else if k == TKBool { p.str(out, "bool") } else if k == TKArray {
+	if IsInt(t) { p.str(out, IntName(t)) } else if k == TKBool { p.str(out, "bool") } else if k == TKArray {
 		p.str(out, "[")
 		p.num(out, g.Types[t].Len)
 		p.str(out, "]")
-		if g.Types[t].Elem == TBool { p.str(out, "bool") } else { p.str(out, "u8") }
+		p.base(out, g.Types[t].Elem)
 	} else if k == TKRefined {
 		p.str(out, "{")
-		if g.Types[t].Elem == TBool { p.str(out, "bool") } else { p.str(out, "u8") }
+		p.base(out, g.Types[t].Elem)
 		p.str(out, " | ")
 		p.pred(g, out, g.Types[t].Pred, MaxDepth)
 		p.str(out, "}")
@@ -327,6 +347,17 @@ func (p *Printer) task(g const *Graph, out []byte, n const *Node, level u32, dep
 		if n.C != 0 { p.str(out, ", "); p.val(out, n.C) }
 	}
 	if !hasBody(op) { return }
+	if op == NPrompt {
+		if w := g.Types[g.TypeOf(n.Token)]; !w.plainTasks() {
+			p.str(out, " (")
+			p.base(out, w.Elem)
+			p.str(out, " -> ")
+			p.base(out, w.Len)
+			p.str(out, ", ")
+			p.base(out, w.Excl)
+			p.str(out, ")")
+		}
+	}
 	if op == NPrompt { p.str(out, " as "); p.val(out, n.Token) }
 	if op == NCase { p.str(out, " done "); p.val(out, n.Token) }
 	p.str(out, " {\n")
@@ -365,7 +396,7 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			p.str(out, " ")
 			if g.TypeOf(n.Dst) == TBool {
 				if n.Imm != 0 { p.str(out, "true") } else { p.str(out, "false") }
-			} else { p.num(out, n.Imm) }
+			} else { p.number(out, g.TypeOf(n.Dst), n.Const()) }
 		} else if op == NRead || op == NWrite {
 			p.str(out, " ")
 			p.val(out, n.A)
@@ -436,7 +467,7 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			p.region(g, out, n.Else, level+1, depth-1)
 			p.indent(out, level)
 			p.str(out, "}")
-		} else if op >= NRegion {
+		} else if isTask(op) {
 			p.task(g, out, &n, level, depth-1)
 		} else {
 			if n.Mode == ModeWrap { p.str(out, ".wrap") } else if n.Mode == ModeTrap { p.str(out, ".trap") }
@@ -492,7 +523,7 @@ func (c *Comparer) samePred(a const *Graph, b const *Graph, x u32, y u32, depth 
 	if p.Op != q.Op { return false }
 	if p.Op == PSelf { return true }
 	if p.Op == PValue { return c.sameVal(p.A, q.A) }
-	if p.Op == PU8 || p.Op == PBool { return p.A == q.A }
+	if isNumber(p.Op) || p.Op == PBool { return p.A == q.A && p.B == q.B }
 	if !c.samePred(a, b, p.A, q.A, depth-1) { return false }
 	return p.Op == PNot || c.samePred(a, b, p.B, q.B, depth-1)
 }
@@ -509,7 +540,7 @@ func (c *Comparer) sameType(a const *Graph, b const *Graph, x u32, y u32) bool {
 		}
 		return true
 	}
-	if k >= TKBuf { return a.Types[x].Len == b.Types[y].Len && c.sameVal(a.Types[x].Pred, b.Types[y].Pred) }
+	if isToken(k) && k != TKRegion { return a.Types[x].Len == b.Types[y].Len && a.Types[x].Elem == b.Types[y].Elem && a.Types[x].Excl == b.Types[y].Excl && c.sameVal(a.Types[x].Pred, b.Types[y].Pred) }
 	if k == TKRefined { return a.Types[x].Elem == b.Types[y].Elem && c.samePred(a, b, a.Types[x].Pred, b.Types[y].Pred, MaxDepth) }
 	return true
 }
@@ -548,7 +579,7 @@ func (c *Comparer) sameRegion(a const *Graph, b const *Graph, r u32, s u32, dept
 	for at := u32(0); at < a.NodeCount && x != 0 && y != 0; at++ {
 		n := a.Nodes[x]
 		o := b.Nodes[y]
-		if n.Op != o.Op || n.Mode != o.Mode || n.Imm != o.Imm || n.Callee != o.Callee || n.ArgCount != o.ArgCount { return false }
+		if n.Op != o.Op || n.Mode != o.Mode || n.Imm != o.Imm || n.High != o.High || n.Callee != o.Callee || n.ArgCount != o.ArgCount { return false }
 		if !c.sameVal(n.Dst, o.Dst) || !c.sameVal(n.A, o.A) || !c.sameVal(n.B, o.B) || !c.sameVal(n.C, o.C) { return false }
 		if !c.sameType(a, b, a.TypeOf(n.Dst), b.TypeOf(o.Dst)) { return false }
 		for k := u32(0); k < n.ArgCount; k++ {

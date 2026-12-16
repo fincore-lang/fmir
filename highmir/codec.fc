@@ -85,16 +85,18 @@ func (e const *Encoder) pred(g const *Graph, b *Blob, p u32, depth u32) decrease
 	if n.Op == PSelf { return }
 	if n.Op == PValue { b.u32(e.nb.Num[n.A]); return }
 	if n.Op == PU8 || n.Op == PBool { b.u32(n.A); return }
+	if isNumber(n.Op) { b.u32(n.A); b.u32(n.B); return }
 	e.pred(g, b, n.A, depth-1)
 	if n.Op != PNot { e.pred(g, b, n.B, depth-1) }
 }
 
 func (e const *Encoder) ty(g const *Graph, b *Blob, t u32) {
 	k := g.KindOf(t)
-	if k == TKFn && g.Types[t].Excl != 0 { b.u8(tkFnWithout); b.u32(g.Types[t].Excl); b.u8(TKNone) } else { b.u8(k) }
-	if k >= TKBuf {
+	if k == TKSusp && !g.Types[t].plainTasks() { b.u8(tkSuspOf) } else if k == TKFn && g.Types[t].Excl != 0 { b.u8(tkFnWithout); b.u32(g.Types[t].Excl); b.u8(TKNone) } else { b.u8(k) }
+	if isToken(k) && k != TKRegion {
 		b.u32(e.nb.Num[g.Types[t].Pred])
 		if k == TKBuf { b.u8(u8(g.Types[t].Len)) }
+		if k == TKSusp && !g.Types[t].plainTasks() { b.u8(g.KindOf(g.Types[t].Elem)); b.u8(g.KindOf(g.Types[t].Len)) }
 	}
 	if k == TKArray {
 		b.u8(g.KindOf(g.Types[t].Elem))
@@ -181,12 +183,19 @@ func (e const *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decrea
 	for at := u32(0); at < g.NodeCount && id != 0; at++ {
 		n := g.Nodes[id]
 		b.u8(n.Op)
-		b.u8(n.Mode)
+		// A prompt whose tasks use other types than u8 has mode 1 and then the types.
+		if w := g.Types[g.TypeOf(n.Token)]; n.Op == NPrompt && !w.plainTasks() {
+			b.u8(1)
+			b.u8(g.KindOf(w.Elem))
+			b.u8(g.KindOf(w.Len))
+			b.u8(g.KindOf(w.Excl))
+		} else { b.u8(n.Mode) }
 		e.ty(g, b, g.TypeOf(n.Dst))
 		b.u32(e.num(n.A))
 		b.u32(e.num(n.B))
 		b.u32(e.num(n.C))
 		b.u32(n.Imm)
+		if n.Op == NConst && Bits(g.TypeOf(n.Dst)) > 32 { b.u32(n.High) }
 		if hasCallee(n.Op) {
 			d, _ := e.depOf(n.Callee)
 			b.u32(d)
@@ -343,7 +352,11 @@ func (d *Decoder) pred(g *Graph, b const []byte, depth u32) u32 decreases(depth)
 	if op == PSelf { return g.Pred(op, 0, 0) }
 	if op == PValue { return g.Pred(op, d.local(d.u32(b)), 0) }
 	if op == PU8 || op == PBool { return g.Pred(op, d.u32(b), 0) }
-	if op < PUlt || op > PNot { d.ok = false; return 0 }
+	if op == PWide || op == PNeg {
+		x := d.u32(b)
+		return g.Pred(op, x, d.u32(b))
+	}
+	if op < PUlt || op > PSle { d.ok = false; return 0 }
 	x := d.pred(g, b, depth-1)
 	var y u32 = 0
 	if op != PNot { y = d.pred(g, b, depth-1) }
@@ -352,7 +365,7 @@ func (d *Decoder) pred(g *Graph, b const []byte, depth u32) u32 decreases(depth)
 
 func (d *Decoder) scalar(b const []byte) u32 {
 	k := d.u8(b)
-	if k == TKU8 { return TU8 }
+	if x := intOfKind(k); x != TNone { return x }
 	if k == TKBool { return TBool }
 	d.ok = false
 	return TNone
@@ -361,7 +374,7 @@ func (d *Decoder) scalar(b const []byte) u32 {
 func (d *Decoder) ty(g *Graph, b const []byte) u32 {
 	k := d.u8(b)
 	if k == TKNone { return TNone }
-	if k == TKU8 { return TU8 }
+	if x := intOfKind(k); x != TNone { return x }
 	if k == TKBool { return TBool }
 	if k == TKArray {
 		e := d.scalar(b)
@@ -380,6 +393,13 @@ func (d *Decoder) ty(g *Graph, b const []byte) u32 {
 		if k == TKBuf { flag = u32(d.u8(b)) }
 		if flag > 1 { d.ok = false }
 		return g.Of(k, token, flag)
+	}
+	if k == tkSuspOf {
+		token := d.local(d.u32(b))
+		x := d.scalar(b)
+		y := d.scalar(b)
+		if x == TU8 && y == TU8 { d.ok = false }
+		return g.SuspOf(token, x, y)
 	}
 	if k == TKFn || k == tkFnWithout {
 		var excl u32 = 0
@@ -400,7 +420,7 @@ func (d *Decoder) ty(g *Graph, b const []byte) u32 {
 
 func (d *Decoder) plain(b const []byte) u32 {
 	k := d.u8(b)
-	if k == TKU8 { return TU8 }
+	if x := intOfKind(k); x != TNone { return x }
 	if k == TKBool { return TBool }
 	if k == TKRef { return TRef }
 	d.ok = false
@@ -440,12 +460,19 @@ func (d *Decoder) region(g *Graph, b const []byte, r u32, targets const []u32, d
 	for step := usize(0); step < len(b) && d.ok; step++ {
 		op := d.u8(b)
 		mode := d.u8(b)
+		how := [3]u32{TU8, TU8, TU8}
+		if op == NPrompt && mode == 1 {
+			for k := usize(0); k < 3; k++ { how[k] = d.scalar(b) }
+			if how[0] == TU8 && how[1] == TU8 && how[2] == TU8 { d.ok = false }
+			mode = 0
+		}
 		ty := d.ty(g, b)
 		n := Node{Op: op, Mode: mode}
 		n.A = d.operand(b)
 		n.B = d.operand(b)
 		n.C = d.operand(b)
 		n.Imm = d.u32(b)
+		if op == NConst { if Bits(ty) > 32 { n.High = d.u32(b) } else { n.High = u32(Extend(ty, u64(n.Imm)) >> 32) } }
 		if op == NIf {
 			node := g.If(r, n.A, ty)
 			if node == 0 || n.B != 0 || n.C != 0 || n.Imm != 0 || mode != 0 { d.ok = false; return false }
@@ -464,13 +491,14 @@ func (d *Decoder) region(g *Graph, b const []byte, r u32, targets const []u32, d
 			if ty != TNone { d.bind(g.Result(node)) }
 			var tokenTy u32 = TU8
 			if op == NRegion { tokenTy = g.Of(TKRegion, 0, 0) }
-			if op == NPrompt { tokenTy = g.Of(TKPrompt, n.A, 0) }
+			if op == NPrompt { tokenTy = g.PromptOf(n.A, how[0], how[1], how[2]) }
+			if op == NCase { tokenTy = g.promptOf(n.A).Excl }
 			g.Nodes[node].Token = g.newValue(f, tokenTy)
 			d.bind(g.Nodes[node].Token)
 			x := d.region(g, b, n.Then, targets, depth-1)
 			y := false
 			if op == NCase {
-				pair := [2]u32{g.newValue(f, TU8), g.newValue(f, g.Of(TKCont, g.Types[g.TypeOf(n.A)].Pred, 0))}
+				pair := [2]u32{g.newValue(f, g.promptOf(n.A).Elem), g.newValue(f, g.Of(TKCont, g.Types[g.TypeOf(n.A)].Pred, 0))}
 				d.bind(pair[0])
 				d.bind(pair[1])
 				g.Nodes[node].ArgStart = g.withArgs(pair[:])
