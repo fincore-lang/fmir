@@ -355,7 +355,7 @@ func (lw *Lowering) slots(g const *Graph, m *ir.Module, pl const *Plan, r u32, d
 		} else {
 			if n.Op == NCall && g.IsAggregate(g.TypeOf(n.Dst)) { lw.newSlot(g, m, n.Dst) }
 			for k := u32(0); k < n.ArgCount && n.Op == NCall; k++ {
-				if ty := g.TypeOf(g.Args[n.ArgStart+k]); g.IsAggregate(ty) && g.Leaves(ty) > byAddress { lw.argAt[n.ArgStart+k] = lw.area(g, m, ty) }
+				if ty := g.TypeOf(g.Args[n.ArgStart+k]); g.inMemory(n.Callee, ty) { lw.argAt[n.ArgStart+k] = lw.area(g, m, ty) }
 			}
 			if !lw.objectSlots(m, pl, &n, id) { return false }
 		}
@@ -531,16 +531,16 @@ func (lw *Lowering) call(g const *Graph, m *ir.Module, pl const *Plan, n const *
 	}
 	for k := u32(0); k < n.ArgCount; k++ {
 		x := g.Args[n.ArgStart+k]
-		if ty := g.TypeOf(x); g.IsAggregate(ty) && g.Leaves(ty) > byAddress { lw.spill(g, m, ty, lw.low[x], lw.argAt[n.ArgStart+k]) }
+		if ty := g.TypeOf(x); g.inMemory(callee, ty) { lw.spill(g, m, ty, lw.low[x], lw.argAt[n.ArgStart+k]) }
 	}
 	var addr [64]u32
 	for k := u32(0); k < n.ArgCount && k < 64; k++ {
 		ty := g.TypeOf(g.Args[n.ArgStart+k])
-		if g.IsAggregate(ty) && g.Leaves(ty) > byAddress { addr[k] = lw.place(m, lw.argAt[n.ArgStart+k]) }
+		if g.inMemory(callee, ty) { addr[k] = lw.place(m, lw.argAt[n.ArgStart+k]) }
 	}
 	start := m.ArgCount
 	var more u32 = 0
-	for k := u32(0); k < n.ArgCount && k < 64; k++ { more += lw.argument(g, m, g.Args[n.ArgStart+k], addr[k]) - 1 }
+	for k := u32(0); k < n.ArgCount && k < 64; k++ { more += lw.argument(g, m, callee, g.Args[n.ArgStart+k], addr[k]) - 1 }
 	if g.IsAggregate(g.TypeOf(n.Dst)) {
 		_ = m.AddArg(lw.place(m, lw.slot[n.Dst]))
 		_ = lw.emit(m, ir.Inst{Op: ir.OpCall, A: callee, B: start, C: n.ArgCount + more + 1}, ir.TyVoid)
@@ -784,7 +784,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 			if k < fn.ParamCount { ty = g.TypeOf(g.Param(f, k)) }
 			if g.IsAggregate(ty) {
 				if pl.Active { lw.Error = "a memory plan and structures in one graph have no translation yet"; return false }
-				if k == fn.ParamCount { words++ } else { words += g.words(ty) }
+				if k == fn.ParamCount { words++ } else { words += g.words(f, ty) }
 				if words > 64 { lw.Error = "the parameters of a function have more than 64 parts"; return false }
 				continue
 			}
@@ -797,7 +797,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 		for k := u32(0); k < fn.ParamCount; k++ {
 			ty := g.TypeOf(g.Param(f, k))
 			if !g.IsAggregate(ty) { ptys[n] = lowType(g, ty, lw.lay.Word); n++; continue }
-			if g.words(ty) == 1 && g.Leaves(ty) > 1 { ptys[n] = ir.TyRawPtr; n++; continue }
+			if g.inMemory(f, ty) { ptys[n] = ir.TyRawPtr; n++; continue }
 			for j := u32(0); j < g.Leaves(ty) && n < 64; j++ { ptys[n] = lowInt2(g.LeafType(ty, j), lw.lay.Word); n++ }
 		}
 		if g.IsAggregate(fn.Result) { ptys[n] = ir.TyRawPtr; n++ }
@@ -811,7 +811,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 			at, ok := lw.leaves(g.Leaves(ty))
 			if !ok { return false }
 			lw.low[p] = at
-			if g.words(ty) == 1 && g.Leaves(ty) > 1 { lw.leaf[at] = m.FuncParamVal(f, n); n++; continue } // the body loads the parts
+			if g.inMemory(f, ty) { lw.leaf[at] = m.FuncParamVal(f, n); n++; continue } // the body loads the parts
 			for j := u32(0); j < g.Leaves(ty); j++ { lw.leaf[at+j] = m.FuncParamVal(f, n); n++ }
 		}
 	}
@@ -839,7 +839,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 		lw.ret = 0
 		if g.IsAggregate(fn.Result) {
 			var n u32 = 0
-			for k := u32(0); k < fn.ParamCount; k++ { n += g.words(g.TypeOf(g.Param(f, k))) }
+			for k := u32(0); k < fn.ParamCount; k++ { n += g.words(f, g.TypeOf(g.Param(f, k))) }
 			lw.ret = m.FuncParamVal(f, n)
 		}
 		lw.token = 0
@@ -866,7 +866,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 		if !lw.slots(g, m, pl, fn.Body, MaxDepth) { return false }
 		for k := u32(0); k < fn.ParamCount; k++ {
 			p := g.Param(f, k)
-			if ty := g.TypeOf(p); g.IsAggregate(ty) && g.Leaves(ty) > byAddress {
+			if ty := g.TypeOf(p); g.inMemory(f, ty) {
 				x, ok := lw.fill(g, m, ty, lw.leaf[lw.low[p]])
 				if !ok { return false }
 				lw.low[p] = x

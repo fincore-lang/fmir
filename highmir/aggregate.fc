@@ -27,6 +27,7 @@ const (
 	MaxLeaves   u32   = 4096
 	MaxParts    u32   = 4096 // of one structure
 	byAddress   u32   = 16 // an argument with more leaves goes through memory of the caller
+	maxWords    u32   = 64 // Low-MIR parameters of one function
 	maxNest     u32   = 16  // of types
 	InterpParts usize = 4194304 // leaves of all values of one run
 	maxLowLeaves usize = 4194304 // Low-MIR values in structures
@@ -308,15 +309,27 @@ func (lw *Lowering) fill(g const *Graph, m *ir.Module, ty u32, p u32) (u32, bool
 
 func lowInt2(ty u32, word u32) u32 { if ty == TBool { return ir.TyBool }; return lowInt(ty, word) }
 
-// words is the number of Low-MIR parameters for a value of type `ty`.
-func (g const *Graph) words(ty u32) u32 { if g.IsAggregate(ty) && g.Leaves(ty) > byAddress { return 1 }; return g.Leaves(ty) }
+// limitOf is the largest number of leaves that a parameter of `f` passes one by one. When
+// the function would have too many parameters, every structure goes through memory.
+func (g const *Graph) limitOf(f u32) u32 {
+	var n u32 = 0
+	for k := u32(0); k < g.Funcs[f].ParamCount; k++ { if ty := g.TypeOf(g.Param(f, k)); !g.IsAggregate(ty) || g.Leaves(ty) > byAddress { n++ } else { n += g.Leaves(ty) } }
+	if n >= maxWords { return 1 }
+	return byAddress
+}
 
-// argument adds the Low-MIR arguments for value `x`; `p` is its place in memory, if it needs one.
-func (lw *Lowering) argument(g const *Graph, m *ir.Module, x u32, p u32) u32 {
+// inMemory: a parameter of `f` with type `ty` goes through memory.
+func (g const *Graph) inMemory(f u32, ty u32) bool { return g.IsAggregate(ty) && g.Leaves(ty) > 1 && g.Leaves(ty) > g.limitOf(f) }
+
+// words is the number of Low-MIR parameters for a value of type `ty`.
+func (g const *Graph) words(f u32, ty u32) u32 { if g.inMemory(f, ty) { return 1 }; return g.Leaves(ty) }
+
+// argument adds the Low-MIR arguments of a call of `f` for value `x`; `p` is its place in memory, if it needs one.
+func (lw *Lowering) argument(g const *Graph, m *ir.Module, f u32, x u32, p u32) u32 {
 	ty := g.TypeOf(x)
 	if !g.IsAggregate(ty) { _ = m.AddArg(lw.low[x]); return 1 }
 	n := g.Leaves(ty)
-	if n > byAddress { _ = m.AddArg(p); return 1 }
+	if g.inMemory(f, ty) { _ = m.AddArg(p); return 1 }
 	for j := u32(0); j < n; j++ { _ = m.AddArg(lw.leaf[lw.low[x]+j]) }
 	return n
 }
