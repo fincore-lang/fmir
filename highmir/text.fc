@@ -37,6 +37,8 @@
 //   extern @console.put(%0: u8, %1: u8) effects [FileWrite]
 //     call @console.put(%0, %1)
 //
+// Structures and arrays as values have their own operations, see aggregate.fc.
+//
 // Parse accepts any white space between tokens; Print always writes the canonical form.
 // Parse checks syntax and names. Types, scopes and predicates are checked by Validate.
 package highmir pure
@@ -105,6 +107,12 @@ func OpName(op u8) string {
 	if op == NShl { return "shl" }
 	if op == NShr { return "shr" }
 	if op == NConv { return "convert" }
+	if op == NMake { return "make" }
+	if op == NField { return "field" }
+	if op == NWith { return "with" }
+	if op == NElem { return "elem" }
+	if op == NWithElem { return "with_elem" }
+	if op == NZero { return "zero" }
 	return "unknown"
 }
 
@@ -261,7 +269,27 @@ func (p *Printer) datalog(g const *Graph, out []byte, n const *Node, level u32) 
 	p.str(out, "}")
 }
 
+func (p *Printer) parts(g const *Graph, out []byte, t u32, depth u32) decreases(depth) {
+	if !g.IsAggregate(t) { p.base(out, t); return }
+	if depth == 0 { p.full = true; return }
+	q := g.Types[t]
+	if q.Kind == TKVec {
+		p.str(out, "array(")
+		p.num(out, q.Len)
+		p.str(out, ", ")
+		p.parts(g, out, q.Elem, depth-1)
+	} else {
+		p.str(out, "struct(")
+		for i := u32(0); i < q.Len; i++ {
+			if i > 0 { p.str(out, ", ") }
+			p.parts(g, out, g.Args[q.Pred+i], depth-1)
+		}
+	}
+	p.str(out, ")")
+}
+
 func (p *Printer) ty(g const *Graph, out []byte, t u32) {
+	if g.IsAggregate(t) { p.parts(g, out, t, maxNest); return }
 	k := g.KindOf(t)
 	if k == TKRef { p.str(out, "ref"); return }
 	if k == TKBytes { p.str(out, "bytes"); return }
@@ -404,13 +432,23 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			if g.TypeOf(n.Dst) == TBool {
 				if n.Imm != 0 { p.str(out, "true") } else { p.str(out, "false") }
 			} else { p.number(out, g.TypeOf(n.Dst), n.Const()) }
-		} else if op == NRead || op == NWrite {
+		} else if op == NMake {
+			p.str(out, " (")
+			p.list(g, out, n.ArgStart, n.ArgCount)
+			p.str(out, ")")
+		} else if op == NField || op == NWith {
+			p.str(out, " ")
+			p.val(out, n.A)
+			p.str(out, ", ")
+			p.num(out, n.Imm)
+			if op == NWith { p.str(out, ", "); p.val(out, n.B) }
+		} else if op == NRead || op == NWrite || op == NElem || op == NWithElem {
 			p.str(out, " ")
 			p.val(out, n.A)
 			p.str(out, "[")
 			p.val(out, n.B)
 			p.str(out, "]")
-			if op == NWrite { p.str(out, ", "); p.val(out, n.C) }
+			if op == NWrite || op == NWithElem { p.str(out, ", "); p.val(out, n.C) }
 		} else if op == NNewBuf {
 			p.str(out, " ")
 			p.val(out, n.A)
@@ -552,7 +590,17 @@ func (c *Comparer) sameType(a const *Graph, b const *Graph, x u32, y u32) bool {
 		return true
 	}
 	if isToken(k) && k != TKRegion { return a.Types[x].Len == b.Types[y].Len && a.Types[x].Elem == b.Types[y].Elem && a.Types[x].Excl == b.Types[y].Excl && c.sameVal(a.Types[x].Pred, b.Types[y].Pred) }
+	if a.IsAggregate(x) { return samePartsOf(a, b, x, y, maxNest) }
 	if k == TKRefined { return a.Types[x].Elem == b.Types[y].Elem && c.samePred(a, b, a.Types[x].Pred, b.Types[y].Pred, MaxDepth) }
+	return true
+}
+
+func samePartsOf(a const *Graph, b const *Graph, x u32, y u32, depth u32) bool decreases(depth) {
+	if depth == 0 || a.KindOf(x) != b.KindOf(y) { return false }
+	if !a.IsAggregate(x) { return x == y } // the scalar types have fixed numbers
+	if a.Types[x].Len != b.Types[y].Len { return false }
+	if a.KindOf(x) == TKVec { return samePartsOf(a, b, a.Types[x].Elem, b.Types[y].Elem, depth-1) }
+	for i := u32(0); i < a.Types[x].Len; i++ { if !samePartsOf(a, b, a.Args[a.Types[x].Pred+i], b.Args[b.Types[y].Pred+i], depth-1) { return false } }
 	return true
 }
 

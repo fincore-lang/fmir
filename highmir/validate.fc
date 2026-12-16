@@ -201,6 +201,7 @@ func isBoolOrInt(ty u32) bool { return ty == TBool || IsInt(ty) }
 func (c *Check) scalarType(g const *Graph, ty u32) bool {
 	k := g.KindOf(ty)
 	if isBoolOrInt(ty) || k == TKRef { return true }
+	if g.IsAggregate(ty) { return c.wholeType(g, ty, maxNest) }
 	if k == TKStep || k == TKCont {
 		t := g.Types[ty].Pred
 		if g.KindOf(g.TypeOf(t)) != TKPrompt { return c.fail(g, EType, t, "is not a prompt") }
@@ -255,6 +256,7 @@ func (c *Check) useAs(g const *Graph, v u32, want u32) bool {
 	if IsInt(want) { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
 	if k == TKBool { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
 	if k == TKRef { return c.fail2(g, v, "must have type ", want, ", it has type ", ty) }
+	if g.IsAggregate(want) { return c.fail2(g, v, "must be the same structure or array value", TNone, ", it has type ", ty) }
 	if k == TKRel { return c.fail2(g, v, "must be a relation with the right number of columns", TNone, ", it has type ", ty) }
 	return c.fail2(g, v, "must have the same function type", TNone, ", it has type ", ty)
 }
@@ -265,6 +267,8 @@ func typeWord(g const *Graph, ty u32) string {
 	if k == TKBool { return "bool" }
 	if k == TKRef { return "ref" }
 	if k == TKFn { return "fn" }
+	if k == TKStruct { return "struct" }
+	if k == TKVec { return "array" }
 	return "rel"
 }
 
@@ -356,6 +360,7 @@ func (c *Check) start(g const *Graph, n const *Node) bool {
 	if g.Erase(g.Funcs[f].Result) != how.Excl { return c.fail(g, EOperand, 0, "the result of the task has another type than the prompt has") }
 	for k := u32(2); k < g.Funcs[f].ParamCount; k++ {
 		ty := g.Erase(g.TypeOf(g.Param(f, k)))
+		if g.IsAggregate(ty) { return c.fail(g, EOperand, 0, "a task takes no structures") }
 		if isToken(g.KindOf(ty)) { if !c.placed(g, n, f, k, 2) { return false } } else if !c.useAs(g, g.Args[n.ArgStart+k-2], ty) { return false }
 	}
 	return c.dstOf(g, n, TKStep, n.A)
@@ -746,6 +751,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 		return c.useAs(g, n.A, TRef)
 	}
 	if op == NDatalog { return c.datalog(g, n) }
+	if isWhole(op) { return c.whole(g, n) }
 	if isTask(op) { return c.taskNode(g, n) }
 	return c.fail(g, ENode, 0, "unknown operation")
 }

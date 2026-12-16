@@ -1,0 +1,46 @@
+// Programs with structures and array values. fverify and fcodegen use them too.
+package wholes pure
+
+type Program struct {
+	Name string
+	Text string
+	Params u32
+	Cases [4][3]u64 // two arguments and the result; 1<<40 = a trap
+}
+
+const Trap u64 = 1099511627776
+const Count u32 = 8
+
+// Two results of one function, and fields with other widths.
+const divmod = "func @divmod(%0: u32, %1: {u32 | ne(self, 0)}) -> struct(u32, u32) {\n  %2: u32 = div %0, %1\n  %3: u32 = rem %0, %1\n  %4: struct(u32, u32) = make (%2, %3)\n  ret %4\n}\n\nfunc @f(%0: u32, %1: u32) -> u32 {\n  %2: struct(u32, u32) = call @divmod(%0, %1)\n  %3: u32 = field %2, 0\n  %4: u32 = field %2, 1\n  %5: u32 = const 1000\n  %6: u32 = mul.wrap %3, %5\n  %7: u32 = add.wrap %6, %4\n  ret %7\n}\n"
+
+// A structure inside an array inside a structure; `with` changes one part.
+const nested = "func @f(%0: u8, %1: u8) -> i64 {\n  %2: struct(bool, array(3, struct(u8, i64))) = zero\n  %3: array(3, struct(u8, i64)) = field %2, 1\n  %4: i64 = convert.wrap %0\n  %5: i64 = const -7\n  %6: i64 = mul.wrap %4, %5\n  %7: struct(u8, i64) = make (%1, %6)\n  %8: u8 = const 2\n  %9: array(3, struct(u8, i64)) = with_elem %3[%8], %7\n  %10: struct(bool, array(3, struct(u8, i64))) = with %2, 1, %9\n  %11: array(3, struct(u8, i64)) = field %10, 1\n  %12: struct(u8, i64) = elem %11[%1]\n  %13: i64 = field %12, 1\n  ret %13\n}\n"
+
+// The larger pair of two: result of `if`.
+const larger = "func @f(%0: i16, %1: i16) -> i16 {\n  %2: struct(i16, i16) = make (%0, %1)\n  %3: struct(i16, i16) = make (%1, %0)\n  %4: bool = slt %0, %1\n  %5: struct(i16, i16) = if %4 {\n    yield %3\n  } else {\n    yield %2\n  }\n  %6: i16 = field %5, 0\n  %7: i16 = field %5, 1\n  %8: i16 = sub.wrap %6, %7\n  ret %8\n}\n"
+
+// Fibonacci with a pair as the carried value and the result of the loop.
+const fib = "func @f(%0: u64) -> u64 {\n  %1: u64 = const 0\n  %2: u64 = const 1\n  %3: struct(u64, u64) = make (%1, %2)\n  %4: struct(u64, u64) = loop (%5: u64 = %0, %6: struct(u64, u64) = %3) {\n    %7: bool = eq %5, %1\n    if %7 {\n      break %6\n    } else {\n      yield\n    }\n    %8: u64 = field %6, 0\n    %9: u64 = field %6, 1\n    %10: u64 = add.wrap %8, %9\n    %11: struct(u64, u64) = make (%9, %10)\n    %12: u64 = sub.wrap %5, %2\n    next %12, %11\n  }\n  %13: u64 = field %4, 0\n  ret %13\n}\n"
+
+// A histogram in an array value with an index of the program; the index 8 traps.
+const histogram = "func @f(%0: u32, %1: u32) -> u16 {\n  %2: array(8, u16) = zero\n  %3: u32 = const 0\n  %4: u32 = const 1\n  %5: u32 = const 7\n  %6: array(8, u16) = loop (%7: u32 = %3, %8: array(8, u16) = %2) {\n    %9: bool = ult %7, %0\n    if %9 {\n      yield\n    } else {\n      break %8\n    }\n    %10: u32 = mul.wrap %7, %7\n    %11: u32 = bit_and %10, %5\n    %12: u16 = elem %8[%11]\n    %13: u16 = const 1\n    %14: u16 = add.wrap %12, %13\n    %15: array(8, u16) = with_elem %8[%11], %14\n    %16: u32 = add.wrap %7, %4\n    next %16, %15\n  }\n  %17: u16 = elem %6[%1]\n  ret %17\n}\n"
+
+// Structures as parameters through recursion, and two carried values that change places.
+const passes = "func @turn(%0: struct(u8, array(2, u8)), %1: u8) -> struct(u8, array(2, u8)) {\n  %2: u8 = const 0\n  %3: bool = eq %1, %2\n  %4: struct(u8, array(2, u8)) = if %3 {\n    yield %0\n  } else {\n    %5: array(2, u8) = field %0, 1\n    %6: u8 = const 1\n    %7: u8 = elem %5[%6]\n    %8: u8 = elem %5[%2]\n    %9: u8 = field %0, 0\n    %10: array(2, u8) = make (%9, %8)\n    %11: struct(u8, array(2, u8)) = make (%7, %10)\n    %12: u8 = sub.wrap %1, %6\n    %13: struct(u8, array(2, u8)) = call @turn(%11, %12)\n    yield %13\n  }\n  ret %4\n}\n\nfunc @f(%0: u8, %1: u8) -> u8 {\n  %2: u8 = const 5\n  %3: u8 = const 9\n  %4: array(2, u8) = make (%2, %3)\n  %5: struct(u8, array(2, u8)) = make (%0, %4)\n  %6: struct(u8, array(2, u8)) = call @turn(%5, %1)\n  %7: u8 = field %6, 0\n  ret %7\n}\n"
+
+const swaps = "func @f(%0: u16, %1: u16) -> i32 {\n  %2: i32 = const 3\n  %3: i32 = const -4\n  %4: struct(i32, bool) = zero\n  %5: struct(i32, bool) = with %4, 0, %2\n  %6: struct(i32, bool) = with %4, 0, %3\n  %7: u16 = const 0\n  %8: u16 = const 1\n  %9: i32 = loop (%10: struct(i32, bool) = %5, %11: struct(i32, bool) = %6, %12: u16 = %7) {\n    %13: bool = ult %12, %0\n    %14: i32 = field %10, 0\n    if %13 {\n      yield\n    } else {\n      break %14\n    }\n    %15: u16 = add.wrap %12, %8\n    next %11, %10, %15\n  }\n  ret %9\n}\n"
+
+// Values without parts.
+const empty = "func @unit(%0: struct()) -> struct() {\n  ret %0\n}\n\nfunc @f(%0: usize) -> usize {\n  %1: struct() = make ()\n  %2: struct() = call @unit(%1)\n  %3: array(3, struct()) = zero\n  %4: struct() = elem %3[%0]\n  %5: array(0, u8) = zero\n  %6: struct(struct(), usize, array(0, u8)) = make (%4, %0, %5)\n  %7: usize = field %6, 1\n  ret %7\n}\n"
+
+func Get(i u32) Program {
+	if i == 0 { return Program{Name: "divmod", Text: divmod, Params: 2, Cases: [4][3]u64{[3]u64{17, 5, 3002}, [3]u64{5, 17, 5}, [3]u64{9, 3, 3000}, [3]u64{1, 0, Trap}}} }
+	if i == 1 { return Program{Name: "nested", Text: nested, Params: 2, Cases: [4][3]u64{[3]u64{6, 2, 0xFFFFFFFFFFFFFFD6}, [3]u64{6, 1, 0}, [3]u64{255, 2, 0xFFFFFFFFFFFFF907}, [3]u64{6, 3, Trap}}} }
+	if i == 2 { return Program{Name: "larger", Text: larger, Params: 2, Cases: [4][3]u64{[3]u64{4, 9, 5}, [3]u64{9, 4, 5}, [3]u64{0xFFFFFFFFFFFFFFFE, 1, 3}, [3]u64{7, 7, 0}}} }
+	if i == 3 { return Program{Name: "fib", Text: fib, Params: 1, Cases: [4][3]u64{[3]u64{0, 0, 0}, [3]u64{1, 0, 1}, [3]u64{10, 0, 55}, [3]u64{90, 0, 2880067194370816120}}} }
+	if i == 4 { return Program{Name: "histogram", Text: histogram, Params: 2, Cases: [4][3]u64{[3]u64{40, 1, 20}, [3]u64{40, 4, 10}, [3]u64{40, 0, 10}, [3]u64{40, 8, Trap}}} }
+	if i == 5 { return Program{Name: "passes", Text: passes, Params: 2, Cases: [4][3]u64{[3]u64{7, 0, 7}, [3]u64{7, 1, 9}, [3]u64{7, 2, 5}, [3]u64{7, 3, 7}}} }
+	if i == 6 { return Program{Name: "swaps", Text: swaps, Params: 2, Cases: [4][3]u64{[3]u64{0, 0, 3}, [3]u64{1, 0, 0xFFFFFFFFFFFFFFFC}, [3]u64{2, 0, 3}, [3]u64{101, 0, 0xFFFFFFFFFFFFFFFC}}} }
+	return Program{Name: "empty", Text: empty, Params: 1, Cases: [4][3]u64{[3]u64{0, 0, 0}, [3]u64{2, 0, 2}, [3]u64{1, 0, 1}, [3]u64{3, 0, Trap}}}
+}

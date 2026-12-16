@@ -13,6 +13,7 @@ test:
 	$(FINC) test -v ./eval
 	$(FINC) test -v ./highmir
 	$(FINC) test -v ./highmir/ints
+	$(FINC) test -v ./highmir/wholes
 	$(FINC) test -v ./highmir/samples
 	$(FINC) test -v ./blake3
 	$(FINC) test -v ./store

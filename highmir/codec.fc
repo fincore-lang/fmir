@@ -107,10 +107,24 @@ func (e const *Encoder) ty(g const *Graph, b *Blob, t u32) {
 		e.pred(g, b, g.Types[t].Pred, MaxDepth)
 	} else if k == TKRel {
 		b.u32(g.Types[t].Len)
-	} else if k == TKFn {
+	} else if g.IsAggregate(t) { e.parts(g, b, t, maxNest) } else if k == TKFn {
 		b.u8(g.KindOf(g.Types[t].Elem))
 		b.u32(g.Types[t].Len)
 		for i := u32(0); i < g.Types[t].Len; i++ { b.u8(g.KindOf(g.Args[g.Types[t].Pred+i])) }
+	}
+}
+
+// parts writes the fields of a structure, or the length and the element of an array value.
+func (e const *Encoder) parts(g const *Graph, b *Blob, t u32, depth u32) decreases(depth) {
+	if depth == 0 { b.Full = true; return }
+	b.u32(g.Types[t].Len)
+	n := g.Types[t].Len
+	if g.KindOf(t) == TKVec { n = 1 }
+	for i := u32(0); i < n; i++ {
+		p := g.Types[t].Elem
+		if g.KindOf(t) == TKStruct { p = g.Args[g.Types[t].Pred+i] }
+		b.u8(g.KindOf(p))
+		if g.IsAggregate(p) { e.parts(g, b, p, depth-1) }
 	}
 }
 
@@ -222,7 +236,7 @@ func (e const *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decrea
 
 func hasCallee(op u8) bool { return op == NCall || op == NFuncRef || op == NStart || op == NDefer }
 
-func hasArgs(op u8) bool { return op == NStart || op == NCall || op == NCallInd || op == NLoop || op == NNext || op == NDatalog }
+func hasArgs(op u8) bool { return op == NStart || op == NCall || op == NCallInd || op == NLoop || op == NNext || op == NDatalog || op == NMake }
 
 // Body writes the canonical body of `f`. `specs` holds the spec ID of every function. After
 // the call e.deps lists the functions behind the dependency positions.
@@ -389,6 +403,7 @@ func (d *Decoder) ty(g *Graph, b const []byte) u32 {
 	if k == TKRef { return TRef }
 	if k == TKBytes { return TBytes }
 	if k == TKRel { return g.Rel(d.u32(b)) }
+	if k == TKStruct || k == TKVec { return d.parts(g, b, k, maxNest) }
 	if k == TKRegion { return g.Of(TKRegion, 0, 0) }
 	if k >= TKBuf && k <= TKQueue {
 		token := d.local(d.u32(b))
@@ -419,6 +434,25 @@ func (d *Decoder) ty(g *Graph, b const []byte) u32 {
 	}
 	d.ok = false
 	return TNone
+}
+
+// parts reads a structure or an array value behind its kind.
+func (d *Decoder) parts(g *Graph, b const []byte, k u8, depth u32) u32 decreases(depth) {
+	if depth == 0 { d.ok = false; return TNone }
+	n := d.u32(b)
+	if n > MaxParts { d.ok = false; return TNone }
+	var ps [MaxParts]u32
+	many := n
+	if k == TKVec { many = 1 }
+	for i := u32(0); i < many && i < MaxParts && d.ok; i++ {
+		x := d.u8(b)
+		if x == TKStruct || x == TKVec { ps[i] = d.parts(g, b, x, depth-1) } else if x == TKBool { ps[i] = TBool } else {
+			ps[i] = intOfKind(x)
+			if ps[i] == TNone { d.ok = false }
+		}
+	}
+	if k == TKVec { return g.Vec(n, ps[0]) }
+	return g.Struct(ps[:n])
 }
 
 func (d *Decoder) plain(b const []byte) u32 {

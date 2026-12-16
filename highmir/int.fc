@@ -140,6 +140,7 @@ func isTask(op u8) bool { return op >= NRegion && op <= NHost }
 
 // IsTask and IsToken are for other packages.
 func IsTask(op u8) bool { return isTask(op) }
+func IsWhole(op u8) bool { return isWhole(op) }
 func IsToken(k u8) bool { return isToken(k) }
 
 // Constant of a predicate or of a node as a pattern.

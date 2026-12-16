@@ -87,6 +87,8 @@ type Interp struct {
 	objs    [InterpObjs]object
 	objTop  u32
 	globals [MaxGlobals]u64
+	parts   [InterpParts]u64 // leaves of structures and array values
+	partTop u32
 	effects u32 // writes, allocations and stores so far
 	result  u64
 	carry   [64]u64
@@ -291,6 +293,7 @@ func (in *Interp) loop(g const *Graph, f u32, base u32, n const *Node, id u32, d
 	oldFx := in.effects
 	var age u32 = 0
 	var span u32 = 1
+	base0 := in.partTop
 	for round := u32(0); round <= in.max; round++ {
 		var now [64]u64
 		for k := u32(0); k < cnt; k++ { now[k] = in.carry[k] }
@@ -304,7 +307,8 @@ func (in *Interp) loop(g const *Graph, f u32, base u32, n const *Node, id u32, d
 		trap = TrapNext
 		if round > 0 {
 			same := in.effects == oldFx
-			for k := u32(0); k < cnt && same; k++ { same = old[k] == now[k] }
+			// The place of a structure is not its content.
+			for k := u32(0); k < cnt && same; k++ { same = old[k] == now[k] && !g.IsAggregate(g.TypeOf(g.Args[n.ArgStart+cnt+k])) }
 			if same { _ = in.stop(RunEndless, TrapNone, f, id); return 0, sigStop }
 		}
 		if age == 0 || age == span {
@@ -317,7 +321,11 @@ func (in *Interp) loop(g const *Graph, f u32, base u32, n const *Node, id u32, d
 		mark := in.memTop
 		x, sig := in.region(g, f, base, n.Then, depth-1)
 		in.memTop = mark // a local array is not visible in the next iteration
-		if sig == sigNext { continue }
+		if sig == sigNext {
+			if !in.settleCarried(g, n, &in.carry, base0) { _ = in.stop(RunLimit, TrapNone, f, id); return 0, sigStop }
+			continue
+		}
+		if sig == sigBreak { x = in.settle(g, g.TypeOf(n.Dst), x, base0) }
 		if sig == sigBreak && n.Dst != 0 && !in.enter(g, base, g.TypeOf(n.Dst), x, TrapBreak, f, in.exit) { return 0, sigStop }
 		return x, sig
 	}
@@ -394,6 +402,8 @@ func (in *Interp) region(g const *Graph, f u32, base u32, r u32, depth u32) (u64
 			var c u64 = 0
 			if n.C != 0 { c = in.slots[base+g.Values[n.C].Local] }
 			v, ok = in.array(g, &n, a, b, c, f, id)
+		} else if isWhole(op) {
+			v, ok = in.wholeNode(g, base, &n, f, id)
 		} else if op == NDatalog {
 			v, ok = in.solve(g, base, &n, f, id)
 		} else if isTask(op) { ok = in.stop(RunInvalid, TrapNone, f, id) } else { // Machine runs tasks
@@ -511,12 +521,14 @@ func (in *Interp) outside(g const *Graph, f u32, base u32) (u64, bool) {
 func (in *Interp) call(g const *Graph, f u32, base u32, depth u32) (u64, bool) decreases(depth) {
 	if depth == 0 { return 0, in.stop(RunLimit, TrapNone, f, 0) }
 	mark := in.memTop
+	parts := in.partTop
 	for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
 		if !in.enter(g, base, g.TypeOf(g.Param(f, k)), in.slots[base+k], TrapParam, f, 0) { return 0, false }
 	}
 	if g.Funcs[f].Extern { return in.outside(g, f, base) }
 	v, sig := in.region(g, f, base, g.Funcs[f].Body, depth-1)
 	in.memTop = mark
+	if sig == sigRet { v = in.settle(g, g.Funcs[f].Result, v, parts) }
 	if sig != sigRet || !in.enter(g, base, g.Funcs[f].Result, v, TrapResult, f, 0) { return 0, false }
 	return v, true
 }
@@ -537,6 +549,7 @@ func (in *Interp) Run(g const *Graph, lay Layout, f u32, args const []u64, maxSt
 	in.slotTop = 0
 	in.Out.N = 0
 	in.memTop = 0
+	in.partTop = 0
 	in.heapTop = 0
 	in.cellTop = 0
 	in.objTop = 0
@@ -553,6 +566,7 @@ func (in *Interp) Run(g const *Graph, lay Layout, f u32, args const []u64, maxSt
 	for k := usize(0); k < len(args); k++ {
 		ty := g.Erase(g.TypeOf(g.Param(f, u32(k))))
 		kind := g.KindOf(ty)
+		if g.IsAggregate(ty) { return Outcome{Status: RunInvalid} } // it has no pattern
 		lim := args[k]
 		if kind == TKBool { lim = 1 }
 		if IsInt(ty) && !Fits(ty, args[k], in.lay.Word) { return Outcome{Status: RunInvalid} }

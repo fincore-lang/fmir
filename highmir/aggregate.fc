@@ -1,0 +1,370 @@
+// Structures and arrays as values (`highmir/aggregate.fc`), step 2 of the memory model.
+//
+//   struct(T, U, ...)    fields with their own types; also the several results of a function
+//   array(N, T)          N elements of one type
+//
+// The parts are bool, integers, structures and arrays. A value never changes: `with` and
+// `with_elem` give a new value. It has no address, so no other name can see a change. The local
+// array of `alloc` with the type [N]T is something else: it is memory.
+//
+//   %3: struct(i32, bool) = make (%1, %2)   all parts in their order
+//   %4: struct(i32, bool) = zero
+//   %5: i32 = field %3, 0
+//   %6: struct(i32, bool) = with %3, 0, %1
+//   %7: T = elem %a[%i]                     an index out of bounds traps
+//   %8: array(N, T) = with_elem %a[%i], %v
+//
+// A value is the list of its scalar parts, the leaves. Every stage works with leaves: the
+// interpreters keep them in one table, the proofs have one term for each, and the lowering one
+// Low-MIR value. So a value has at most MaxLeaves of them.
+package highmir pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	MaxLeaves   u32   = 256
+	MaxParts    u32   = 256 // of one structure
+	maxNest     u32   = 16  // of types
+	InterpParts usize = 262144 // leaves of all values of one run
+	maxLowLeaves usize = 262144 // Low-MIR values in structures
+)
+
+// IsAggregate: the type is a structure or an array value.
+func (g const *Graph) IsAggregate(ty u32) bool { k := g.KindOf(ty); return k == TKStruct || k == TKVec }
+
+func isWhole(op u8) bool { return op >= NMake && op <= NZero }
+
+// Leaves returns the number of scalar parts; a scalar is one.
+func (g const *Graph) Leaves(ty u32) u32 {
+	if g.IsAggregate(ty) { return g.Types[ty].Excl }
+	if ty == TNone { return 0 }
+	return 1
+}
+
+// PartType returns the type of field or element `i`.
+func (g const *Graph) PartType(ty u32, i u32) u32 {
+	t := g.Types[ty]
+	if i >= t.Len { return TNone }
+	if t.Kind == TKStruct { return g.Args[t.Pred+i] }
+	return t.Elem
+}
+
+// LeafAt returns the first leaf of part `i`.
+func (g const *Graph) LeafAt(ty u32, i u32) u32 {
+	t := g.Types[ty]
+	if t.Kind != TKStruct { return i * g.Leaves(t.Elem) }
+	var n u32 = 0
+	for k := u32(0); k < i && k < t.Len; k++ { n += g.Leaves(g.Args[t.Pred+k]) }
+	return n
+}
+
+// LeafType returns the scalar type of leaf `k`.
+func (g const *Graph) LeafType(ty u32, k u32) u32 {
+	for step := u32(0); step <= maxNest && g.IsAggregate(ty); step++ {
+		t := g.Types[ty]
+		if t.Kind == TKVec {
+			n := g.Leaves(t.Elem)
+			if n == 0 { return TNone }
+			k = k % n
+			ty = t.Elem
+			continue
+		}
+		next := TNone
+		for i := u32(0); i < t.Len; i++ {
+			p := g.Args[t.Pred+i]
+			n := g.Leaves(p)
+			if k < n { next = p; break }
+			k -= n
+		}
+		ty = next
+	}
+	return g.Erase(ty)
+}
+
+// plus adds leaf numbers and stays above the limit.
+func plusLeaves(a u32, b u32) u32 { if a > MaxLeaves || b > MaxLeaves { return MaxLeaves + 1 }; return a + b }
+
+// Struct returns the structure type with these fields. Equal types have one number.
+func (g *Graph) Struct(parts const []u32) u32 {
+	n := u32(len(parts))
+	for i := firstType; i < g.TypeCount; i++ {
+		if g.Types[i].Kind != TKStruct || g.Types[i].Len != n { continue }
+		same := true
+		for k := u32(0); k < n && same; k++ { same = g.Args[g.Types[i].Pred+k] == g.Erase(parts[k]) }
+		if same { return i }
+	}
+	start := g.ArgCount
+	if usize(start)+len(parts) > MaxArgs { g.Full = true; return TNone }
+	var leaves u32 = 0
+	for k := u32(0); k < n; k++ {
+		p := g.Erase(parts[k])
+		g.Args[start+k] = p
+		leaves = plusLeaves(leaves, g.Leaves(p))
+	}
+	g.ArgCount += n
+	return g.addType(Type{Kind: TKStruct, Len: n, Pred: start, Excl: leaves})
+}
+
+// Vec returns the type of an array value.
+func (g *Graph) Vec(n u32, elem u32) u32 {
+	elem = g.Erase(elem)
+	for i := firstType; i < g.TypeCount; i++ { if g.Types[i].Kind == TKVec && g.Types[i].Elem == elem && g.Types[i].Len == n { return i } }
+	leaves := g.Leaves(elem)
+	if leaves != 0 { if n > MaxLeaves { leaves = MaxLeaves + 1 } else { leaves = leaves * n } }
+	return g.addType(Type{Kind: TKVec, Elem: elem, Len: n, Excl: leaves})
+}
+
+func (g *Graph) Make(r u32, ty u32, parts const []u32) u32 {
+	start := g.withArgs(parts)
+	return g.value(g.add(r, Node{Op: NMake, ArgStart: start, ArgCount: u32(len(parts))}, ty))
+}
+
+func (g *Graph) Zero(r u32, ty u32) u32 {
+	if ty == TBool { return g.ConstBool(r, false) }
+	if IsInt(ty) { return g.ConstInt(r, ty, 0) }
+	return g.value(g.add(r, Node{Op: NZero}, ty))
+}
+
+func (g *Graph) Field(r u32, v u32, i u32) u32 { return g.value(g.add(r, Node{Op: NField, A: v, Imm: i}, g.PartType(g.TypeOf(v), i))) }
+func (g *Graph) With(r u32, v u32, i u32, x u32) u32 { return g.value(g.add(r, Node{Op: NWith, A: v, Imm: i, B: x}, g.TypeOf(v))) }
+func (g *Graph) Elem(r u32, v u32, idx u32) u32 { return g.value(g.add(r, Node{Op: NElem, A: v, B: idx}, g.Types[g.TypeOf(v)].Elem)) }
+func (g *Graph) WithElem(r u32, v u32, idx u32, x u32) u32 { return g.value(g.add(r, Node{Op: NWithElem, A: v, B: idx, C: x}, g.TypeOf(v))) }
+
+// wholeType checks a structure or an array type.
+func (c *Check) wholeType(g const *Graph, ty u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return c.fail(g, EType, 0, "a structure is nested too deep") }
+	t := g.Types[ty]
+	if t.Excl > MaxLeaves { return c.fail(g, EType, 0, "a structure or an array value has up to 256 scalar parts") }
+	if t.Kind == TKStruct && (t.Len > MaxParts || u64(t.Pred)+u64(t.Len) > u64(g.ArgCount)) { return c.fail(g, EType, 0, "a structure has up to 256 fields") }
+	for k := u32(0); k < t.Len; k++ {
+		p := g.PartType(ty, k)
+		if g.IsAggregate(p) { if !c.wholeType(g, p, depth-1) { return false } } else if !isBoolOrInt(p) { return c.fail(g, EType, 0, "the parts of a structure are bool, integers, structures and arrays") }
+		if t.Kind == TKVec { break }
+	}
+	return true
+}
+
+// whole checks the operations of this file.
+func (c *Check) whole(g const *Graph, n const *Node) bool {
+	op := n.Op
+	dst := g.TypeOf(n.Dst)
+	if op == NMake || op == NZero {
+		if !g.IsAggregate(dst) { return c.fail(g, EType, 0, "the result must be a structure or an array value") }
+		if !c.wholeType(g, dst, maxNest) { return false }
+		if op == NZero { return true }
+		if n.ArgCount != g.Types[dst].Len || u64(n.ArgStart)+u64(n.ArgCount) > u64(g.ArgCount) { return c.fail(g, EArgCount, 0, "one value is needed for each part") }
+		for k := u32(0); k < n.ArgCount; k++ { if !c.useAs(g, g.Args[n.ArgStart+k], g.PartType(dst, k)) { return false } }
+		return true
+	}
+	if !c.use(g, n.A) { return false }
+	ty := g.TypeOf(n.A)
+	if op == NField || op == NWith {
+		if g.KindOf(ty) != TKStruct { return c.fail(g, EOperand, n.A, "must be a structure") }
+		if n.Imm >= g.Types[ty].Len { return c.fail(g, ENode, 0, "the structure has no such field") }
+		if op == NField { return c.dstIs(g, g.PartType(ty, n.Imm)) }
+		return c.useAs(g, n.B, g.PartType(ty, n.Imm)) && c.dstIs(g, ty)
+	}
+	if g.KindOf(ty) != TKVec { return c.fail(g, EOperand, n.A, "must be an array value") }
+	if !c.useIndex(g, n.B) { return false }
+	if op == NElem { return c.dstIs(g, g.Types[ty].Elem) }
+	return c.useAs(g, n.C, g.Types[ty].Elem) && c.dstIs(g, ty)
+}
+
+// Interpreter: the pattern of an aggregate is the place of its first leaf in `parts`.
+
+func (in *Interp) room(leaves u32, f u32, id u32) (u32, bool) {
+	at := in.partTop
+	if usize(at)+usize(leaves) > InterpParts { return 0, in.stop(RunLimit, TrapNone, f, id) }
+	in.partTop += leaves
+	return at, true
+}
+
+// put writes value `v` of type `ty` from leaf `at` on.
+func (in *Interp) putPart(g const *Graph, ty u32, at u32, v u64) {
+	if !g.IsAggregate(ty) { in.parts[at] = v; return }
+	for k := u32(0); k < g.Leaves(ty); k++ { in.parts[at+k] = in.parts[u32(v)+k] }
+}
+
+func (in const *Interp) getPart(g const *Graph, ty u32, at u32) u64 {
+	if g.IsAggregate(ty) { return u64(at) }
+	return in.parts[at]
+}
+
+// wholeNode runs one operation for the values at `base`.
+func (in *Interp) wholeNode(g const *Graph, base u32, n const *Node, f u32, id u32) (u64, bool) {
+	op := n.Op
+	dst := g.TypeOf(n.Dst)
+	if op == NMake || op == NZero {
+		at, ok := in.room(g.Leaves(dst), f, id)
+		if !ok { return 0, false }
+		if op == NZero { for k := u32(0); k < g.Leaves(dst); k++ { in.parts[at+k] = 0 } }
+		for k := u32(0); k < n.ArgCount; k++ {
+			v := g.Args[n.ArgStart+k]
+			in.putPart(g, g.PartType(dst, k), at+g.LeafAt(dst, k), in.slots[base+g.Values[v].Local])
+		}
+		return u64(at), true
+	}
+	a := u32(in.slots[base+g.Values[n.A].Local])
+	ty := g.TypeOf(n.A)
+	i := u64(n.Imm)
+	v := n.B
+	if op == NElem || op == NWithElem {
+		i = in.slots[base+g.Values[n.B].Local]
+		v = n.C
+		if i >= u64(g.Types[ty].Len) { return 0, in.stop(RunTrap, TrapBounds, f, id) }
+	}
+	first := g.LeafAt(ty, u32(i))
+	if op == NField || op == NElem { return in.getPart(g, dst, a+first), true }
+	at, ok := in.room(g.Leaves(ty), f, id)
+	if !ok { return 0, false }
+	in.putPart(g, ty, at, u64(a))
+	in.putPart(g, g.PartType(ty, u32(i)), at+first, in.slots[base+g.Values[v].Local])
+	return u64(at), true
+}
+
+// settle moves a value that leaves a call or a loop down to leaf `mark` and frees the rest.
+// Values below the mark are older and stay.
+func (in *Interp) settle(g const *Graph, ty u32, v u64, mark u32) u64 {
+	in.partTop = mark
+	if !g.IsAggregate(ty) || v < u64(mark) { return v }
+	n := g.Leaves(ty)
+	for k := u32(0); k < n; k++ { in.parts[mark+k] = in.parts[u32(v)+k] } // never upwards
+	in.partTop = mark + n
+	return u64(mark)
+}
+
+// settleCarried does the same for the values of `next` in `vals`.
+func (in *Interp) settleCarried(g const *Graph, n const *Node, vals *[64]u64, mark u32) bool {
+	var need u32 = 0
+	for k := u32(0); k < n.ArgCount && k < 64; k++ {
+		ty := g.TypeOf(g.Args[n.ArgStart+n.ArgCount+k])
+		if g.IsAggregate(ty) && vals[k] >= u64(mark) { need += g.Leaves(ty) }
+	}
+	if need == 0 { in.partTop = mark; return true }
+	// They can overlap and change places, so they go through the free part of the table.
+	top := in.partTop
+	if usize(top)+usize(need) > InterpParts { return false }
+	at := top
+	for k := u32(0); k < n.ArgCount && k < 64; k++ {
+		ty := g.TypeOf(g.Args[n.ArgStart+n.ArgCount+k])
+		if !g.IsAggregate(ty) || vals[k] < u64(mark) { continue }
+		in.putPart(g, ty, at, vals[k])
+		vals[k] = u64(mark + (at - top))
+		at += g.Leaves(ty)
+	}
+	for k := u32(0); k < need; k++ { in.parts[mark+k] = in.parts[top+k] }
+	in.partTop = mark + need
+	return true
+}
+
+// Lowering: lw.low of an aggregate is the index of its first leaf in lw.leaf.
+
+func (lw *Lowering) leaves(n u32) (u32, bool) {
+	at := lw.leafN
+	if usize(at)+usize(n) > maxLowLeaves { lw.Error = "too many parts of structures in one program"; return 0, false }
+	lw.leafN += n
+	return at, true
+}
+
+// copyPart writes the Low-MIR values of `v` with type `ty` from leaf `at` on.
+func (lw *Lowering) copyPart(g const *Graph, ty u32, at u32, v u32) {
+	if !g.IsAggregate(ty) { lw.leaf[at] = v; return }
+	for k := u32(0); k < g.Leaves(ty); k++ { lw.leaf[at+k] = lw.leaf[v+k] }
+}
+
+func (lw *Lowering) part(g const *Graph, ty u32, at u32) u32 { if g.IsAggregate(ty) { return at }; return lw.leaf[at] }
+
+// area allocates 8 bytes for each leaf of type `ty`.
+func (lw *Lowering) area(g const *Graph, m *ir.Module, ty u32) u32 {
+	n := g.Leaves(ty)
+	if n == 0 { return 0 }
+	at := m.Types.InternArray(ir.TyI64, n)
+	site := m.AddAllocSite(lw.fid, at, n)
+	if site == 0 || at == ir.TyInvalid { lw.Error = "Low-MIR allocation or type table is full"; return 0 }
+	lw.FrameSlots[lw.fid] += n * 8
+	return lw.emit(m, ir.Inst{Op: ir.OpAlloca, TypeID: at, A: site}, m.Types.InternPtr(at, ir.AddrStack, true))
+}
+
+// place gives the address for a callee; a value without parts needs none.
+func (lw *Lowering) place(m *ir.Module, p u32) u32 {
+	if p == 0 { return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastIntToPtr, A: lw.num(m, 0)}, ir.TyRawPtr) }
+	return lw.emit(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastBitcast, A: p}, ir.TyRawPtr)
+}
+
+// spill stores the leaves of `v` at `p`, and fill loads them.
+func (lw *Lowering) spill(g const *Graph, m *ir.Module, ty u32, v u32, p u32) {
+	for k := u32(0); k < g.Leaves(ty); k++ { _ = lw.emit(m, ir.Inst{Op: ir.OpStore, TypeID: lowInt2(g.LeafType(ty, k), lw.lay.Word), A: p, B: lw.leaf[v+k], C: k * 8}, ir.TyVoid) }
+}
+
+func (lw *Lowering) fill(g const *Graph, m *ir.Module, ty u32, p u32) (u32, bool) {
+	n := g.Leaves(ty)
+	at, ok := lw.leaves(n)
+	if !ok { return 0, false }
+	for k := u32(0); k < n; k++ { lw.leaf[at+k] = lw.emit(m, ir.Inst{Op: ir.OpLoad, A: p, B: k * 8}, lowInt2(g.LeafType(ty, k), lw.lay.Word)) }
+	return at, true
+}
+
+func lowInt2(ty u32, word u32) u32 { if ty == TBool { return ir.TyBool }; return lowInt(ty, word) }
+
+// wholeNode translates one operation.
+func (lw *Lowering) wholeNode(g const *Graph, m *ir.Module, n const *Node) (u32, bool) {
+	op := n.Op
+	dst := g.TypeOf(n.Dst)
+	if op == NMake || op == NZero {
+		at, ok := lw.leaves(g.Leaves(dst))
+		if !ok { return 0, false }
+		if op == NZero { for k := u32(0); k < g.Leaves(dst); k++ { lw.leaf[at+k] = m.EmitConstInt(lw.block, lowInt2(g.LeafType(dst, k), lw.lay.Word), 0) } }
+		for k := u32(0); k < n.ArgCount; k++ { lw.copyPart(g, g.PartType(dst, k), at+g.LeafAt(dst, k), lw.low[g.Args[n.ArgStart+k]]) }
+		return at, true
+	}
+	ty := g.TypeOf(n.A)
+	a := lw.low[n.A]
+	i := n.Imm
+	v := n.B
+	if op == NElem || op == NWithElem {
+		v = n.C
+		k, known := g.indexOf(n.B)
+		if !known || k >= u64(g.Types[ty].Len) { return lw.dynamic(g, m, n) }
+		i = u32(k)
+	}
+	first := g.LeafAt(ty, i)
+	if op == NField || op == NElem { return lw.part(g, dst, a+first), true }
+	at, ok := lw.leaves(g.Leaves(ty))
+	if !ok { return 0, false }
+	lw.copyPart(g, ty, at, a)
+	lw.copyPart(g, g.PartType(ty, i), at+first, lw.low[v])
+	return at, true
+}
+
+// indexOf: the value of a constant index.
+func (g const *Graph) indexOf(v u32) (u64, bool) {
+	if !g.IsConst(v) { return 0, false }
+	return g.Nodes[g.Values[v].Def].Const(), true
+}
+
+// needsArea: the index is not known here, so the value goes through memory.
+func (g const *Graph) needsArea(n const *Node) bool {
+	if n.Op != NElem && n.Op != NWithElem { return false }
+	k, known := g.indexOf(n.B)
+	return !known || k >= u64(g.Types[g.TypeOf(n.A)].Len)
+}
+
+// dynamic puts the array into memory and uses the address of the element.
+func (lw *Lowering) dynamic(g const *Graph, m *ir.Module, n const *Node) (u32, bool) {
+	ty := g.TypeOf(n.A)
+	elem := g.Types[ty].Elem
+	idx := lw.wide(m, lw.low[n.B], g.Erase(g.TypeOf(n.B)))
+	lw.assertTrue(m, lw.cmp(m, ir.CmpULt, idx, lw.num(m, i64(g.Types[ty].Len))), ir.AssertBounds, "array index out of bounds")
+	if g.Leaves(elem) == 0 || g.Leaves(ty) == 0 { return lw.leafN, true } // nothing to move
+	p := lw.slot[n.Dst]
+	lw.spill(g, m, ty, lw.low[n.A], p)
+	q := lw.emit(m, ir.Inst{Op: ir.OpIndexAddr, A: p, B: idx, C: g.Leaves(elem) * 8}, ir.TyRawPtr)
+	if n.Op == NElem {
+		if g.IsAggregate(elem) { return lw.fill(g, m, elem, q) }
+		return lw.emit(m, ir.Inst{Op: ir.OpLoad, A: q}, lowInt2(elem, lw.lay.Word)), true
+	}
+	if g.IsAggregate(elem) { lw.spill(g, m, elem, lw.low[n.C], q) } else { _ = lw.emit(m, ir.Inst{Op: ir.OpStore, TypeID: lowInt2(elem, lw.lay.Word), A: q, B: lw.low[n.C]}, ir.TyVoid) }
+	return lw.fill(g, m, ty, p)
+}

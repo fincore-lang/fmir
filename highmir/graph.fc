@@ -70,6 +70,9 @@ const (
 	TKUsize   u8 = 23
 	TKBytes   u8 = 24
 	TKIsize   u8 = 25
+	// Values with parts, see aggregate.fc. Excl = number of scalar parts.
+	TKStruct  u8 = 26 // Len field types at Args[Pred..]
+	TKVec     u8 = 27 // Len values of type Elem
 	tkSuspOf    u8 = 65 // only in canonical bytes: TKSusp with other types than u8
 	tkFnWithout u8 = 64 // only in canonical bytes: TKFn with excluded effects
 
@@ -166,6 +169,14 @@ const (
 	NShl  u8 = 57 // Dst = A << B
 	NShr  u8 = 58 // Dst = A >> B with the sign of A for a signed type
 	NConv u8 = 59 // Dst = A as the type of Dst, overflow rule in Mode
+
+	// Structures and arrays as values, see aggregate.fc
+	NMake     u8 = 60 // Dst = the parts Args
+	NField    u8 = 61 // Dst = field Imm of A
+	NWith     u8 = 62 // Dst = A with field Imm = B
+	NElem     u8 = 63 // Dst = A[B]
+	NWithElem u8 = 64 // Dst = A with [B] = C
+	NZero     u8 = 65 // Dst = 0 and false in every part
 
 	MaxTasks     u32   = 255
 	MaxRules     usize = 1024

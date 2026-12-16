@@ -176,7 +176,37 @@ func (p *Parser) scalar(t const []byte) (u32, bool) {
 	return TNone, p.fail("expected an integer type or bool")
 }
 
+// part parses a scalar, struct(...) or array(N, T).
+func (p *Parser) part(g *Graph, t const []byte, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, p.fail("a structure is nested too deep") }
+	if p.isWord(t, "array") {
+		p.next(t)
+		if !p.want(t, '(', "expected ( after array") { return 0, false }
+		n, ok := p.number(t)
+		if !ok || !p.want(t, ',', "expected , before the element type") { return 0, false }
+		e, okE := p.part(g, t, depth-1)
+		if !okE || !p.want(t, ')', "expected ) after the element type") { return 0, false }
+		return g.Vec(n, e), true
+	}
+	if !p.isWord(t, "struct") { return p.scalar(t) }
+	p.next(t)
+	if !p.want(t, '(', "expected ( after struct") { return 0, false }
+	var ps [MaxParts]u32
+	n := u32(0)
+	for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
+		if n > 0 && !p.want(t, ',', "expected , between field types") { return 0, false }
+		x, ok := p.part(g, t, depth-1)
+		if !ok { return 0, false }
+		if n >= MaxParts { return 0, p.fail("a structure has up to 256 fields") }
+		ps[n] = x
+		n++
+	}
+	p.next(t)
+	return g.Struct(ps[:n]), true
+}
+
 func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
+	if p.isWord(t, "struct") || p.isWord(t, "array") { return p.part(g, t, maxNest) }
 	if p.isPunct('[') {
 		p.next(t)
 		n, okN := p.number(t)
@@ -686,6 +716,46 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 	} else if p.isWord(t, "alloc") {
 		p.next(t)
 		n.Op = NAlloc
+	} else if p.isWord(t, "zero") {
+		p.next(t)
+		n.Op = NZero
+	} else if p.isWord(t, "make") {
+		p.next(t)
+		var vs [MaxParts]u32
+		if !p.want(t, '(', "expected ( before the parts") { return false }
+		k, ok := p.values(t, vs[:], ')')
+		if !ok { return false }
+		n = Node{Op: NMake, ArgStart: g.withArgs(vs[:k]), ArgCount: u32(k)}
+	} else if p.isWord(t, "field") || p.isWord(t, "with") {
+		n.Op = NField
+		if p.isWord(t, "with") { n.Op = NWith }
+		p.next(t)
+		a, ok := p.value(t)
+		if !ok || !p.want(t, ',', "expected , before the field number") { return false }
+		k, okK := p.number(t)
+		if !okK { return false }
+		n.A = a
+		n.Imm = k
+		if n.Op == NWith {
+			if !p.want(t, ',', "expected , before the new value") { return false }
+			b, okB := p.value(t)
+			if !okB { return false }
+			n.B = b
+		}
+	} else if p.isWord(t, "elem") || p.isWord(t, "with_elem") {
+		n.Op = NElem
+		if p.isWord(t, "with_elem") { n.Op = NWithElem }
+		p.next(t)
+		a, b, ok := p.indexed(t)
+		if !ok { return false }
+		n.A = a
+		n.B = b
+		if n.Op == NWithElem {
+			if !p.want(t, ',', "expected , before the new value") { return false }
+			c, okC := p.value(t)
+			if !okC { return false }
+			n.C = c
+		}
 	} else if p.isWord(t, "nil") {
 		p.next(t)
 		n.Op = NNil
