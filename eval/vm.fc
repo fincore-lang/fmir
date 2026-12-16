@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	VMMaxMem      usize = 262144 // 256 KiB flat virtual memory
+	VMMaxMem      usize = 2097152 // flat virtual memory
 	VMMaxFrames   usize = 256
 	VMTrace       usize = 262144
 	VMMaxVals     usize = 4096
@@ -25,15 +25,15 @@ const (
 	// Memory layout inside VMState.Mem:
 	//   [0x0000..0x00FF) : null guard page (deref = trap!)
 	//   [0x0100..0x3FFF) : globals & rodata
-	//   [0x4000..0x7FFF) : stack (upward bump per call frame)
-	//   [0x8000..0xBFFF) : Tier-1 scoped region bump arena
-	//   [0xC000..0xFFFF) : Tier-2 linear/RC heap objects
-	//   [0x10000..]      : globals that do not fit below the stack
+	//   [0x4000..0x7FFFF) : stack (upward bump per call frame)
+	//   [0x80000..0x8FFFF) : Tier-1 scoped region bump arena
+	//   [0x90000..0x9FFFF) : Tier-2 linear/RC heap objects
+	//   [0xA0000..]      : globals that do not fit below the stack
 	VMGlobBase   u32 = 0x0100
 	VMStackBase  u32 = 0x4000
-	VMRegionBase u32 = 0x8000
-	VMHeapBase   u32 = 0xC000
-	VMHeapEnd    u32 = 0x10000
+	VMRegionBase u32 = 0x80000
+	VMHeapBase   u32 = 0x90000
+	VMHeapEnd    u32 = 0xA0000
 	vmFuncBase   i64 = 0x40000000 // function address = vmFuncBase + FuncID
 )
 
@@ -84,6 +84,7 @@ type fiber struct {
 type Result struct {
 	OK          bool
 	Trap        bool
+	Exited      bool // a primitive ended the program; IntVal is the status
 	TrapCode    u8 // 1=OOB/null, 2=div0, 3=assert, 4=UAF/double-free, 5=fuel, 6=unreachable, 7=operation that EvalVM does not support
 	IntVal      i64
 	FloatVal    f64
@@ -378,6 +379,33 @@ func (vm *VM) restoreTo(mark u32) {
 }
 
 // Run executes function `funcID` with integer `args` up to `maxSteps` fuel.
+// record writes a call of a function without blocks: function, number of words that follow,
+// arguments. A pointer stands for the bytes behind it, and the next argument is their number.
+func (vm *VM) record(m const *ir.Module, ins const *ir.Inst) bool {
+	if usize(vm.OutN)+usize(ins.C)+2 > VMTrace { return false }
+	at := vm.OutN + 1
+	vm.Out[vm.OutN] = u64(ins.A)
+	vm.OutN += 2
+	for k := u32(0); k < ins.C; k++ {
+		a := m.Args[ins.B+k]
+		v := u64(vm.Vals[a])
+		if m.Types.Types[m.ValType[a]].Kind != ir.TKPtr || k+1 >= ins.C {
+			if usize(vm.OutN) >= VMTrace { return false }
+			vm.Out[vm.OutN] = v
+			vm.OutN++
+			continue
+		}
+		k++
+		n := u64(vm.Vals[m.Args[ins.B+k]])
+		if n > u64(VMMaxMem) || v > u64(VMMaxMem)-n || usize(vm.OutN)+usize(n)+1 > VMTrace { return false }
+		vm.Out[vm.OutN] = n
+		vm.OutN++
+		for i := u64(0); i < n; i++ { vm.Out[vm.OutN] = u64(vm.Mem[usize(v+i)]); vm.OutN++ }
+	}
+	vm.Out[at] = u64(vm.OutN - at - 1)
+	return true
+}
+
 // canonical extends the low bits of `v` to 64 bits by the sign of an integer type, like the
 // backends do. Values of other types do not change.
 func canonical(m const *ir.Module, ty u32, v i64) i64 {
@@ -713,11 +741,8 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			callee := m.Funcs[ins.A]
 			if callee.BlockCount == 0 && op == ir.OpCall {
 				// Code of the target: the call is recorded, its result is 0.
-				if usize(vm.OutN)+usize(ins.C)+2 > VMTrace { return Result{Trap: true, TrapCode: 5, Steps: step} }
-				vm.Out[vm.OutN] = u64(ins.A)
-				vm.Out[vm.OutN+1] = u64(ins.C)
-				vm.OutN += 2
-				for k := u32(0); k < ins.C; k++ { vm.Out[vm.OutN] = u64(vm.Vals[m.Args[ins.B+k]]); vm.OutN++ }
+				if !vm.record(m, &ins) { return Result{Trap: true, TrapCode: 5, Steps: step} }
+				if callee.RetTypeID == ir.TyNever { return Result{OK: true, Exited: true, IntVal: vm.Vals[m.Args[ins.B]], Steps: step} }
 				if ins.Dst != 0 { vm.Vals[ins.Dst] = 0 }
 				continue
 			}

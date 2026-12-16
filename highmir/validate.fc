@@ -310,6 +310,12 @@ func (c *Check) args(g const *Graph, n const *Node, callee u32, fnTy u32) bool {
 		var ty u32 = TNone
 		if fnTy != TNone { ty = g.Args[g.Types[fnTy].Pred+k] } else { ty = g.Erase(g.TypeOf(g.Param(callee, k))) }
 		if ty == TNone { ty = TU8 }
+		if ty == TBytes {
+			v := g.Args[n.ArgStart+k]
+			if !c.use(g, v) { return false }
+			if q := g.Types[g.TypeOf(v)]; q.Kind != TKArray || q.Elem != TU8 { return c.fail(g, EOperand, v, "must be a local array of u8") }
+			continue
+		}
 		if g.KindOf(ty) == TKArray { ty = TU8 } // the callee reports its own signature
 		if !c.useAs(g, g.Args[n.ArgStart+k], ty) { return false }
 	}
@@ -761,6 +767,7 @@ func (c *Check) function(g const *Graph, f u32) bool {
 	// A parameter type can refer to earlier parameters, the result type to all of them.
 	for k := u32(0); k < fn.ParamCount; k++ {
 		p := g.Param(f, k)
+		if g.TypeOf(p) == TBytes && fn.Extern { c.open(p); continue }
 		if pk := g.KindOf(g.TypeOf(p)); pk == TKRegion { c.open(p); continue } else if pk == TKBuf || pk == TKSusp {
 			r := g.Types[g.TypeOf(p)].Pred
 			if !c.use(g, r) { return false }
@@ -774,7 +781,14 @@ func (c *Check) function(g const *Graph, f u32) bool {
 	}
 	if fn.Result != TNone && !c.scalarType(g, fn.Result) { return false }
 	if fn.Extern {
-		for k := u32(0); k < fn.ParamCount; k++ { if !isBoolOrInt(g.Erase(g.TypeOf(g.Param(f, k)))) { return c.fail(g, EType, g.Param(f, k), "a primitive of the target takes only integers and bool") } }
+		for k := u32(0); k < fn.ParamCount; k++ {
+			if g.TypeOf(g.Param(f, k)) == TBytes {
+				if k+1 >= fn.ParamCount || g.TypeOf(g.Param(f, k+1)) != TUsize { return c.fail(g, EType, g.Param(f, k), "needs its number of bytes as the next parameter, with type usize") }
+				continue
+			}
+			if !isBoolOrInt(g.Erase(g.TypeOf(g.Param(f, k)))) { return c.fail(g, EType, g.Param(f, k), "a primitive of the target takes only integers, bool and bytes") }
+		}
+		if (fn.Effects & EffExit) != 0 && (fn.Result != TNone || fn.ParamCount == 0 || g.Erase(g.TypeOf(g.Param(f, 0))) != TU8) { return c.fail(g, EType, 0, "a primitive with the effect Exit has no result, and its first parameter is the status, a u8") }
 		if fn.Result != TNone && !isBoolOrInt(g.Erase(fn.Result)) { return c.fail(g, EType, 0, "a primitive of the target gives an integer or bool") }
 		return fn.Body == 0
 	}

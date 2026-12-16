@@ -9,6 +9,7 @@
 //   RegionAlloc  memory in a region of the caller
 //   RegionState  a buffer of the caller
 //   Yield        the function can suspend the task that runs it
+//   Exit         the program can end in the function; only a primitive of the target does it
 //   the others   `host` operations
 //
 // Memory in a region that the function opens itself has no effect: nothing can see it after
@@ -26,8 +27,9 @@ const (
 	EffState     u32 = 128
 	EffRegionAlloc u32 = 256
 	EffRegionState u32 = 512
-	EffAll       u32 = 1023
-	EffCount     u32 = 10
+	EffExit      u32 = 1024
+	EffAll       u32 = 2047
+	EffCount     u32 = 11
 	effHost      u32 = 31
 )
 
@@ -41,7 +43,8 @@ func EffectName(i u32) string {
 	if i == 6 { return "Yield" }
 	if i == 7 { return "State" }
 	if i == 8 { return "RegionAlloc" }
-	return "RegionState"
+	if i == 9 { return "RegionState" }
+	return "Exit"
 }
 
 // isLocal reports whether the region or buffer token `t` belongs to a region of this function.

@@ -225,7 +225,7 @@ func (p *Printer) list(g const *Graph, out []byte, start u32, n u32) {
 }
 
 func (p *Printer) base(out []byte, t u32) {
-	if t == TBool { p.str(out, "bool") } else if t == TRef { p.str(out, "ref") } else { p.str(out, IntName(t)) }
+	if t == TBool { p.str(out, "bool") } else if t == TRef { p.str(out, "ref") } else if t == TBytes { p.str(out, "bytes") } else { p.str(out, IntName(t)) }
 }
 
 func (p *Printer) datalog(g const *Graph, out []byte, n const *Node, level u32) {
@@ -264,6 +264,7 @@ func (p *Printer) datalog(g const *Graph, out []byte, n const *Node, level u32) 
 func (p *Printer) ty(g const *Graph, out []byte, t u32) {
 	k := g.KindOf(t)
 	if k == TKRef { p.str(out, "ref"); return }
+	if k == TKBytes { p.str(out, "bytes"); return }
 	if k == TKRel { p.str(out, "rel("); p.num(out, g.Types[t].Len); p.str(out, ")"); return }
 	if k == TKFn {
 		p.str(out, "fn(")

@@ -69,12 +69,14 @@ type frameSlot struct {
 
 func lowType(g const *Graph, ty u32) u32 {
 	if g.Erase(ty) == TBool { return ir.TyBool }
+	if ty == TBytes { return ir.TyRawPtr }
 	if g.KindOf(ty) == TKRef || g.KindOf(ty) == TKFn || isToken(g.KindOf(ty)) { return ir.TyI64 }
 	return lowInt(g.Erase(ty))
 }
 
 // lowResult is the result type of a function.
 func lowResult(g const *Graph, f u32) u32 {
+	if g.Funcs[f].Extern && (g.Funcs[f].Effects & EffExit) != 0 { return ir.TyNever }
 	if g.Funcs[f].Result == TNone { return ir.TyVoid }
 	return lowType(g, g.Funcs[f].Result)
 }
@@ -504,6 +506,11 @@ func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const
 func (b *build) eq(m *ir.Module, op u8, x u32, y u32) u32 { return m.EmitCmp(b.block, op, x, y) }
 
 func (lw *Lowering) call(g const *Graph, m *ir.Module, pl const *Plan, n const *Node, id u32, callee u32) u32 {
+	for k := u32(0); k+1 < n.ArgCount; k++ {
+		if g.TypeOf(g.Param(callee, k)) != TBytes { continue }
+		size := lw.num(m, i64(g.Types[g.TypeOf(g.Args[n.ArgStart+k])].Len))
+		lw.assertTrue(m, lw.cmp(m, ir.CmpULe, lw.wide(m, lw.low[g.Args[n.ArgStart+k+1]], TUsize), size), ir.AssertBounds, "more bytes than the array has")
+	}
 	start := m.ArgCount
 	for k := u32(0); k < n.ArgCount; k++ { _ = m.AddArg(lw.low[g.Args[n.ArgStart+k]]) }
 	var more u32 = 0
@@ -733,7 +740,7 @@ func LowerPlanned(g const *Graph, pl const *Plan, m *ir.Module, lw *Lowering, na
 		for k := u32(0); k <= fn.ParamCount; k++ {
 			ty := fn.Result
 			if k < fn.ParamCount { ty = g.TypeOf(g.Param(f, k)) }
-			simple := ty == TNone || isBoolOrInt(g.Erase(ty)) || isToken(g.KindOf(ty))
+			simple := ty == TNone || ty == TBytes || isBoolOrInt(g.Erase(ty)) || isToken(g.KindOf(ty))
 			if !simple && (!pl.Active || (g.KindOf(ty) != TKRef && g.KindOf(ty) != TKFn)) { lw.Error = "only integer and bool parameters and results have a translation without a plan"; return false }
 		}
 		for k := u32(0); k < fn.ParamCount; k++ { ptys[k] = lowType(g, g.TypeOf(g.Param(f, k))) }

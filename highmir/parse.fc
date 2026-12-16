@@ -195,6 +195,7 @@ func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
 		return g.Refine(base, pr), true
 	}
 	if p.isWord(t, "ref") { p.next(t); return TRef, true }
+	if p.isWord(t, "bytes") { p.next(t); return TBytes, true }
 	if p.isWord(t, "rel") {
 		p.next(t)
 		if !p.want(t, '(', "expected ( after rel") { return 0, false }

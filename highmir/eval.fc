@@ -9,6 +9,7 @@ const (
 	RunTrap    u8 = 1
 	RunLimit   u8 = 2 // steps, call depth or memory of the interpreter are exhausted
 	RunInvalid u8 = 3 // the graph was not validated, or an argument is outside its type
+	RunExit    u8 = 5 // a primitive ended the program; Value is the status
 	RunEndless u8 = 4 // a loop came back to an earlier state without an effect: it never ends
 
 	TrapNone       u8 = 0
@@ -62,8 +63,8 @@ type object struct {
 	node  u32
 }
 
-// Trace has the calls of extern functions in their order: function, number of arguments,
-// arguments. The result of an extern function is 0.
+// Trace has the calls of extern functions in their order: function, number of words that
+// follow, arguments. For lent bytes it has their number and then each byte. The result of an extern function is 0.
 type Trace struct {
 	W [TraceWords]u64
 	N u32
@@ -329,6 +330,7 @@ func (in *Interp) invoke(g const *Graph, f u32, base u32, n const *Node, id u32,
 	for k := u32(0); k < n.ArgCount; k++ {
 		in.slots[top+k] = in.slots[base+g.Values[g.Args[n.ArgStart+k]].Local]
 	}
+	if g.Funcs[callee].Extern && !in.lent(g, n, top, f, id) { return 0, false }
 	in.slotTop = top + need
 	x, ok := in.call(g, callee, top, depth-1)
 	in.slotTop = top
@@ -470,13 +472,35 @@ func (in *Interp) Usage(resultIsRef bool) Usage {
 	return u
 }
 
+// lent checks the number of bytes against the array of each argument of type TBytes.
+func (in *Interp) lent(g const *Graph, n const *Node, top u32, f u32, id u32) bool {
+	for k := u32(0); k+1 < n.ArgCount; k++ {
+		if g.TypeOf(g.Param(n.Callee, k)) != TBytes { continue }
+		if in.slots[top+k+1] > u64(g.Types[g.TypeOf(g.Args[n.ArgStart+k])].Len) { return in.stop(RunTrap, TrapBounds, f, id) }
+	}
+	return true
+}
+
 // outside records a call of an extern function.
 func (in *Interp) outside(g const *Graph, f u32, base u32) (u64, bool) {
 	n := g.Funcs[f].ParamCount
-	ok := in.Out.add(u64(f)) && in.Out.add(u64(n))
-	for k := u32(0); k < n && ok; k++ { ok = in.Out.add(in.slots[base+k]) }
+	at := in.Out.N + 1
+	ok := in.Out.add(u64(f)) && in.Out.add(0)
+	for k := u32(0); k < n && ok; k++ {
+		v := in.slots[base+k]
+		if g.TypeOf(g.Param(f, k)) != TBytes || k+1 >= n { ok = in.Out.add(v); continue }
+		size := in.slots[base+k+1]
+		k++
+		ok = in.Out.add(size)
+		for i := u64(0); i < size && i < u64(InterpMem) && ok; i++ { ok = in.Out.add(u64(in.mem[usize(v+i)])) }
+	}
 	if !ok { return 0, in.stop(RunLimit, TrapNone, f, 0) }
+	in.Out.W[at] = u64(in.Out.N - at - 1)
 	in.effects++
+	if (g.Funcs[f].Effects & EffExit) != 0 {
+		in.result = in.slots[base]
+		return 0, in.stop(RunExit, TrapNone, f, 0)
+	}
 	return 0, in.enter(g, base, g.Funcs[f].Result, 0, TrapResult, f, 0)
 }
 
@@ -542,6 +566,7 @@ func (in *Interp) Run(g const *Graph, f u32, args const []u64, maxSteps u32) Out
 	}
 	in.slotTop = g.Funcs[f].ValCount
 	v, _ := in.call(g, f, 0, InterpDepth)
+	if in.status == RunExit { return Outcome{Status: RunExit, Value: in.result, Steps: in.steps} }
 	in.result = v
 	if in.status != RunOk { return Outcome{Status: in.status, Trap: in.trap, Func: in.fn, Node: in.node, Site: in.site, Steps: in.steps} }
 	return Outcome{Status: RunOk, Value: v, Steps: in.steps}

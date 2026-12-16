@@ -387,6 +387,7 @@ func (d *Decoder) ty(g *Graph, b const []byte) u32 {
 		return g.Refine(e, d.pred(g, b, MaxDepth))
 	}
 	if k == TKRef { return TRef }
+	if k == TKBytes { return TBytes }
 	if k == TKRel { return g.Rel(d.u32(b)) }
 	if k == TKRegion { return g.Of(TKRegion, 0, 0) }
 	if k >= TKBuf && k <= TKQueue {

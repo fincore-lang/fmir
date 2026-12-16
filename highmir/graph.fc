@@ -20,14 +20,14 @@
 package highmir pure
 
 const (
-	MaxTypes    usize = 2048
-	MaxPreds    usize = 8192
-	MaxValues   usize = 16384
-	MaxNodes    usize = 16384
-	MaxRegions  usize = 8192
-	MaxFuncs    usize = 512
-	MaxArgs     usize = 16384
-	MaxNameBuf  usize = 32768
+	MaxTypes    usize = 8192
+	MaxPreds    usize = 32768
+	MaxValues   usize = 131072
+	MaxNodes    usize = 131072
+	MaxRegions  usize = 65536
+	MaxFuncs    usize = 2048
+	MaxArgs     usize = 131072
+	MaxNameBuf  usize = 131072
 	MaxArrayLen u32   = 1024
 	MaxDepth    u32   = 64 // nesting of regions and of predicates
 
@@ -44,7 +44,8 @@ const (
 	TU64  u32 = 9
 	TI64  u32 = 10
 	TUsize u32 = 11
-	firstType u32 = 12 // of the types that a graph adds
+	TBytes u32 = 12 // only a parameter of a primitive: the bytes of a local array; see NewExtern
+	firstType u32 = 13 // of the types that a graph adds
 
 	TKNone    u8 = 0
 	TKU8      u8 = 1
@@ -66,6 +67,7 @@ const (
 	TKQueue   u8 = 14 // queue of suspended tasks of prompt Pred
 	TKI8      u8 = 16 // the integer types in the order of their IDs, up to TKUsize
 	TKUsize   u8 = 23
+	TKBytes   u8 = 24
 	tkSuspOf    u8 = 65 // only in canonical bytes: TKSusp with other types than u8
 	tkFnWithout u8 = 64 // only in canonical bytes: TKFn with excluded effects
 
@@ -200,6 +202,7 @@ type Value struct {
 	Type  u32
 	Func  u32
 	Local u32 // creation order inside the function
+	Def   u32 // the node with this result, 0 for other values
 }
 
 type Node struct {
@@ -293,6 +296,7 @@ func (g *Graph) Reset() {
 	g.Types[TBool] = Type{Kind: TKBool}
 	g.Types[TRef] = Type{Kind: TKRef}
 	for t := TI8; t <= TUsize; t++ { g.Types[t] = Type{Kind: kindOfInt(t)} }
+	g.Types[TBytes] = Type{Kind: TKBytes}
 	g.TypeCount = firstType
 	g.RuleCount = 0
 	g.AtomCount = 0
@@ -415,7 +419,10 @@ func (g *Graph) NewFunc(name const []byte) u32 {
 	return f
 }
 
-// NewExtern starts a primitive of the target. State its effects with SetEffects.
+// NewExtern starts a primitive of the target. State its effects with SetEffects. A parameter of
+// type TBytes lends a local array of u8 for the time of the call; the next parameter has type
+// usize and is the number of bytes, at most the length of the array. A primitive with the
+// effect Exit does not return, and its first parameter is the status of the program.
 func (g *Graph) NewExtern(name const []byte) u32 {
 	f := g.NewFunc(name)
 	if g.Full { return 0 }
@@ -481,6 +488,7 @@ func (g *Graph) add(r u32, n Node, ty u32) u32 {
 	id := g.NodeCount
 	g.NodeCount++
 	g.Nodes[id] = n
+	if n.Dst != 0 { g.Values[n.Dst].Def = id }
 	if g.Regions[r].Last == 0 { g.Regions[r].First = id } else { g.Nodes[g.Regions[r].Last].Next = id }
 	g.Regions[r].Last = id
 	return id
@@ -495,6 +503,25 @@ func (g *Graph) ConstU8(r u32, k u32) u32 { return g.ConstInt(r, TU8, u64(k)) }
 
 // ConstInt adds a constant; `v` is its pattern, see int.fc.
 func (g *Graph) ConstInt(r u32, ty u32, v u64) u32 { return g.value(g.add(r, Node{Op: NConst, Imm: u32(v), High: u32(v >> 32)}, ty)) }
+
+// DropFirst removes the first node of region `r`. Nothing may use its result.
+func (g *Graph) DropFirst(r u32) {
+	id := g.Regions[r].First
+	if id == 0 { return }
+	g.Regions[r].First = g.Nodes[id].Next
+	if g.Regions[r].Last == id { g.Regions[r].Last = 0 }
+	g.Nodes[id] = Node{} // NConst and the others start from 1: it is no operation
+}
+
+// SetType changes the type of a value that is still being built.
+func (g *Graph) SetType(v u32, ty u32) { if v != 0 && v < g.ValueCount { g.Values[v].Type = ty } }
+
+// IsConst: the value is the result of NConst.
+func (g const *Graph) IsConst(v u32) bool {
+	if v == 0 || v >= g.ValueCount { return false }
+	d := g.Values[v].Def
+	return d != 0 && g.Nodes[d].Op == NConst
+}
 
 // PredInt is an integer constant in a predicate. `neg` gives the number -v.
 func (g *Graph) PredInt(v u64, neg bool) u32 {

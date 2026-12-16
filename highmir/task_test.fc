@@ -171,7 +171,7 @@ func TestRegionsKeepTheirMemory(t *testing.T) {
 	refuses(t, edited(t, 1, "start %8, @child(%4)", "start %8, @child(%1)"), highmir.EOperand, "must have type u8")
 }
 
-const quiet = "func @apply(%0: fn(u8) -> u8 without [Alloc, Yield], %1: u8) -> u8 effects [FileRead, FileWrite, Net, Clock, MMIO, State, RegionAlloc, RegionState] {\n  %2: u8 = call_indirect %0(%1)\n  ret %2\n}\n\nfunc @f(%0: u8) -> u8 effects [FileRead, FileWrite, Net, Clock, MMIO, State, RegionAlloc, RegionState] {\n  %1: fn(u8) -> u8 without [Alloc, Yield] = func_ref @step\n  %2: u8 = call @apply(%1, %0)\n  ret %2\n}\n\n"
+const quiet = "func @apply(%0: fn(u8) -> u8 without [Alloc, Yield], %1: u8) -> u8 effects [FileRead, FileWrite, Net, Clock, MMIO, State, RegionAlloc, RegionState, Exit] {\n  %2: u8 = call_indirect %0(%1)\n  ret %2\n}\n\nfunc @f(%0: u8) -> u8 effects [FileRead, FileWrite, Net, Clock, MMIO, State, RegionAlloc, RegionState, Exit] {\n  %1: fn(u8) -> u8 without [Alloc, Yield] = func_ref @step\n  %2: u8 = call @apply(%1, %0)\n  ret %2\n}\n\n"
 
 func withQuiet(b []byte, step string) string {
 	n := replace(b, quiet, "\x01", "")
