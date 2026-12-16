@@ -240,3 +240,26 @@ func TestLoansOnSomePaths(t *testing.T) {
 	// Two readers: the end of one is not the end of the loan.
 	refuses(t, lends("view", "      %8: step(%6) = start %6, @w(%4)\n      %9: step(%6) = start %6, @w(%4)\n      case %8 done %10 {\n        yield\n      } else %11, %12 {\n        put %7, %12\n        yield\n      }\n      case %9 done %13 {\n        yield\n      } else %14, %15 {\n        dispose %6, %15\n        yield\n      }\n"), highmir.EBorrow, "value %4 is read by a task that can still run")
 }
+
+// EvalVM runs the fiber instructions, so the Low-MIR of tasks is compared before any backend.
+func TestTasksInEvalVM(t *testing.T) {
+	for i := u32(0); i < tasks.Count; i++ {
+		load(t, tasks.Text(i))
+		lw.StackBytes = 1536 // the state of Sixteen has 1040 bytes
+		if !highmir.Lower(&g, &m, &lw, "tasks") { t.Error(lw.Error); return }
+		vr, sr := ir.ValidateModuleStrict(&m, &ssa)
+		if !vr.OK || !sr.OK { t.Error("strict SSA") }
+		for a := u32(0); a < 21; a++ {
+			h := machine(0, a, 0)
+			low := [1]i64{i64(a)}
+			l := vm.Run(&m, 0, low[:], 3000000)
+			if h.Status == highmir.RunTrap { if !l.Trap || l.TrapCode != 3 { t.Error("trap"); return }; continue }
+			if !l.OK || u64(l.IntVal) != h.Value { t.Error(tasks.Text(i)); return }
+			if lw.Tasks.HasPort {
+				at := usize(vm.GlobAddrs[lw.Tasks.Port])
+				if u32(vm.Mem[at]) != mc.PortN || !ir.BytesEq(vm.Mem[at+8:at+8+usize(mc.PortN)], mc.Port[:mc.PortN]) { t.Error("order of the cleanup"); return }
+			}
+		}
+	}
+	lw.StackBytes = 0
+}

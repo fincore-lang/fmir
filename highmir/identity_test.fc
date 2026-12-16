@@ -16,9 +16,9 @@ var dec highmir.Decoder
 
 // The expected IDs were computed outside this code: the bytes were written by hand from the
 // description in codec.fc and hashed with the Python package `blake3`.
-const goldSpec = "8f7311b8644cce2ba9ffe626e64a3d06d7bf99ec12c69352d89cf51fdf2cbb9a"
-const goldBody = "7bdd88fe5632169d982d4fd6a314e07349655a1bf37185dbd5d862232dc42e30"
-const goldInst = "55ac0038b0876a7d6f2023aafc08835123e977e52e1d7b919180910e9083563f"
+const goldSpec = "f8921ea979d1600393fd766123b2dad17cdbe654670cce42c20e6ac6a50cd614"
+const goldBody = "4bf398429ab957c5a7301a07730e1949b452c423964aeb99d4a770a2aa0b906a"
+const goldInst = "a48aa2c28c5480e744e2e3f1bb0bb92b8b7943fc496cf8ebe632dd041ee28955"
 
 func idIs(id const *[32]byte, hex string) bool {
 	h := const []byte(hex)
@@ -43,6 +43,21 @@ func fn(h const *highmir.Graph, name string) u32 {
 func TestIdentitiesMatchIndependentEncoding(t *testing.T) {
 	ids(t, "func @min(%0: u8, %1: {u8 | ult(self, %0)}) -> bool {\n  %2: bool = ule %1, %0\n  ret %2\n}\n", &g, &ia)
 	if !idIs(&ia.Spec[0], goldSpec) || !idIs(&ia.Body[0], goldBody) || !idIs(&ia.Inst[0], goldInst) { t.Error("the canonical form changed; it needs a new version in the headers") }
+}
+
+// A spec of version 1 says nothing about effects, so it must not pass as a pure function.
+func TestOldSpecsAreRefused(t *testing.T) {
+	ids(t, "func @f(%0: u8) -> u8 {\n  ret %0\n}\n", &g, &ia)
+	if !ia.SpecBlob(&g, 0, &blobA) || !ia.BodyBlob(&g, 0, &blobB) { t.Error("blob") }
+	var none [1]u32
+	gx.Reset()
+	if !dec.Function(&gx, g.Name(0), blobA.Bytes(), blobB.Bytes(), none[:0]) { t.Error("version 2") }
+	var old [64]byte
+	n := blobA.Len
+	for i := usize(0); i < n && i < 64; i++ { old[i] = blobA.Buf[i] }
+	old[10] = '1'
+	gx.Reset()
+	if dec.Function(&gx, g.Name(0), old[:n], blobB.Bytes(), none[:0]) { t.Error("version 1") }
 }
 
 // Two builds of f(n, i: {u8 | i < n}) = { j: {u8 | j < n} = refine i; ret j }. The second has

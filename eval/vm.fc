@@ -10,12 +10,16 @@ import (
 )
 
 const (
-	VMMaxMem      usize = 65536 // 64 KiB flat virtual memory
+	VMMaxMem      usize = 262144 // 256 KiB flat virtual memory
 	VMMaxFrames   usize = 64
 	VMMaxVals     usize = 4096
 	VMMaxRegions  usize = 32
 	VMMaxHeapObjs usize = 256
-	VMMaxSaved    usize = 65536
+	VMMaxSaved    usize = 98304
+	VMMaxFibers   usize = 33 // 0 is the main program
+	VMMaxContext  usize = 1536 // values of the active functions of one fiber
+	vmMainSaved   u32   = 65536
+	vmFiberSaved  u32   = 1024
 
 	// Memory layout inside VMState.Mem:
 	//   [0x0000..0x00FF) : null guard page (deref = trap!)
@@ -23,10 +27,13 @@ const (
 	//   [0x4000..0x7FFF) : stack (upward bump per call frame)
 	//   [0x8000..0xBFFF) : Tier-1 scoped region bump arena
 	//   [0xC000..0xFFFF) : Tier-2 linear/RC heap objects
+	//   [0x10000..]      : globals that do not fit below the stack
 	VMGlobBase   u32 = 0x0100
 	VMStackBase  u32 = 0x4000
 	VMRegionBase u32 = 0x8000
 	VMHeapBase   u32 = 0xC000
+	VMHeapEnd    u32 = 0x10000
+	vmFuncBase   i64 = 0x40000000 // function address = vmFuncBase + FuncID
 )
 
 type HeapObj struct {
@@ -45,6 +52,7 @@ type Frame struct {
 	RetDst     u32
 	ValBase    u32
 	SaveMark   u32 // VM.SaveTop before the call
+	Env        i64 // closure environment
 }
 
 // SavedVal keeps one value of an active function while a recursive call runs.
@@ -52,12 +60,30 @@ type SavedVal struct {
 	Val u32
 	I   i64
 	F   f64
+	M   i64
+}
+
+// fiber is the main program or a continuation of OpContStart with Aux == 1. While it does not
+// run, it keeps its frames and the values of its active functions. The fields that programs
+// read are in VM memory, at the same offsets as in machine code: +16 state, +24 operation,
+// +32 and +40 arguments. Its stack grows down from the address that the program gives.
+type fiber struct {
+	used     bool
+	cont     u32
+	parent   u32
+	wait     u32 // value that gets the result of the switch
+	frames   [VMMaxFrames]Frame
+	depth    usize
+	stackTop u32
+	saveTop  u32
+	ctx      [VMMaxContext]SavedVal
+	ctxN     usize
 }
 
 type Result struct {
 	OK          bool
 	Trap        bool
-	TrapCode    u8 // 1=OOB/null, 2=div0, 3=assert, 4=UAF/double-free, 5=fuel, 6=unreachable
+	TrapCode    u8 // 1=OOB/null, 2=div0, 3=assert, 4=UAF/double-free, 5=fuel, 6=unreachable, 7=operation that EvalVM does not support
 	IntVal      i64
 	FloatVal    f64
 	IsFloat     bool
@@ -81,6 +107,10 @@ type VM struct {
 	GlobAddrs   [ir.MaxGlobals]u32
 	Saved       [VMMaxSaved]SavedVal
 	SaveTop     u32
+	Meta        [ir.MaxVals]i64 // second word of a closure or a fat pointer
+	fibers      [VMMaxFibers]fiber
+	cur         u32
+	bigTop      u32
 }
 
 func (vm *VM) Reset(m const *ir.Module) {
@@ -91,14 +121,24 @@ func (vm *VM) Reset(m const *ir.Module) {
 	vm.RegionDepth = 0
 	vm.HeapTop = VMHeapBase
 	vm.HeapCount = 0
-	for i := usize(0); i < VMMaxMem; i++ {
+	for i := usize(0); i < usize(VMHeapEnd); i++ {
 		vm.Mem[i] = 0
 	}
+	for i := usize(VMHeapEnd); i < usize(vm.bigTop) && i < VMMaxMem; i++ { vm.Mem[i] = 0 }
+	vm.bigTop = VMHeapEnd
+	for i := usize(0); i < VMMaxFibers; i++ { vm.fibers[i].used = false }
+	vm.cur = 0
 	var gcur u32 = VMGlobBase
 	for gi := u32(0); gi < m.GlobalCount; gi++ {
 		sz := m.Types.SizeOf(m.Globals[gi].TypeID)
 		if sz < 8 { sz = 8 }
 		gcur = (gcur + 7) & ^u32(7)
+		if gcur+sz > VMStackBase {
+			// A global beyond the memory gives a trap at its first use.
+			vm.GlobAddrs[gi] = u32(VMMaxMem)
+			if usize(vm.bigTop)+usize(sz) <= VMMaxMem { vm.GlobAddrs[gi] = vm.bigTop; vm.bigTop = (vm.bigTop + sz + 7) & ^u32(7) }
+			continue
+		}
 		vm.GlobAddrs[gi] = gcur
 		gcur += sz
 	}
@@ -109,7 +149,7 @@ func (vm *VM) readU64(addr u32, sz u32) (u64, bool) {
 		return 0, false
 	}
 	// Check linear/RC heap UAF
-	if addr >= VMHeapBase {
+	if addr >= VMHeapBase && addr < VMHeapEnd {
 		okAlive := false
 		for i := usize(0); i < vm.HeapCount; i++ {
 			o := vm.HeapObjs[i]
@@ -136,7 +176,7 @@ func (vm *VM) writeU64(addr u32, sz u32, v u64) bool {
 	if addr < VMGlobBase || usize(addr)+usize(sz) > VMMaxMem {
 		return false
 	}
-	if addr >= VMHeapBase {
+	if addr >= VMHeapBase && addr < VMHeapEnd {
 		okAlive := false
 		for i := usize(0); i < vm.HeapCount; i++ {
 			o := vm.HeapObjs[i]
@@ -178,10 +218,125 @@ func (vm *VM) liveHeapCount() u32 {
 	return c
 }
 
+// saveLimit: each fiber has its own part of Saved, because fibers do not end in stack order.
+func (vm const *VM) saveLimit() u32 {
+	if vm.cur == 0 { return vmMainSaved }
+	return vmMainSaved + vm.cur*vmFiberSaved
+}
+
+func (vm *VM) keep(f *fiber, v u32) bool {
+	if v == 0 { return true }
+	if usize(v) >= ir.MaxVals || f.ctxN >= VMMaxContext { return false }
+	f.ctx[f.ctxN] = SavedVal{Val: v, I: vm.Vals[v], F: vm.FVal[v], M: vm.Meta[v]}
+	f.ctxN++
+	return true
+}
+
+// park stores the state of the running fiber. It fails when its values do not fit.
+func (vm *VM) park(m const *ir.Module, wait u32) bool {
+	f := &vm.fibers[vm.cur]
+	f.used = true
+	f.wait = wait
+	f.frames = vm.Frames
+	f.depth = vm.FrameDepth
+	f.stackTop = vm.StackTop
+	f.saveTop = vm.SaveTop
+	f.ctxN = 0
+	for i := usize(0); i < vm.FrameDepth && i < VMMaxFrames; i++ {
+		fid := vm.Frames[i].FuncID
+		seen := false
+		for k := usize(0); k < i && !seen; k++ { seen = vm.Frames[k].FuncID == fid }
+		if seen { continue }
+		fn := m.Funcs[fid]
+		for k := u32(0); k < fn.ParamCount; k++ { if !vm.keep(f, m.ParamVals[fn.ParamStart+k]) { return false } }
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ { if !vm.keep(f, m.Insts[blk.InstStart+ii].Dst) { return false } }
+		}
+	}
+	return true
+}
+
+// unpark continues fiber `k` with `v` as the result of its last switch.
+func (vm *VM) unpark(k u32, v i64) {
+	f := &vm.fibers[k]
+	vm.cur = k
+	vm.Frames = f.frames
+	vm.FrameDepth = f.depth
+	vm.StackTop = f.stackTop
+	vm.SaveTop = f.saveTop
+	for i := usize(0); i < f.ctxN && i < VMMaxContext; i++ {
+		x := f.ctx[i]
+		vm.Vals[x.Val] = x.I
+		vm.FVal[x.Val] = x.F
+		vm.Meta[x.Val] = x.M
+	}
+	if f.wait != 0 { vm.Vals[f.wait] = v }
+}
+
+func (vm const *VM) fiberOf(cont u32) u32 {
+	for i := u32(1); usize(i) < VMMaxFibers; i++ { if vm.fibers[i].used && vm.fibers[i].cont == cont { return i } }
+	return 0
+}
+
+// contStart runs a closure on its own stack until its first yield or its end.
+func (vm *VM) contStart(m const *ir.Module, ins ir.Inst) bool {
+	cont := u32(vm.Vals[ins.A])
+	fid := vm.Vals[ins.C] - vmFuncBase
+	if fid < 0 || fid >= i64(m.FuncCount) || m.Funcs[u32(fid)].EntryBlock == 0 { return false }
+	k := vm.fiberOf(cont)
+	for i := u32(1); usize(i) < VMMaxFibers && k == 0; i++ { if !vm.fibers[i].used { k = i } }
+	if k == 0 || !vm.park(m, ins.Dst) { return false }
+	f := &vm.fibers[k]
+	f.used = true
+	f.cont = cont
+	f.parent = vm.cur
+	if !vm.writeU64(cont+16, 8, 0) || !vm.writeU64(cont+24, 8, 0) { return false }
+	vm.cur = k
+	vm.StackTop = u32(vm.Vals[ins.B]) & ^u32(15)
+	vm.SaveTop = vmMainSaved + (k-1)*vmFiberSaved
+	vm.Frames[0] = Frame{FuncID: u32(fid), CurBlock: m.Funcs[u32(fid)].EntryBlock, StackMark: vm.StackTop, SaveMark: vm.SaveTop, Env: vm.Meta[ins.C]}
+	vm.FrameDepth = 1
+	return true
+}
+
+func (vm *VM) contYield(m const *ir.Module, ins ir.Inst) bool {
+	if vm.cur == 0 { if ins.Dst != 0 { vm.Vals[ins.Dst] = 0 }; return true }
+	f := &vm.fibers[vm.cur]
+	op := vm.Vals[ins.A]
+	if !vm.writeU64(f.cont+16, 8, 1) || !vm.writeU64(f.cont+24, 8, u64(op)) || !vm.writeU64(f.cont+32, 8, u64(vm.Vals[ins.B])) || !vm.writeU64(f.cont+40, 8, u64(vm.Vals[ins.C])) { return false }
+	if !vm.park(m, ins.Dst) { return false }
+	vm.unpark(f.parent, op)
+	return true
+}
+
+func (vm *VM) contResume(m const *ir.Module, ins ir.Inst) bool {
+	cont := u32(vm.Vals[ins.A])
+	state, ok := vm.readU64(cont+16, 8)
+	if !ok { return false }
+	k := vm.fiberOf(cont)
+	if state != 1 || k == 0 { if ins.Dst != 0 { vm.Vals[ins.Dst] = 0 }; return true }
+	var v i64 = 0
+	if ins.B != 0 { v = vm.Vals[ins.B] }
+	if !vm.writeU64(cont+16, 8, 0) || !vm.park(m, ins.Dst) { return false }
+	vm.fibers[k].parent = vm.cur
+	vm.unpark(k, v)
+	return true
+}
+
+// contEnd is the return of the first function of a fiber.
+func (vm *VM) contEnd() bool {
+	f := &vm.fibers[vm.cur]
+	ok := vm.writeU64(f.cont+16, 8, 2) && vm.writeU64(f.cont+24, 8, 0)
+	f.used = false
+	vm.unpark(f.parent, 0)
+	return ok
+}
+
 func (vm *VM) save(v u32) bool {
 	if usize(v) >= ir.MaxVals { return false }
-	if usize(vm.SaveTop) >= VMMaxSaved { return false }
-	vm.Saved[vm.SaveTop] = SavedVal{Val: v, I: vm.Vals[v], F: vm.FVal[v]}
+	if vm.SaveTop >= vm.saveLimit() { return false }
+	vm.Saved[vm.SaveTop] = SavedVal{Val: v, I: vm.Vals[v], F: vm.FVal[v], M: vm.Meta[v]}
 	vm.SaveTop++
 	return true
 }
@@ -214,6 +369,7 @@ func (vm *VM) restoreTo(mark u32) {
 		sv := vm.Saved[vm.SaveTop]
 		vm.Vals[sv.Val] = sv.I
 		vm.FVal[sv.Val] = sv.F
+		vm.Meta[sv.Val] = sv.M
 	}
 }
 
@@ -372,6 +528,14 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 				cnt := vm.Vals[ins.B]
 				if cnt > 0 { sz = sz * u32(cnt) }
 			}
+			if vm.cur != 0 {
+				// The stack of a fiber grows down to its continuation.
+				low := vm.fibers[vm.cur].cont + 80
+				if vm.StackTop < sz || vm.StackTop-sz < low { return Result{Trap: true, TrapCode: 1, Steps: step} }
+				vm.StackTop = (vm.StackTop - sz) & ^u32(7)
+				vm.Vals[ins.Dst] = i64(vm.StackTop)
+				continue
+			}
 			addr := (vm.StackTop + 7) & ^u32(7)
 			if addr+sz >= VMRegionBase { return Result{Trap: true, TrapCode: 1, Steps: step} }
 			vm.StackTop = addr + sz
@@ -405,7 +569,7 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			if ins.B != 0 && vm.Vals[ins.B] > 0 { sz = u32(vm.Vals[ins.B]) }
 			if sz < 8 { sz = 8 }
 			addr := (vm.HeapTop + 7) & ^u32(7)
-			if usize(addr+sz) > VMMaxMem || vm.HeapCount >= VMMaxHeapObjs {
+			if addr+sz > VMHeapEnd || vm.HeapCount >= VMMaxHeapObjs {
 				return Result{Trap: true, TrapCode: 1, Steps: step}
 			}
 			vm.HeapTop = addr + sz
@@ -494,9 +658,35 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 				fr.CurBlock = ins.C
 			}
 			fr.InstOff = 0
-		} else if op == ir.OpCall {
+		} else if op == ir.OpFuncAddr {
+			vm.Vals[ins.Dst] = vmFuncBase + i64(ins.A)
+		} else if op == ir.OpClosureEnv {
+			vm.Vals[ins.Dst] = fr.Env
+		} else if op == ir.OpFatMake {
+			vm.Vals[ins.Dst] = vm.Vals[ins.A]
+			vm.Meta[ins.Dst] = vm.Vals[ins.B]
+		} else if op == ir.OpFatData {
+			vm.Vals[ins.Dst] = vm.Vals[ins.A]
+		} else if op == ir.OpFatMeta && ins.Aux == 0 {
+			vm.Vals[ins.Dst] = vm.Meta[ins.A]
+		} else if op == ir.OpContStart && ins.Aux == 1 {
+			if !vm.contStart(m, ins) { return Result{Trap: true, TrapCode: 5, Steps: step} }
+		} else if op == ir.OpContYield && ins.Aux == 1 {
+			if !vm.contYield(m, ins) { return Result{Trap: true, TrapCode: 5, Steps: step} }
+		} else if op == ir.OpContYield && ins.Aux == 2 {
+			if vm.cur == 0 { vm.Vals[ins.Dst] = 0 } else { vm.Vals[ins.Dst] = i64(vm.fibers[vm.cur].cont) }
+		} else if op == ir.OpContResume && ins.Aux == 1 {
+			if !vm.contResume(m, ins) { return Result{Trap: true, TrapCode: 5, Steps: step} }
+		} else if op == ir.OpCall || op == ir.OpCallIndirect {
 			if vm.FrameDepth >= VMMaxFrames {
 				return Result{Trap: true, TrapCode: 5, Steps: step}
+			}
+			var env i64 = 0
+			if op == ir.OpCallIndirect {
+				fid := vm.Vals[ins.A] - vmFuncBase
+				if fid < 0 || fid >= i64(m.FuncCount) || m.Funcs[u32(fid)].EntryBlock == 0 { return Result{Trap: true, TrapCode: 1, Steps: step} }
+				if m.Types.SizeOf(m.ValType[ins.A]) >= 16 { env = vm.Meta[ins.A] }
+				ins.A = u32(fid)
 			}
 			callee := m.Funcs[ins.A]
 			mark := vm.SaveTop
@@ -515,6 +705,7 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 				pv := m.ParamVals[callee.ParamStart+k]
 				vm.Vals[pv] = vm.Saved[argBase+k].I
 				vm.FVal[pv] = vm.Saved[argBase+k].F
+				vm.Meta[pv] = vm.Saved[argBase+k].M
 			}
 			vm.SaveTop = argBase
 			vm.Frames[vm.FrameDepth] = Frame{
@@ -524,6 +715,7 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 				StackMark: vm.StackTop,
 				RetDst:    ins.Dst,
 				SaveMark:  mark,
+				Env:       env,
 			}
 			vm.FrameDepth++
 		} else if op == ir.OpReturn {
@@ -539,6 +731,10 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			vm.StackTop = fr.StackMark
 			vm.restoreTo(fr.SaveMark)
 			vm.FrameDepth--
+			if vm.FrameDepth == 0 && vm.cur != 0 {
+				if !vm.contEnd() { return Result{Trap: true, TrapCode: 1, Steps: step} }
+				continue
+			}
 			if vm.FrameDepth == 0 {
 				return Result{
 					OK:          true,
@@ -555,6 +751,9 @@ func (vm *VM) Run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			}
 		} else if op == ir.OpUnreachable {
 			return Result{Trap: true, TrapCode: 6, Steps: step}
+		} else {
+			// An operation without a meaning here must not look like a successful run.
+			return Result{Trap: true, TrapCode: 7, Steps: step}
 		}
 	}
 	return Result{Trap: true, TrapCode: 5, Steps: maxSteps}

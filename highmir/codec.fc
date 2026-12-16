@@ -3,7 +3,7 @@
 // Four kinds of object have a canonical form. Each begins with its own header text, so objects
 // of different kinds never have equal bytes, and the ID of an object is BLAKE3 of its bytes.
 //
-//   spec      fmir.spec.1   types of parameters and result with their public predicates
+//   spec      fmir.spec.2   types of parameters and result with their public predicates
 //   body      fmir.body.1   spec ID, dependency positions with their spec IDs, nodes
 //   instance  fmir.inst.1   body ID and the chosen instance for each dependency position
 //   proof     fmir.proof.1  logic version, subject, claim, assumptions, certificate
@@ -11,6 +11,11 @@
 // Function names are bindings and are not part of any object. Values, also inside predicates,
 // are positions: parameters first, then definitions in text order. The refined value of a
 // predicate is `self` and has no name. Numbers are 32-bit little endian.
+//
+// Version 2 of the spec states the effects. Version 1 did not: its bytes for a function that
+// allocates are equal to the bytes of a pure one. So version 1 is refused as a whole; a store
+// with such objects must be filled again from the source. Bodies contain spec IDs, so all IDs
+// changed together, although the forms of body, instance and proof stay version 1.
 //
 // A dependency position is one callee of the body, numbered by its first call. The body
 // records the contract of the position (a spec ID), not the function behind it.
@@ -20,7 +25,7 @@ const (
 	MaxBlob usize = 262144
 	IdLen   usize = 32
 
-	SpecHeader  = "fmir.spec.1\x00"
+	SpecHeader  = "fmir.spec.2\x00"
 	BodyHeader  = "fmir.body.1\x00"
 	InstHeader  = "fmir.inst.1\x00"
 	ProofHeader = "fmir.proof.1\x00"
