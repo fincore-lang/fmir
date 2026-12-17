@@ -346,6 +346,9 @@ type Graph struct {
 	TextLen     u32
 	Names       [MaxNameBuf]byte
 	NameLen     u32
+	FieldOf     [MaxTypes]u32 // the view (view.fc): named type -> 1 + its first field name, 0 = none
+	FieldNames  [MaxFieldNames]NameRange
+	FieldCount  u32
 	Full        bool // a table is full; the graph is not complete
 }
 
@@ -371,6 +374,7 @@ func (g *Graph) Reset() {
 	g.ArgCount = 0
 	g.ParamCount = 0
 	g.NameLen = 0
+	g.FieldCount = 0
 	g.StaticCount = 0
 	g.ConstN = 0
 	g.TextLen = 0
@@ -396,6 +400,7 @@ func (g const *Graph) TypeOf(v u32) u32 {
 func (g *Graph) addType(t Type) u32 {
 	if usize(g.TypeCount) >= MaxTypes { g.Full = true; return TNone }
 	g.Types[g.TypeCount] = t
+	g.FieldOf[g.TypeCount] = 0
 	g.TypeCount++
 	return g.TypeCount - 1
 }

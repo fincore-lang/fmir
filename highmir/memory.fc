@@ -662,7 +662,26 @@ func (p *Printer) quoted(out []byte, s const []byte) {
 	p.pos++
 }
 
-func (p *Printer) steps(g const *Graph, out []byte, n const *Node) { for k := u32(0); k < n.ArgCount; k++ { p.str(out, "["); p.val(g, out, g.Args[n.ArgStart+k]); p.str(out, "]") } }
+func (p *Printer) steps(g const *Graph, out []byte, n const *Node) { p.stepsAt(g, out, n, MaxDepth) }
+
+// stepsAt writes [%a][%b]..., and .name for a field of a named type when the step is a number.
+func (p *Printer) stepsAt(g const *Graph, out []byte, n const *Node, depth u32) decreases(depth) {
+	cur, element := g.stepStart(n)
+	for k := u32(0); k < n.ArgCount; k++ {
+		v := g.Args[n.ArgStart+k]
+		i, known := g.indexOf(v)
+		if p.View && usize(v) < MaxValues && p.fold[v] && !element && known && g.HasFieldNames(cur) && i < u64(g.Types[g.Types[cur].Elem].Len) {
+			p.str(out, ".")
+			p.name(out, g.FieldName(cur, u32(i)))
+		} else {
+			p.str(out, "[")
+			p.valAt(g, out, v, depth)
+			p.str(out, "]")
+		}
+		cur = g.afterStep(cur, v, element)
+		element = false
+	}
+}
 
 func (p *Printer) memory(g const *Graph, out []byte, n const *Node) {
 	op := n.Op
@@ -680,7 +699,30 @@ func (p *Parser) steps(g *Graph, t const []byte, n *Node) bool { return p.stepsA
 
 func (p *Parser) stepsAt(g *Graph, t const []byte, n *Node, depth u32) bool decreases(depth) {
 	var path [maxSteps_]u32
-	for p.isPunct('[') && n.ArgCount < maxSteps_ {
+	cur, element := g.stepStart(n)
+	for round := u32(0); round < u32(maxSteps_) && (p.isPunct('[') || p.isPunct('.')) && n.ArgCount < maxSteps_; round++ {
+		if p.isPunct('.') {
+			p.next(t)
+			if p.tok.kind != tkWord { return p.fail("expected the name of a field after .") }
+			word := t[p.tok.a:p.tok.b]
+			p.next(t)
+			// The lexer keeps a.b together: each part is one step.
+			from := usize(0)
+			for i := usize(0); i <= len(word); i++ {
+				if i < len(word) && word[i] != '.' { continue }
+				if element || !g.HasFieldNames(cur) { return p.fail("a field name needs a named structure type with field names") }
+				k, found := g.FieldIndex(cur, word[from:i])
+				if !found { return p.fail("the structure has no field with this name") }
+				if n.ArgCount >= maxSteps_ { return p.fail("the path has too many steps") }
+				x := g.value(g.add(p.cur, Node{Op: NConst, Imm: k}, TUsize))
+				if x == 0 { return p.fail("a graph table is full") }
+				path[n.ArgCount] = x
+				n.ArgCount++
+				cur = g.afterStep(cur, x, false)
+				from = i + 1
+			}
+			continue
+		}
 		p.next(t)
 		var x u32 = 0
 		ok := true
@@ -688,6 +730,8 @@ func (p *Parser) stepsAt(g *Graph, t const []byte, n *Node, depth u32) bool decr
 		if !ok || !p.want(t, ']', "expected ] after a step") { return false }
 		path[n.ArgCount] = x
 		n.ArgCount++
+		cur = g.afterStep(cur, x, element)
+		element = false
 	}
 	n.ArgStart = g.withArgs(path[:n.ArgCount])
 	return true
@@ -753,9 +797,54 @@ func (p *Parser) typeName(g *Graph, t const []byte) bool {
 	if g.Types[ty].Elem != TNone { return p.fail("the type has two definitions") }
 	p.next(t)
 	if !p.want(t, '=', "expected = after the name of a type") { return false }
+	if p.isWord(t, "struct") { return p.namedStruct(g, t, ty) }
 	is, ok := p.ty(g, t)
 	if !ok { return false }
 	if is == ty || g.KindOf(is) == TKNamed { return p.fail("a name stands for a type without a name") }
 	g.SetNamed(ty, is)
+	return true
+}
+
+// namedStruct parses struct(T, ...) or struct(name: T, ...) as the definition of `ty`.
+func (p *Parser) namedStruct(g *Graph, t const []byte, ty u32) bool {
+	p.next(t)
+	if !p.want(t, '(', "expected ( after struct") { return false }
+	var ps [MaxParts]u32
+	var names [MaxParts]NameRange
+	n := u32(0)
+	named := u32(0)
+	for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
+		if n > 0 && !p.want(t, ',', "expected , between field types") { return false }
+		if n >= MaxParts { return p.fail("a structure has up to 4096 fields") }
+		if p.tok.kind == tkWord {
+			// name: type, or a type that is one word
+			save := p.tok
+			pos := p.pos
+			line := p.Line
+			p.next(t)
+			if p.isPunct(':') {
+				word := t[save.a:save.b]
+				for i := usize(0); i < len(word); i++ { if word[i] == '.' { return p.fail("a field name has no .") } }
+				for k := u32(0); k < named; k++ { if sameBytes(g.Names[usize(names[k].Off):usize(names[k].Off)+usize(names[k].Len)], word) { return p.fail("two fields have the same name") } }
+				r, ok := g.KeepName(word)
+				if !ok { return p.fail("a graph table is full") }
+				names[named] = r
+				named++
+				p.next(t)
+			} else {
+				p.tok = save
+				p.pos = pos
+				p.Line = line
+			}
+		}
+		x, ok := p.part(g, t, maxNest*2-1)
+		if !ok { return false }
+		ps[n] = x
+		n++
+	}
+	p.next(t)
+	if named != 0 && named != n { return p.fail("either every field has a name or none") }
+	g.SetNamed(ty, g.Struct(ps[:n]))
+	if named != 0 && !g.NameFields(ty, names[:named]) { return p.fail("a graph table is full") }
 	return true
 }

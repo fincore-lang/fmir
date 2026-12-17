@@ -31,7 +31,9 @@ func idIs(id const *[32]byte, hex string) bool {
 
 // ids parses `text` into `h` and computes its identities.
 func ids(t *testing.T, text string, h *highmir.Graph, x *highmir.Identity) {
-	if !highmir.Parse(const []byte(text), h, &pa) || !highmir.Validate(h, &chk) || !x.Compute(h) { t.Error("the test graph must be valid"); t.Error(text) }
+	if !highmir.Parse(const []byte(text), h, &pa) { t.Error(string(pa.Message())); return }
+	if !highmir.Validate(h, &chk) { t.Error(string(chk.Message(0))); return }
+	if !x.Compute(h) { t.Error("the test graph has no identity") }
 }
 
 // fn returns the FuncID of `name`.
@@ -295,8 +297,36 @@ func TestPackagePathsInNames(t *testing.T) {
 	if !highmir.SameId(&ia.Body[0], &ib.Body[0]) || !highmir.SameId(&ia.Inst[0], &ib.Inst[0]) || !highmir.SameId(&ia.Body[1], &ib.Body[1]) { t.Error("the path of a package must not change an identity") }
 	// The name of a type is still in the object of a body: the store reads it from there. It leaves
 	// the identity with the side tables of names (field names, value names).
-	var pr highmir.Printer
 	var text [4096]byte
 	k, ok := highmir.Print(&g2, &pr, text[:])
 	if !ok || !has(text[:k], "@x/y/z.g$int(") || !has(text[:k], "@x/y/z.pair") { t.Error("the text keeps the names") }
+}
+
+const fieldsFlat = "type @pair = struct(u32, u32)\n\nfunc @f(%0: ptr(@pair)) -> u32 effects [State] {\n  %1: usize = const 1\n  %2: ptr(u32) = addr %0[%1]\n  %3: u32 = load %2\n  %4: usize = const 0\n  %5: ptr(u32) = addr %0[%4]\n  %6: u32 = load %5\n  %7: u32 = add.wrap %3, %6\n  ret %7\n}\n"
+
+const fieldsView = "type @pair = struct(lo: u32, hi: u32)\n\nfunc @f(%0: ptr(@pair)) -> u32 effects [State] {\n  ret (add.wrap (load (addr %0.hi)), (load (addr %0.lo)))\n}\n"
+
+func TestFieldNamesAreAView(t *testing.T) {
+	ids(t, fieldsView, &g, &ia)
+	ids(t, fieldsFlat, &g2, &ib)
+	if !highmir.SameId(&ia.Body[0], &ib.Body[0]) || !highmir.SameId(&ia.Inst[0], &ib.Inst[0]) { t.Error("field names must not change an identity") }
+	var text [4096]byte
+	k, _ := highmir.Print(&g, &pr, text[:])
+	if string(text[:k]) != fieldsFlat { t.Error(string(text[:k])) }
+	pr.View = true
+	k, _ = highmir.Print(&g, &pr, text[:])
+	pr.View = false
+	if string(text[:k]) != fieldsView { t.Error(string(text[:k])) }
+	if !highmir.Equal(&g, &g2, &cmp) { t.Error("the names change the graph") }
+}
+
+func TestWrongFieldNames(t *testing.T) {
+	bad := [5]string{
+		"type @p = struct(a: u32, u32)\n",
+		"type @p = struct(a: u32, a: u32)\n",
+		"type @p = struct(a: u32)\nfunc @f(%0: ptr(@p)) -> u32 effects [State] {\n  ret (load (addr %0.b))\n}\n",
+		"type @p = struct(u32, u32)\nfunc @f(%0: ptr(@p)) -> u32 effects [State] {\n  ret (load (addr %0.a))\n}\n",
+		"type @p = struct(a.b: u32)\n",
+	}
+	for i := 0; i < 5; i++ { if highmir.Parse(const []byte(bad[i]), &g, &pa) { t.Error(bad[i]) } }
 }

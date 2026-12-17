@@ -209,7 +209,7 @@ func (rv *RuleVars) of(v u32) u32 {
 }
 
 type Printer struct {
-	Nest  bool // write a value with one use inside the operation that uses it (fold.fc)
+	View  bool // the readable text: nested expressions (fold.fc) and the names of the view (view.fc)
 	nb    Numbering
 	pos   usize
 	full  bool
@@ -239,7 +239,7 @@ func (p *Printer) number(out []byte, ty u32, v u64) {
 func (p *Printer) val(g const *Graph, out []byte, v u32) { p.valAt(g, out, v, MaxDepth) }
 
 func (p *Printer) valAt(g const *Graph, out []byte, v u32, depth u32) decreases(depth) {
-	if p.Nest && usize(v) < MaxValues && p.fold[v] {
+	if p.View && usize(v) < MaxValues && p.fold[v] {
 		if depth == 0 { p.full = true; return }
 		p.expr(g, out, v, depth-1)
 		return
@@ -460,6 +460,17 @@ func (p *Printer) task(g const *Graph, out []byte, n const *Node, level u32, dep
 	}
 }
 
+// field writes `, N`, or `.name` for a field of a named type in the readable text.
+func (p *Printer) field(g const *Graph, out []byte, a u32, k u32) {
+	if p.View && g.HasFieldNames(g.TypeOf(a)) {
+		p.str(out, ".")
+		p.name(out, g.FieldName(g.TypeOf(a), k))
+		return
+	}
+	p.str(out, ", ")
+	p.num(out, k)
+}
+
 func (p *Printer) indent(out []byte, level u32) {
 	for i := u32(0); i < level; i++ { p.str(out, "  ") }
 }
@@ -470,7 +481,7 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 	for at := u32(0); at < g.NodeCount && id != 0 && !p.full; at++ {
 		n := g.Nodes[id]
 		op := n.Op
-		if p.Nest && n.Dst != 0 && usize(n.Dst) < MaxValues && p.fold[n.Dst] {
+		if p.View && n.Dst != 0 && usize(n.Dst) < MaxValues && p.fold[n.Dst] {
 			id = n.Next
 			continue
 		}
@@ -499,8 +510,7 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 		} else if op == NField || op == NWith {
 			p.str(out, " ")
 			p.val(g, out, n.A)
-			p.str(out, ", ")
-			p.num(out, n.Imm)
+			p.field(g, out, n.A, n.Imm)
 			if op == NWith { p.str(out, ", "); p.val(g, out, n.B) }
 		} else if op == NRead || op == NWrite || op == NElem || op == NWithElem {
 			p.str(out, " ")
@@ -581,7 +591,17 @@ func (p *Printer) typeNames(g const *Graph, out []byte) {
 		p.str(out, "type @")
 		p.name(out, g.TypeName(best))
 		p.str(out, " = ")
-		p.parts(g, out, g.Types[best].Elem, maxNest*2)
+		if p.View && g.HasFieldNames(best) {
+			q := g.Types[g.Types[best].Elem]
+			p.str(out, "struct(")
+			for i := u32(0); i < q.Len; i++ {
+				if i > 0 { p.str(out, ", ") }
+				p.name(out, g.FieldName(best, i))
+				p.str(out, ": ")
+				p.parts(g, out, g.Args[q.Pred+i], maxNest*2-1)
+			}
+			p.str(out, ")")
+		} else { p.parts(g, out, g.Types[best].Elem, maxNest*2) }
 		p.str(out, "\n")
 	}
 	if last != TNone && g.StaticCount+g.FuncCount > 0 { p.str(out, "\n") }
@@ -596,7 +616,7 @@ func nameLess(a const []byte, b const []byte) bool {
 func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	p.pos = 0
 	p.full = false
-	if p.Nest { p.countUses(g) }
+	if p.View { p.countUses(g) }
 	p.typeNames(g, out)
 	for v := u32(0); v < g.StaticCount; v++ {
 		if g.Statics[v].Const { p.str(out, "const @") } else { p.str(out, "var @") }
@@ -608,7 +628,7 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	}
 	if g.StaticCount > 0 && g.FuncCount > 0 { p.str(out, "\n") }
 	for f := u32(0); f < g.FuncCount && !p.full; f++ {
-		if p.Nest {
+		if p.View {
 			p.foldRegion(g, g.Funcs[f].Body, 0, MaxDepth)
 			p.nb.skipping(g, f, p.fold[:])
 		} else { p.nb.function(g, f) }

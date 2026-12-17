@@ -1,0 +1,71 @@
+package highmir
+
+// The view: names that the text shows and the identity does not have. The codec does not write
+// them, so two graphs that differ only here have the same IDs.
+//
+// Field names belong to a named type of a structure: `type @s = struct(lo: u32, hi: u32)`. A
+// path step `.hi` is the step `[1]`, and `field %x.hi` is `field %x, 1`.
+
+const MaxFieldNames usize = 16384
+
+type NameRange struct {
+	Off u32
+	Len u32
+}
+
+// KeepName copies a name into Names.
+func (g *Graph) KeepName(name const []byte) (NameRange, bool) {
+	if usize(g.NameLen)+len(name) > MaxNameBuf { g.Full = true; return NameRange{}, false }
+	at := g.NameLen
+	for i := usize(0); i < len(name); i++ { g.Names[usize(at)+i] = name[i] }
+	g.NameLen += u32(len(name))
+	return NameRange{Off: at, Len: u32(len(name))}, true
+}
+
+// NameFields gives the fields of named type `ty` the names in `names`, one after another.
+func (g *Graph) NameFields(ty u32, names const []NameRange) bool {
+	if g.KindOf(ty) != TKNamed || g.KindOf(g.Types[ty].Elem) != TKStruct || usize(g.Types[g.Types[ty].Elem].Len) != len(names) { return false }
+	if usize(g.FieldCount)+len(names) > MaxFieldNames { g.Full = true; return false }
+	g.FieldOf[ty] = g.FieldCount + 1
+	for i := usize(0); i < len(names); i++ {
+		g.FieldNames[g.FieldCount] = names[i]
+		g.FieldCount++
+	}
+	return true
+}
+
+// HasFieldNames: `ty` is a named type with field names.
+func (g const *Graph) HasFieldNames(ty u32) bool { return ty != TNone && usize(ty) < MaxTypes && g.KindOf(ty) == TKNamed && g.FieldOf[ty] != 0 }
+
+func (g const *Graph) FieldName(ty u32, k u32) const []byte {
+	if !g.HasFieldNames(ty) || k >= g.Types[g.Types[ty].Elem].Len { return g.Names[:0] }
+	r := g.FieldNames[g.FieldOf[ty]-1+k]
+	return g.Names[usize(r.Off) : usize(r.Off)+usize(r.Len)]
+}
+
+func (g const *Graph) FieldIndex(ty u32, name const []byte) (u32, bool) {
+	if !g.HasFieldNames(ty) { return 0, false }
+	n := g.Types[g.Types[ty].Elem].Len
+	for k := u32(0); k < n; k++ { if sameBytes(g.FieldName(ty, k), name) { return k, true } }
+	return 0, false
+}
+
+// stepStart is the type that the first step of a path enters, and whether that step is the
+// element of a slice.
+func (g const *Graph) stepStart(n const *Node) (u32, bool) {
+	if n.Op == NVarAddr || n.Op == NVarGet || n.Op == NVarSet {
+		if n.Imm >= g.StaticCount { return TNone, false }
+		return g.Statics[n.Imm].Type, false
+	}
+	ty := g.TypeOf(n.A)
+	if g.KindOf(ty) == TKPtr { return g.Types[ty].Elem, false }
+	if g.KindOf(ty) == TKSlice { return g.Types[ty].Elem, true }
+	return TNone, false
+}
+
+// afterStep is the type after a step from `ty`.
+func (g const *Graph) afterStep(ty u32, step u32, element bool) u32 {
+	if element { return ty }
+	if ty == TNone { return TNone }
+	return g.stepType(ty, step)
+}

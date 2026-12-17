@@ -1,6 +1,6 @@
 package highmir
 
-// The printer writes a value with one use inside the operation that uses it, when Printer.Nest is
+// The printer writes a value with one use inside the operation that uses it, when Printer.View is
 // set. The parser makes such a nested value again in the same place: in the region of the use and
 // just before it, the operands from left to right and each one after its own operands.
 
@@ -75,6 +75,20 @@ func operands(g const *Graph, n const *Node, vs []u32, lit []u8) u32 {
 		vs[2] = n.C
 		lit[2] = litNone
 		return 3
+	}
+	if op == NVarGet || op == NVarSet {
+		if usize(n.ArgCount+1) > len(vs) { return 0 }
+		for i := u32(0); i < n.ArgCount; i++ {
+			vs[k] = g.Args[n.ArgStart+i]
+			lit[k] = litStep
+			k++
+		}
+		if op == NVarSet {
+			vs[k] = n.A
+			lit[k] = litNone
+			k++
+		}
+		return k
 	}
 	listed := op == NCall || op == NNext || op == NMake || op == NCallInd
 	if isMemory(op) {
@@ -194,14 +208,9 @@ func (p *Printer) expr(g const *Graph, out []byte, v u32, depth u32) decreases(d
 	p.str(out, " ")
 	p.valAt(g, out, n.A, depth)
 	if n.Op == NField {
-		p.str(out, ", ")
-		p.num(out, n.Imm)
+		p.field(g, out, n.A, n.Imm)
 	} else if n.Op == NAddr {
-		for k := u32(0); k < n.ArgCount; k++ {
-			p.str(out, "[")
-			p.valAt(g, out, g.Args[n.ArgStart+k], depth)
-			p.str(out, "]")
-		}
+		p.stepsAt(g, out, &n, depth)
 	} else if binaryOp(&n) {
 		p.str(out, ", ")
 		p.valAt(g, out, n.B, depth)

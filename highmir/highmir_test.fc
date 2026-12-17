@@ -45,11 +45,11 @@ func TestSamplesRoundTripAsText(t *testing.T) {
 		n, ok := highmir.Print(&g, &pr, out[:])
 		if !ok || !ir.BytesEqStr(out[:n], s.Text) { t.Error("the printed text must be the canonical text") }
 		if !highmir.Parse(out[:n], &g2, &pa) || !highmir.Validate(&g2, &chk) || !highmir.Equal(&g, &g2, &cmp) { t.Error("parse(print(g)) must give an equal graph") }
-		pr.Nest = true
+		pr.View = true
 		k, okK := highmir.Print(&g, &pr, out[:])
 		if !okK || !highmir.Parse(out[:k], &g2, &pa) || !highmir.Validate(&g2, &chk) || !highmir.Equal(&g, &g2, &cmp) { t.Error(s.Name); t.Error(string(pa.Message())); t.Error(string(out[:k])) }
 		k2, _ := highmir.Print(&g2, &pr, nestOut[:])
-		pr.Nest = false
+		pr.View = false
 		if !ir.BytesEq(out[:k], nestOut[:k2]) { t.Error("the nested text must print again the same") }
 		if k < n { shorter++ }
 	}
@@ -338,9 +338,9 @@ func TestNestedExpressionsAreTheFlatGraph(t *testing.T) {
 
 func TestNestedPrintFoldsValuesWithOneUse(t *testing.T) {
 	if !highmir.Parse(const []byte(flatText), &g, &pa) { t.Error(string(pa.Message())); return }
-	pr.Nest = true
+	pr.View = true
 	n, ok := highmir.Print(&g, &pr, out[:])
-	pr.Nest = false
+	pr.View = false
 	if !ok { t.Error("the printer needs more room"); return }
 	if string(out[:n]) != nestedText { t.Error(string(out[:n])) }
 }

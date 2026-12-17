@@ -119,7 +119,7 @@ func (p *Parser) next(t const []byte) {
 	}
 	if ch == ':' && p.pos < len(t) && t[p.pos] == '-' { p.pos++; p.tok = token{kind: tkPunct, ch: '~'}; return }
 	if ch == '-' && p.pos < len(t) && t[p.pos] == '>' { p.pos++; p.tok = token{kind: tkPunct, ch: '>'}; return }
-	if ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == ',' || ch == ':' || ch == '=' || ch == '|' || ch == '&' {
+	if ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == ',' || ch == ':' || ch == '=' || ch == '|' || ch == '&' || ch == '.' {
 		p.tok = token{kind: tkPunct, ch: ch}
 		return
 	}
@@ -660,8 +660,8 @@ func (p *Parser) nested(g *Graph, t const []byte, depth u32) (u32, bool) decreas
 	} else if p.isWord(t, "field") {
 		p.next(t)
 		a, ok := p.valueAt(g, t, depth)
-		if !ok || !p.want(t, ',', "expected , before the field number") { return 0, false }
-		k, okK := p.number(t)
+		if !ok { return 0, false }
+		k, okK := p.fieldNumber(g, t, a)
 		if !okK { return 0, false }
 		if !g.IsAggregate(g.TypeOf(a)) || k >= g.Types[g.Unfold(g.TypeOf(a))].Len { return 0, p.fail("field of a value without that part") }
 		v = g.Field(r, a, k)
@@ -699,6 +699,21 @@ func (p *Parser) nested(g *Graph, t const []byte, depth u32) (u32, bool) decreas
 	if v == 0 { return 0, p.fail("a graph table is full") }
 	if !p.want(t, ')', "expected ) after a nested expression") { return 0, false }
 	return v, true
+}
+
+// fieldNumber parses `, N` or `.name` after a value of a structure.
+func (p *Parser) fieldNumber(g *Graph, t const []byte, a u32) (u32, bool) {
+	if !p.isPunct('.') {
+		if !p.want(t, ',', "expected , before the field number") { return 0, false }
+		return p.number(t)
+	}
+	p.next(t)
+	if p.tok.kind != tkWord { return 0, p.fail("expected the name of a field after .") }
+	if !g.HasFieldNames(g.TypeOf(a)) { return 0, p.fail("a field name needs a named structure type with field names") }
+	k, found := g.FieldIndex(g.TypeOf(a), t[p.tok.a:p.tok.b])
+	if !found { return 0, p.fail("the structure has no field with this name") }
+	p.next(t)
+	return k, true
 }
 
 // boolResult: a comparison or a logical operation.
@@ -853,8 +868,8 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		if p.isWord(t, "with") { n.Op = NWith }
 		p.next(t)
 		a, ok := p.value(g, t)
-		if !ok || !p.want(t, ',', "expected , before the field number") { return false }
-		k, okK := p.number(t)
+		if !ok { return false }
+		k, okK := p.fieldNumber(g, t, a)
 		if !okK { return false }
 		n.A = a
 		n.Imm = k
