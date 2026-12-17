@@ -1,0 +1,30 @@
+// Numbers with a fraction: f32 and f64, computed by package softfloat.
+//
+// IsFloat: the type is f32 or f64.
+func @highmir.IsFloat(%ty: u32) -> bool {
+  ret (or (eq %ty, @highmir.TF32), (eq %ty, @highmir.TF64))
+}
+
+// isFloatOp: the operation works on numbers with a fraction.
+func @highmir.isFloatOp(%op: u8) -> bool {
+  ret (and (ule @highmir.NFAdd, %op), (ule %op, @highmir.NBits))
+}
+
+// IsFloatOp is isFloatOp for other packages.
+func @highmir.IsFloatOp(%op: u8) -> bool {
+  %r: bool = call @highmir.isFloatOp(%op)
+  ret %r
+}
+
+// isPlain: a value of the type is one number or one truth value.
+func @highmir.isPlain(%ty: u32) -> bool {
+  %a: bool = call @highmir.isBoolOrInt(%ty)
+  %b: bool = call @highmir.IsFloat(%ty)
+  ret (or %a, %b)
+}
+
+// lowFloat gives the Low-MIR type of f32 or f64.
+func @highmir.lowFloat(%ty: u32) -> u32 {
+  if (eq %ty, @highmir.TF32) { ret @ir.TyF32 }
+  ret @ir.TyF64
+}

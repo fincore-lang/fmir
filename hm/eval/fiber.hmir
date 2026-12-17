@@ -1,0 +1,354 @@
+// VM.saveLimit is the end of the part of Saved of the running fiber. Each fiber has its own
+// part, because fibers do not end in stack order.
+func @eval.VM.saveLimit(%vm: ptr(@eval.VM)) -> u32 effects [State] {
+  %cur: u32 = load (addr %vm.cur)
+  if (eq %cur, 0) { ret @eval.VMMainSaved }
+  ret (add.wrap @eval.VMMainSaved, (mul.wrap %cur, @eval.VMFiberSaved))
+}
+
+// VM.keep adds value v to the context of fiber f. Value 0 is no value.
+func @eval.VM.keep(%vm: ptr(@eval.VM), %f: ptr(@eval.Fiber), %v: u32) -> bool effects [State] {
+  if (eq %v, 0) { ret true }
+  %vw: usize = convert.wrap %v
+  %n: usize = load (addr %f.ctxN)
+  if (or (ule @ir.MaxVals, %vw), (ule @eval.VMMaxContext, %n)) { ret false }
+  %sv: @eval.SavedVal = make (%v, (load (addr %vm.Vals[%v])), (load (addr %vm.Meta[%v])))
+  store (addr %f.ctx[%n]), %sv
+  store (addr %f.ctxN), (add.wrap %n, 1)
+  ret true
+}
+
+// VM.keepFunc adds the parameters and the results of all instructions of function fid to
+// the context of fiber f.
+func @eval.VM.keepFunc(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %f: ptr(@eval.Fiber), %fid: u32) -> bool effects [State] {
+  %fn: ptr(@ir.Func) = addr %m.Funcs[%fid]
+  %paramStart: u32 = load (addr %fn.ParamStart)
+  %paramCount: u32 = load (addr %fn.ParamCount)
+  %blockStart: u32 = load (addr %fn.BlockStart)
+  %blockCount: u32 = load (addr %fn.BlockCount)
+  %z32: u32 = const 0
+  %yes: bool = const true
+  %no: bool = const false
+  %params: bool = loop (%k: u32 = %z32) {
+    if (ule %paramCount, %k) { break %yes }
+    %ok: bool = call @eval.VM.keep(%vm, %f, (load (addr %m.ParamVals[(add.wrap %paramStart, %k)])))
+    if (not %ok) { break %no }
+    next (add.wrap %k, 1)
+  }
+  if (not %params) { ret false }
+  %all: bool = loop (%rel: u32 = %z32) {
+    if (ule %blockCount, %rel) { break %yes }
+    %blk: ptr(@ir.Block) = addr %m.Blocks[(add.wrap %blockStart, %rel)]
+    %instStart: u32 = load (addr %blk.InstStart)
+    %instCount: u32 = load (addr %blk.InstCount)
+    %block: bool = loop (%ii: u32 = %z32) {
+      if (ule %instCount, %ii) { break %yes }
+      %ins: ptr(@ir.Inst) = addr %m.Insts[(add.wrap %instStart, %ii)]
+      %kept: bool = call @eval.VM.keep(%vm, %f, (load (addr %ins.Dst)))
+      if (not %kept) { break %no }
+      next (add.wrap %ii, 1)
+    }
+    if (not %block) { break %no }
+    next (add.wrap %rel, 1)
+  }
+  ret %all
+}
+
+// VM.park stores the state of the running fiber; wait gets the result of the switch. It
+// fails when the values of the fiber do not fit.
+func @eval.VM.park(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %wait: u32) -> bool effects [State] {
+  %f: ptr(@eval.Fiber) = addr %vm.fibers[(load (addr %vm.cur))]
+  %zsize: usize = const 0
+  store (addr %f.used), true
+  store (addr %f.wait), %wait
+  loop (%c: usize = %zsize) {
+    if (ule @eval.VMMaxFrames, %c) { break }
+    store (addr %f.frames[%c]), (load (addr %vm.Frames[%c]))
+    next (add.wrap %c, 1)
+  }
+  %depth: usize = load (addr %vm.FrameDepth)
+  store (addr %f.depth), %depth
+  store (addr %f.stackTop), (load (addr %vm.StackTop))
+  store (addr %f.saveTop), (load (addr %vm.SaveTop))
+  store (addr %f.ctxN), %zsize
+  %yes: bool = const true
+  %no: bool = const false
+  // Each function once: its values are the same in all its frames.
+  %ok: bool = loop (%i: usize = %zsize) {
+    if (or (ule %depth, %i), (ule @eval.VMMaxFrames, %i)) { break %yes }
+    %fr: ptr(@eval.Frame) = addr %vm.Frames[%i]
+    %fid: u32 = load (addr %fr.FuncID)
+    %seen: bool = loop (%k: usize = %zsize) {
+      if (ule %i, %k) { break %no }
+      %other: ptr(@eval.Frame) = addr %vm.Frames[%k]
+      if (eq (load (addr %other.FuncID)), %fid) { break %yes }
+      next (add.wrap %k, 1)
+    }
+    if %seen { next (add.wrap %i, 1) }
+    %kept: bool = call @eval.VM.keepFunc(%vm, %m, %f, %fid)
+    if (not %kept) { break %no }
+    next (add.wrap %i, 1)
+  }
+  ret %ok
+}
+
+// VM.unpark continues fiber k with v as the result of its last switch.
+func @eval.VM.unpark(%vm: ptr(@eval.VM), %k: u32, %v: i64) effects [State] {
+  %f: ptr(@eval.Fiber) = addr %vm.fibers[%k]
+  %zsize: usize = const 0
+  store (addr %vm.cur), %k
+  loop (%c: usize = %zsize) {
+    if (ule @eval.VMMaxFrames, %c) { break }
+    store (addr %vm.Frames[%c]), (load (addr %f.frames[%c]))
+    next (add.wrap %c, 1)
+  }
+  store (addr %vm.FrameDepth), (load (addr %f.depth))
+  store (addr %vm.StackTop), (load (addr %f.stackTop))
+  store (addr %vm.SaveTop), (load (addr %f.saveTop))
+  %n: usize = load (addr %f.ctxN)
+  loop (%i: usize = %zsize) {
+    if (or (ule %n, %i), (ule @eval.VMMaxContext, %i)) { break }
+    %x: ptr(@eval.SavedVal) = addr %f.ctx[%i]
+    %val: u32 = load (addr %x.Val)
+    store (addr %vm.Vals[%val]), (load (addr %x.I))
+    store (addr %vm.Meta[%val]), (load (addr %x.M))
+    next (add.wrap %i, 1)
+  }
+  %wait: u32 = load (addr %f.wait)
+  if (ne %wait, 0) { store (addr %vm.Vals[%wait]), %v }
+  ret
+}
+
+// VM.fiberOf gives the fiber of continuation cont, 0 when it has none.
+func @eval.VM.fiberOf(%vm: ptr(@eval.VM), %cont: u32) -> u32 effects [State] {
+  %first: u32 = const 1
+  %none: u32 = const 0
+  %k: u32 = loop (%i: u32 = %first) {
+    %iw: usize = convert.wrap %i
+    if (ule @eval.VMMaxFibers, %iw) { break %none }
+    %f: ptr(@eval.Fiber) = addr %vm.fibers[%i]
+    if (and (load (addr %f.used)), (eq (load (addr %f.cont)), %cont)) { break %i }
+    next (add.wrap %i, 1)
+  }
+  ret %k
+}
+
+// VM.freeFiber gives the first fiber that is not used, 0 when all are used.
+func @eval.VM.freeFiber(%vm: ptr(@eval.VM)) -> u32 effects [State] {
+  %first: u32 = const 1
+  %none: u32 = const 0
+  %k: u32 = loop (%i: u32 = %first) {
+    %iw: usize = convert.wrap %i
+    if (ule @eval.VMMaxFibers, %iw) { break %none }
+    %f: ptr(@eval.Fiber) = addr %vm.fibers[%i]
+    if (not (load (addr %f.used))) { break %i }
+    next (add.wrap %i, 1)
+  }
+  ret %k
+}
+
+// VM.funcOf gives the FuncID of the function address a, or FuncCount when a is not the
+// address of a function with blocks.
+func @eval.VM.funcOf(%m: ptr(@ir.Module), %a: i64) -> u32 effects [State] {
+  %count: u32 = load (addr %m.FuncCount)
+  %fid: i64 = sub.wrap %a, @eval.VMFuncBase
+  %zero: i64 = const 0
+  %wcount: i64 = convert.wrap %count
+  if (or (slt %fid, %zero), (sle %wcount, %fid)) { ret %count }
+  %id: u32 = convert.wrap %fid
+  %fn: ptr(@ir.Func) = addr %m.Funcs[%id]
+  if (eq (load (addr %fn.EntryBlock)), 0) { ret %count }
+  ret %id
+}
+
+// VM.contStart runs a closure on its own stack until its first yield or its end.
+func @eval.VM.contStart(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst) -> bool effects [State] {
+  %a: u32 = field %ins.A
+  %b: u32 = field %ins.B
+  %c: u32 = field %ins.C
+  %cont: u32 = convert.wrap (load (addr %vm.Vals[%a]))
+  %fid: u32 = call @eval.VM.funcOf(%m, (load (addr %vm.Vals[%c])))
+  if (ule (load (addr %m.FuncCount)), %fid) { ret false }
+  %own: u32 = call @eval.VM.fiberOf(%vm, %cont)
+  %free: u32 = call @eval.VM.freeFiber(%vm)
+  %k: u32 = if (eq %own, 0) { yield %free } else { yield %own }
+  if (eq %k, 0) { ret false }
+  %parked: bool = call @eval.VM.park(%vm, %m, (field %ins.Dst))
+  if (not %parked) { ret false }
+  %f: ptr(@eval.Fiber) = addr %vm.fibers[%k]
+  store (addr %f.used), true
+  store (addr %f.cont), %cont
+  store (addr %f.parent), (load (addr %vm.cur))
+  %zero: u64 = const 0
+  %eight: u32 = const @eval.WordBytes
+  %w1: bool = call @eval.VM.writeU64(%vm, (add.wrap %cont, @eval.ContState), %eight, %zero)
+  if (not %w1) { ret false }
+  %w2: bool = call @eval.VM.writeU64(%vm, (add.wrap %cont, @eval.ContOp), %eight, %zero)
+  if (not %w2) { ret false }
+  store (addr %vm.cur), %k
+  %top0: u32 = convert.wrap (load (addr %vm.Vals[%b]))
+  %top: u32 = bit_and %top0, @eval.Align16Mask
+  store (addr %vm.StackTop), %top
+  %saveTop: u32 = add.wrap @eval.VMMainSaved, (mul.wrap (sub.wrap %k, 1), @eval.VMFiberSaved)
+  store (addr %vm.SaveTop), %saveTop
+  %fn: ptr(@ir.Func) = addr %m.Funcs[%fid]
+  %frame: @eval.Frame = make (%fid, (load (addr %fn.EntryBlock)), 0, %top, 0, 0, %saveTop, (load (addr %vm.Meta[%c])))
+  store (addr %vm.Frames[0]), %frame
+  %one: usize = const 1
+  store (addr %vm.FrameDepth), %one
+  ret true
+}
+
+// VM.contYield gives the operation A with arguments B and C to the parent of the running
+// fiber. In the main program it gives 0.
+func @eval.VM.contYield(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst) -> bool effects [State] {
+  %dst: u32 = field %ins.Dst
+  %cur: u32 = load (addr %vm.cur)
+  %zero: i64 = const 0
+  if (eq %cur, 0) {
+    if (ne %dst, 0) { store (addr %vm.Vals[%dst]), %zero }
+    ret true
+  }
+  %f: ptr(@eval.Fiber) = addr %vm.fibers[%cur]
+  %cont: u32 = load (addr %f.cont)
+  %op: i64 = load (addr %vm.Vals[(field %ins.A)])
+  %eight: u32 = const @eval.WordBytes
+  %w1: bool = call @eval.VM.writeU64(%vm, (add.wrap %cont, @eval.ContState), %eight, @eval.ContSuspended)
+  if (not %w1) { ret false }
+  %opw: u64 = convert.wrap %op
+  %w2: bool = call @eval.VM.writeU64(%vm, (add.wrap %cont, @eval.ContOp), %eight, %opw)
+  if (not %w2) { ret false }
+  %arg1: u64 = convert.wrap (load (addr %vm.Vals[(field %ins.B)]))
+  %w3: bool = call @eval.VM.writeU64(%vm, (add.wrap %cont, @eval.ContArg1), %eight, %arg1)
+  if (not %w3) { ret false }
+  %arg2: u64 = convert.wrap (load (addr %vm.Vals[(field %ins.C)]))
+  %w4: bool = call @eval.VM.writeU64(%vm, (add.wrap %cont, @eval.ContArg2), %eight, %arg2)
+  if (not %w4) { ret false }
+  %parked: bool = call @eval.VM.park(%vm, %m, %dst)
+  if (not %parked) { ret false }
+  call @eval.VM.unpark(%vm, (load (addr %f.parent)), %op)
+  ret true
+}
+
+// VM.contResume continues the fiber of a suspended continuation A with the value B. Another
+// continuation gives 0.
+func @eval.VM.contResume(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst) -> bool effects [State] {
+  %dst: u32 = field %ins.Dst
+  %b: u32 = field %ins.B
+  %cont: u32 = convert.wrap (load (addr %vm.Vals[(field %ins.A)]))
+  %eight: u32 = const @eval.WordBytes
+  %state: @eval.Word = call @eval.VM.readU64(%vm, (add.wrap %cont, @eval.ContState), %eight)
+  if (not (field %state.OK)) { ret false }
+  %k: u32 = call @eval.VM.fiberOf(%vm, %cont)
+  %zero: i64 = const 0
+  if (or (ne (field %state.Val), @eval.ContSuspended), (eq %k, 0)) {
+    if (ne %dst, 0) { store (addr %vm.Vals[%dst]), %zero }
+    ret true
+  }
+  %v: i64 = if (ne %b, 0) { yield (load (addr %vm.Vals[%b])) } else { yield %zero }
+  %w: bool = call @eval.VM.writeU64(%vm, (add.wrap %cont, @eval.ContState), %eight, @eval.ContRunning)
+  if (not %w) { ret false }
+  %parked: bool = call @eval.VM.park(%vm, %m, %dst)
+  if (not %parked) { ret false }
+  %f: ptr(@eval.Fiber) = addr %vm.fibers[%k]
+  store (addr %f.parent), (load (addr %vm.cur))
+  call @eval.VM.unpark(%vm, %k, %v)
+  ret true
+}
+
+// VM.contEnd is the return of the first function of a fiber: its continuation is done and
+// its parent continues with 0.
+func @eval.VM.contEnd(%vm: ptr(@eval.VM)) -> bool effects [State] {
+  %f: ptr(@eval.Fiber) = addr %vm.fibers[(load (addr %vm.cur))]
+  %cont: u32 = load (addr %f.cont)
+  %eight: u32 = const @eval.WordBytes
+  %w1: bool = call @eval.VM.writeU64(%vm, (add.wrap %cont, @eval.ContState), %eight, @eval.ContDone)
+  %no: bool = const false
+  %ok: bool = if %w1 {
+    %w2: bool = call @eval.VM.writeU64(%vm, (add.wrap %cont, @eval.ContOp), %eight, @eval.ContRunning)
+    yield %w2
+  } else {
+    yield %no
+  }
+  store (addr %f.used), false
+  %zero: i64 = const 0
+  call @eval.VM.unpark(%vm, (load (addr %f.parent)), %zero)
+  ret %ok
+}
+
+// VM.save keeps value v on the stack of Saved.
+func @eval.VM.save(%vm: ptr(@eval.VM), %v: u32) -> bool effects [State] {
+  %vw: usize = convert.wrap %v
+  if (ule @ir.MaxVals, %vw) { ret false }
+  %top: u32 = load (addr %vm.SaveTop)
+  %limit: u32 = call @eval.VM.saveLimit(%vm)
+  if (ule %limit, %top) { ret false }
+  %sv: @eval.SavedVal = make (%v, (load (addr %vm.Vals[%v])), (load (addr %vm.Meta[%v])))
+  store (addr %vm.Saved[%top]), %sv
+  store (addr %vm.SaveTop), (add.wrap %top, 1)
+  ret true
+}
+
+// VM.saveActive keeps the values of function fid when it already runs in an outer frame.
+// ValueIDs are unique in the module, not in a frame, so a recursive call would overwrite them.
+func @eval.VM.saveActive(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %fid: u32) -> bool effects [State] {
+  %depth: usize = load (addr %vm.FrameDepth)
+  %zsize: usize = const 0
+  %yes: bool = const true
+  %no: bool = const false
+  %active: bool = loop (%i: usize = %zsize) {
+    if (or (ule %depth, %i), (ule @eval.VMMaxFrames, %i)) { break %no }
+    %fr: ptr(@eval.Frame) = addr %vm.Frames[%i]
+    if (eq (load (addr %fr.FuncID)), %fid) { break %yes }
+    next (add.wrap %i, 1)
+  }
+  if (not %active) { ret true }
+  %fn: ptr(@ir.Func) = addr %m.Funcs[%fid]
+  %paramStart: u32 = load (addr %fn.ParamStart)
+  %paramCount: u32 = load (addr %fn.ParamCount)
+  %blockStart: u32 = load (addr %fn.BlockStart)
+  %blockCount: u32 = load (addr %fn.BlockCount)
+  %z32: u32 = const 0
+  %params: bool = loop (%k: u32 = %z32) {
+    if (ule %paramCount, %k) { break %yes }
+    %ok: bool = call @eval.VM.save(%vm, (load (addr %m.ParamVals[(add.wrap %paramStart, %k)])))
+    if (not %ok) { break %no }
+    next (add.wrap %k, 1)
+  }
+  if (not %params) { ret false }
+  %all: bool = loop (%rel: u32 = %z32) {
+    if (ule %blockCount, %rel) { break %yes }
+    %blk: ptr(@ir.Block) = addr %m.Blocks[(add.wrap %blockStart, %rel)]
+    %instStart: u32 = load (addr %blk.InstStart)
+    %instCount: u32 = load (addr %blk.InstCount)
+    %block: bool = loop (%ii: u32 = %z32) {
+      if (ule %instCount, %ii) { break %yes }
+      %ins: ptr(@ir.Inst) = addr %m.Insts[(add.wrap %instStart, %ii)]
+      %d: u32 = load (addr %ins.Dst)
+      if (eq %d, 0) { next (add.wrap %ii, 1) }
+      %saved: bool = call @eval.VM.save(%vm, %d)
+      if (not %saved) { break %no }
+      next (add.wrap %ii, 1)
+    }
+    if (not %block) { break %no }
+    next (add.wrap %rel, 1)
+  }
+  ret %all
+}
+
+// VM.restoreTo gives back the saved values down to mark.
+func @eval.VM.restoreTo(%vm: ptr(@eval.VM), %mark: u32) effects [State] {
+  %zsize: usize = const 0
+  loop (%step: usize = %zsize) {
+    %top: u32 = load (addr %vm.SaveTop)
+    if (or (ule @eval.VMMaxSaved, %step), (ule %top, %mark)) { break }
+    %down: u32 = sub.wrap %top, 1
+    store (addr %vm.SaveTop), %down
+    %sv: ptr(@eval.SavedVal) = addr %vm.Saved[%down]
+    %val: u32 = load (addr %sv.Val)
+    store (addr %vm.Vals[%val]), (load (addr %sv.I))
+    store (addr %vm.Meta[%val]), (load (addr %sv.M))
+    next (add.wrap %step, 1)
+  }
+  ret
+}

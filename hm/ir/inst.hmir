@@ -1,0 +1,14 @@
+// The names of the opcodes, in the order of their numbers. The original has no name for
+// OpClosureEnv, OpSetJmp and OpLongJmp; they print as "unknown".
+const @ir.opNames: array(@ir.OpCount, str) = ("nop", "const.int", "const.float", "const.bytes", "copy", "zero_init", "extract_field", "insert_field", "fat.make", "fat.data", "fat.meta", "unary", "binary", "overflow", "cmp", "cast", "select", "load", "store", "field_addr", "index_addr", "addr_global", "alloca", "region.enter", "region.alloc", "region.exit", "alloc.linear", "dealloc", "retain", "release", "is_unique", "borrow", "borrow.mut", "end_borrow", "br", "cond_br", "switch", "call", "call.indirect", "ret", "unreachable", "atomic.load", "atomic.store", "atomic.rmw", "atomic.cmpxchg", "fence", "cont.start", "cont.yield", "cont.resume", "syscall", "assume", "assert", "trust_boundary", "loc", "dialect.op", "memcpy", "func_addr", "unknown", "unknown", "unknown")
+
+// OpName is the name of opcode op, "unknown" for a number that is not an opcode.
+func @ir.OpName(%op: u8) -> str effects [State] {
+  if (ule @ir.OpCount, %op) {
+    %unknown: str = var_get @ir.opNames[@ir.OpClosureEnv]
+    ret %unknown
+  }
+  %k: usize = convert.wrap %op
+  %name: str = var_get @ir.opNames[%k]
+  ret %name
+}

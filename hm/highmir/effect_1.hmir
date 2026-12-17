@@ -1,0 +1,36 @@
+// effectsOf adds the effects of all nodes of function f.
+func @highmir.Graph.effectsOf(%g: ptr(@highmir.Graph), %f: u32) -> u32 effects [State] {
+  %body: u32 = load (addr %g.Funcs[(convert.wrap %f)].Body)
+  %e: u32 = call @highmir.Graph.effectsIn(%g, %body, %f, @highmir.maxLoops)
+  ret %e
+}
+
+// effectsIn adds the effects of the nodes of region r and of the regions inside it. Below
+// depth levels it gives EffAll.
+func @highmir.Graph.effectsIn(%g: ptr(@highmir.Graph), %r: u32, %f: u32, %depth: u32) -> u32 effects [State] {
+  if (eq %depth, 0) { ret @highmir.EffAll }
+  %reg: ptr(@highmir.Region) = addr %g.Regions[(convert.wrap %r)]
+  %first: u32 = load (addr %reg.First)
+  %count: u32 = load (addr %g.NodeCount)
+  %none: u32 = const 0
+  %at0: u32 = const 0
+  %e: u32 = loop (%at: u32 = %at0, %id: u32 = %first, %acc: u32 = %none) {
+    if (or (ule %count, %at), (eq %id, 0)) { break %acc }
+    %n: ptr(@highmir.Node) = addr %g.Nodes[(convert.wrap %id)]
+    %own: u32 = call @highmir.Graph.effectOf(%g, %n, %f)
+    %then: u32 = load (addr %n.Then)
+    %else: u32 = load (addr %n.Else)
+    %lower: u32 = sub.wrap %depth, 1
+    %te: u32 = if (eq %then, 0) { yield %none } else {
+      %x: u32 = call @highmir.Graph.effectsIn(%g, %then, %f, %lower)
+      yield %x
+    }
+    %ee: u32 = if (eq %else, 0) { yield %none } else {
+      %y: u32 = call @highmir.Graph.effectsIn(%g, %else, %f, %lower)
+      yield %y
+    }
+    %next: u32 = load (addr %n.Next)
+    next (add.wrap %at, 1), %next, (bit_or (bit_or %acc, %own), (bit_or %te, %ee))
+  }
+  ret %e
+}

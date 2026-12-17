@@ -1,0 +1,5 @@
+// Types and constants of unit #1 that types.hmir does not have.
+// The most digits of a u32, of a u64, and of an i64 with its minus.
+const @highmir.u32Digits: usize = 10
+const @highmir.u64Digits: usize = 20
+const @highmir.signedDigits: usize = 21

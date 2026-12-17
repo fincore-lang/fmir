@@ -1,0 +1,192 @@
+// Printer.str appends s to out at p.pos; without room it sets p.full and writes nothing.
+func @highmir.Printer.str(%p: ptr(@highmir.Printer), %out: slice(u8), %s: str) effects [State] {
+  %pos: usize = load (addr %p.pos)
+  %n: usize = field %s, 1
+  %room: usize = field %out, 1
+  if (ult %room, (add.wrap %pos, %n)) {
+    store (addr %p.full), true
+    ret
+  }
+  call @ir.BufAppendStr(%out, (addr %p.pos), %s)
+  ret
+}
+
+// Printer.num appends the decimal digits of k.
+func @highmir.Printer.num(%p: ptr(@highmir.Printer), %out: slice(u8), %k: u32) effects [State] {
+  %pos: usize = load (addr %p.pos)
+  %room: usize = field %out, 1
+  if (ult %room, (add.wrap %pos, @highmir.u32Digits)) {
+    store (addr %p.full), true
+    ret
+  }
+  %v: u64 = convert.wrap %k
+  call @ir.BufAppendU64(%out, (addr %p.pos), %v)
+  ret
+}
+
+// Printer.number appends the pattern v as a value of type ty: with a minus for a negative
+// value of a signed type.
+func @highmir.Printer.number(%p: ptr(@highmir.Printer), %out: slice(u8), %ty: u32, %v: u64) effects [State] {
+  %pos: usize = load (addr %p.pos)
+  %room: usize = field %out, 1
+  if (ult %room, (add.wrap %pos, @highmir.signedDigits)) {
+    store (addr %p.full), true
+    ret
+  }
+  %signed: bool = call @highmir.IsSigned(%ty)
+  %neg: bool = and %signed, (ne (shr %v, 63), 0)
+  %abs: u64 = if %neg {
+    %minus: str = text "-"
+    call @ir.BufAppendStr(%out, (addr %p.pos), %minus)
+    %m: u64 = sub.wrap 0, %v
+    yield %m
+  } else { yield %v }
+  call @ir.BufAppendU64(%out, (addr %p.pos), %abs)
+  ret
+}
+
+// Printer.base writes the name of a scalar type: bool, bytes or an integer type.
+func @highmir.Printer.base(%p: ptr(@highmir.Printer), %out: slice(u8), %t: u32) effects [State] {
+  if (eq %t, @highmir.TBool) {
+    %b: str = text "bool"
+    call @highmir.Printer.str(%p, %out, %b)
+    ret
+  }
+  if (eq %t, @highmir.TBytes) {
+    %y: str = text "bytes"
+    call @highmir.Printer.str(%p, %out, %y)
+    ret
+  }
+  %name: str = call @highmir.IntName(%t)
+  call @highmir.Printer.str(%p, %out, %name)
+  ret
+}
+
+// Printer.indent writes two spaces for each level.
+func @highmir.Printer.indent(%p: ptr(@highmir.Printer), %out: slice(u8), %level: u32) effects [State] {
+  %two: str = text "  "
+  %start: u32 = const 0
+  %done: u32 = loop (%i: u32 = %start) {
+    if (ule %level, %i) { break %i }
+    call @highmir.Printer.str(%p, %out, %two)
+    next (add.wrap %i, 1)
+  }
+  ret
+}
+
+// Printer.length writes the length of array type t, as the view spells it.
+func @highmir.Printer.length(%p: ptr(@highmir.Printer), %g: ptr(@highmir.Graph), %out: slice(u8), %t: u32) effects [State] {
+  %view: bool = load (addr %p.View)
+  %k: usize = convert.wrap %t
+  if %view {
+    if (ult %k, @highmir.MaxFuncs) {
+      %e: u32 = load (addr %p.spellT[%k])
+      if (ne %e, 0) {
+        call @highmir.Printer.spelled(%p, %g, %out, %e, @highmir.MaxDepth)
+        ret
+      }
+      yield
+    }
+    yield
+  }
+  %len: u32 = load (addr %g.Types[%k].Len)
+  call @highmir.Printer.num(%p, %out, %len)
+  ret
+}
+
+// Printer.field writes ", k", or ".name" for a field of a named type in the readable text.
+func @highmir.Printer.field(%p: ptr(@highmir.Printer), %g: ptr(@highmir.Graph), %out: slice(u8), %a: u32, %k: u32) effects [State] {
+  %view: bool = load (addr %p.View)
+  if %view {
+    %ty: u32 = call @highmir.Graph.TypeOf(%g, %a)
+    %named: bool = call @highmir.Graph.HasFieldNames(%g, %ty)
+    if %named {
+      %dot: str = text "."
+      call @highmir.Printer.str(%p, %out, %dot)
+      %name: slice(u8) = call @highmir.Graph.FieldName(%g, %ty, %k)
+      call @highmir.Printer.name(%p, %out, %name)
+      ret
+    }
+    yield
+  }
+  %comma: str = text ", "
+  call @highmir.Printer.str(%p, %out, %comma)
+  call @highmir.Printer.num(%p, %out, %k)
+  ret
+}
+
+// Printer.effects writes the set of effects as [Name, Name].
+func @highmir.Printer.effects(%p: ptr(@highmir.Printer), %out: slice(u8), %set: u32) effects [State] {
+  %open: str = text "["
+  %comma: str = text ", "
+  %close: str = text "]"
+  call @highmir.Printer.str(%p, %out, %open)
+  %start: u32 = const 0
+  %yes: bool = const true
+  %done: u32 = loop (%i: u32 = %start, %first: bool = %yes) {
+    if (ule @highmir.EffCount, %i) { break %i }
+    %one: u32 = const 1
+    if (eq (bit_and %set, (shl %one, %i)), 0) { next (add.wrap %i, 1), %first }
+    if (not %first) { call @highmir.Printer.str(%p, %out, %comma) }
+    %name: str = call @highmir.EffectName(%i)
+    call @highmir.Printer.str(%p, %out, %name)
+    next (add.wrap %i, 1), false
+  }
+  call @highmir.Printer.str(%p, %out, %close)
+  ret
+}
+
+// Printer.ready says that the named types which the definition of t writes for its parts are
+// written already. top: t is the definition itself.
+func @highmir.Printer.ready(%p: ptr(@highmir.Printer), %g: ptr(@highmir.Graph), %t: u32, %depth: u32, %top: bool) -> bool effects [State] {
+  if (or (eq %depth, 0), (eq %t, @highmir.TNone)) { ret true }
+  if (ule @highmir.MaxTypes, (convert.wrap %t)) { ret true }
+  %k: usize = convert.wrap %t
+  if (not %top) {
+    %shaped: bool = call @highmir.Printer.shapeName(%p, %g, %t)
+    if %shaped {
+      %s: u32 = load (addr %g.ShapeOf[%k])
+      %d: bool = load (addr %p.done[(convert.wrap (sub.wrap %s, 1))])
+      ret %d
+    }
+    yield
+  }
+  %q: @highmir.Type = load (addr %g.Types[%k])
+  %kind: u8 = field %q.Kind
+  %lower: u32 = sub.wrap %depth, 1
+  if (eq %kind, @highmir.TKVec) {
+    %r: bool = call @highmir.Printer.ready(%p, %g, (field %q.Elem), %lower, false)
+    ret %r
+  }
+  if (or (eq %kind, @highmir.TKStruct), (eq %kind, @highmir.TKFn)) {
+    %len: u32 = field %q.Len
+    %first: u32 = field %q.Pred
+    %start: u32 = const 0
+    %yes: bool = const true
+    %no: bool = const false
+    %all: bool = loop (%i: u32 = %start) {
+      if (ule %len, %i) { break %yes }
+      %at: u32 = add.wrap %first, %i
+      if (ule @highmir.MaxValues, (convert.wrap %at)) { break %yes }
+      %part: u32 = load (addr %g.Args[(convert.wrap %at)])
+      %ok: bool = call @highmir.Printer.ready(%p, %g, %part, %lower, false)
+      if (not %ok) { break %no }
+      next (add.wrap %i, 1)
+    }
+    if (not %all) { ret false }
+    if (eq %kind, @highmir.TKFn) {
+      %res: bool = call @highmir.Printer.ready(%p, %g, (field %q.Elem), %lower, false)
+      ret %res
+    }
+    yield
+  }
+  ret true
+}
+
+// Numbering.function numbers the values of function f.
+func @highmir.Numbering.function(%nb: ptr(@highmir.Numbering), %g: ptr(@highmir.Graph), %f: u32) effects [State] {
+  %none: slice(bool) = zero
+  %nameless: slice(u32) = zero
+  call @highmir.Numbering.skipping(%nb, %g, %f, %none, %nameless)
+  ret
+}

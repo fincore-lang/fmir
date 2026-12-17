@@ -1,0 +1,319 @@
+// Integer types of High-MIR. A value is a 64-bit pattern: zero-extended for an unsigned
+// type, sign-extended for a signed one. usize and isize have the width of the word of a
+// target, so every function here that needs a width gets the word.
+//
+// IsInt: the type is an integer type.
+func @highmir.IsInt(%ty: u32) -> bool {
+  %mid: bool = and (ule @highmir.TI8, %ty), (ule %ty, @highmir.TUsize)
+  ret (or (or (eq %ty, @highmir.TU8), %mid), (eq %ty, @highmir.TIsize))
+}
+
+// IsSigned: the type is a signed integer type.
+func @highmir.IsSigned(%ty: u32) -> bool {
+  %a: bool = or (eq %ty, @highmir.TI8), (eq %ty, @highmir.TI16)
+  %b: bool = or (eq %ty, @highmir.TI32), (eq %ty, @highmir.TI64)
+  ret (or (or %a, %b), (eq %ty, @highmir.TIsize))
+}
+
+// IsUnsigned: the type can be an index, a size or a number of places of a shift.
+func @highmir.IsUnsigned(%ty: u32) -> bool {
+  %int: bool = call @highmir.IsInt(%ty)
+  %signed: bool = call @highmir.IsSigned(%ty)
+  ret (and %int, (not %signed))
+}
+
+// Bits returns the width of an integer type, of bool or of a pattern, 0 for other types.
+func @highmir.Bits(%ty: u32, %word: u32) -> u32 {
+  if (eq %ty, @highmir.TBool) { ret 1 }
+  if (or (eq %ty, @highmir.TU8), (eq %ty, @highmir.TI8)) { ret 8 }
+  if (or (eq %ty, @highmir.TU16), (eq %ty, @highmir.TI16)) { ret 16 }
+  if (or (eq %ty, @highmir.TU32), (eq %ty, @highmir.TI32)) { ret 32 }
+  if (or (eq %ty, @highmir.TU64), (eq %ty, @highmir.TI64)) { ret 64 }
+  if (or (eq %ty, @highmir.TUsize), (eq %ty, @highmir.TIsize)) { ret %word }
+  if (eq %ty, @highmir.TF32) { ret 32 }
+  if (eq %ty, @highmir.TF64) { ret 64 }
+  ret 0
+}
+
+// SizeOf returns the bytes of one array element.
+func @highmir.SizeOf(%ty: u32, %word: u32) -> u32 {
+  %n: u32 = call @highmir.Bits(%ty, %word)
+  ret (div (add.wrap %n, 7), 8)
+}
+
+// Extend gives the pattern of the low bits of v as a value of type ty.
+func @highmir.Extend(%ty: u32, %v: u64, %word: u32) -> u64 {
+  %n: u32 = call @highmir.Bits(%ty, %word)
+  if (or (eq %n, 0), (ule 64, %n)) { ret %v }
+  %s32: u32 = sub.wrap 64, %n
+  %s: u64 = convert.wrap %s32
+  %up: u64 = shl %v, %s
+  %signed: bool = call @highmir.IsSigned(%ty)
+  if %signed {
+    %si: i64 = convert.wrap %up
+    %sh: i64 = shr %si, %s
+    %back: u64 = convert.wrap %sh
+    ret %back
+  }
+  ret (shr %up, %s)
+}
+
+// Fits: the pattern is a value of the type.
+func @highmir.Fits(%ty: u32, %v: u64, %word: u32) -> bool {
+  %e: u64 = call @highmir.Extend(%ty, %v, %word)
+  ret (eq %e, %v)
+}
+
+// Least is the lower end of the range of a type.
+func @highmir.Least(%ty: u32, %word: u32) -> u64 {
+  %signed: bool = call @highmir.IsSigned(%ty)
+  if (not %signed) { ret 0 }
+  %n: u32 = call @highmir.Bits(%ty, %word)
+  %k32: u32 = bit_and (sub.wrap %n, 1), 63
+  %k: u64 = convert.wrap %k32
+  %one: u64 = const 1
+  %top: u64 = shl %one, %k
+  %r: u64 = call @highmir.Extend(%ty, %top, %word)
+  ret %r
+}
+
+// quotient divides signed 64-bit numbers. Division by 0 gives 0; the smallest number
+// divided by -1 gives itself.
+func @highmir.quotient(%a: u64, %b: u64) -> u64 {
+  if (eq %b, 0) { ret 0 }
+  if (eq %b, 18446744073709551615) {
+    %zero: u64 = const 0
+    ret (sub.wrap %zero, %a)
+  }
+  %x: i64 = convert.wrap %a
+  %y: i64 = convert.wrap %b
+  %q: i64 = div %x, %y
+  %r: u64 = convert.wrap %q
+  ret %r
+}
+
+// arithEnd extends the result r of an operation to its type: it fits when the operation
+// did not overflow and the extension keeps the value (a shift may lose bits).
+func @highmir.arithEnd(%op: u8, %ty: u32, %r: u64, %fits: bool, %word: u32) -> @highmir.FoundU64 {
+  %v: u64 = call @highmir.Extend(%ty, %r, %word)
+  %ok: bool = and %fits, (or (eq %v, %r), (eq %op, @highmir.NShl))
+  %res: @highmir.FoundU64 = make (%v, %ok)
+  ret %res
+}
+
+// Arith computes an integer operation and reports whether the exact result fits the type.
+// The divisor of NDiv and NRem is not 0.
+func @highmir.Arith(%op: u8, %ty: u32, %a: u64, %b: u64, %word: u32) -> @highmir.FoundU64 {
+  %signed: bool = call @highmir.IsSigned(%ty)
+  %bits: u32 = call @highmir.Bits(%ty, %word)
+  %wide: bool = eq %bits, 64
+  %yes: bool = const true
+  if (eq %op, @highmir.NAdd) {
+    %r: u64 = add.wrap %a, %b
+    %sover: bool = eq (shr (bit_and (bit_xor %a, %r), (bit_xor %b, %r)), 63), 0
+    %uover: bool = ule %a, %r
+    %f1: bool = if %signed { yield %sover } else { yield %uover }
+    %fits: bool = if %wide { yield %f1 } else { yield %yes }
+    %res: @highmir.FoundU64 = call @highmir.arithEnd(%op, %ty, %r, %fits, %word)
+    ret %res
+  }
+  if (eq %op, @highmir.NSub) {
+    %r2: u64 = sub.wrap %a, %b
+    %sfit: bool = eq (shr (bit_and (bit_xor %a, %b), (bit_xor %a, %r2)), 63), 0
+    %s2: bool = if %wide { yield %sfit } else { yield %yes }
+    %fits2: bool = if %signed { yield %s2 } else { yield (ule %b, %a) }
+    %res2: @highmir.FoundU64 = call @highmir.arithEnd(%op, %ty, %r2, %fits2, %word)
+    ret %res2
+  }
+  if (eq %op, @highmir.NMul) {
+    %r3: u64 = mul.wrap %a, %b
+    %fits3: bool = if (and %wide, (ne %a, 0)) {
+      if (not %signed) { yield (eq (div %r3, %a), %b) }
+      if (eq %a, 18446744073709551615) { yield (ne %b, 9223372036854775808) }
+      %q: u64 = call @highmir.quotient(%r3, %a)
+      yield (eq %q, %b)
+    } else {
+      yield %yes
+    }
+    %res3: @highmir.FoundU64 = call @highmir.arithEnd(%op, %ty, %r3, %fits3, %word)
+    ret %res3
+  }
+  if (or (eq %op, @highmir.NDiv), (eq %op, @highmir.NRem)) {
+    %qs: u64 = call @highmir.quotient(%a, %b)
+    %r4: u64 = if (eq %b, 0) {
+      yield 0
+    } else {
+      if %signed {
+        if (eq %op, @highmir.NDiv) { yield %qs }
+        yield (sub.wrap %a, (mul.wrap %qs, %b))
+      }
+      if (eq %op, @highmir.NDiv) { yield (div %a, %b) }
+      yield (rem %a, %b)
+    }
+    %r5: u64 = if (and %signed, (eq %b, 0)) {
+      if (eq %op, @highmir.NDiv) { yield 0 }
+      yield %a
+    } else {
+      yield %r4
+    }
+    %res4: @highmir.FoundU64 = call @highmir.arithEnd(%op, %ty, %r5, %yes, %word)
+    ret %res4
+  }
+  %r6: u64 = if (eq %op, @highmir.NBand) {
+    yield (bit_and %a, %b)
+  } else {
+    if (eq %op, @highmir.NBor) { yield (bit_or %a, %b) }
+    if (eq %op, @highmir.NBxor) { yield (bit_xor %a, %b) }
+    if (eq %op, @highmir.NShl) {
+      if (ult %b, 64) { yield (shl %a, %b) }
+      yield 0
+    }
+    if (eq %op, @highmir.NShr) {
+      if (ult %b, 64) {
+        if %signed {
+          %ai: i64 = convert.wrap %a
+          %sh: i64 = shr %ai, %b
+          %shu: u64 = convert.wrap %sh
+          yield %shu
+        }
+        yield (shr %a, %b)
+      }
+      if (and %signed, (ne (shr %a, 63), 0)) { yield 18446744073709551615 }
+      yield 0
+    }
+    yield 0
+  }
+  %res6: @highmir.FoundU64 = call @highmir.arithEnd(%op, %ty, %r6, %yes, %word)
+  ret %res6
+}
+
+// IntName gives the name of an integer type, of f32 or of f64.
+func @highmir.IntName(%ty: u32) -> str {
+  if (eq %ty, @highmir.TF32) {
+    %f32: str = text "f32"
+    ret %f32
+  }
+  if (eq %ty, @highmir.TF64) {
+    %f64: str = text "f64"
+    ret %f64
+  }
+  if (eq %ty, @highmir.TI8) {
+    %i8: str = text "i8"
+    ret %i8
+  }
+  if (eq %ty, @highmir.TU16) {
+    %u16: str = text "u16"
+    ret %u16
+  }
+  if (eq %ty, @highmir.TI16) {
+    %i16: str = text "i16"
+    ret %i16
+  }
+  if (eq %ty, @highmir.TU32) {
+    %u32: str = text "u32"
+    ret %u32
+  }
+  if (eq %ty, @highmir.TI32) {
+    %i32: str = text "i32"
+    ret %i32
+  }
+  if (eq %ty, @highmir.TU64) {
+    %u64: str = text "u64"
+    ret %u64
+  }
+  if (eq %ty, @highmir.TI64) {
+    %i64: str = text "i64"
+    ret %i64
+  }
+  if (eq %ty, @highmir.TUsize) {
+    %us: str = text "usize"
+    ret %us
+  }
+  if (eq %ty, @highmir.TIsize) {
+    %is: str = text "isize"
+    ret %is
+  }
+  %u8: str = text "u8"
+  ret %u8
+}
+
+// isNumber: the predicate node is a constant.
+func @highmir.isNumber(%op: u8) -> bool {
+  ret (or (or (eq %op, @highmir.PU8), (eq %op, @highmir.PWide)), (eq %op, @highmir.PNeg))
+}
+
+// isTask: the node needs Machine.
+func @highmir.isTask(%op: u8) -> bool {
+  ret (and (ule @highmir.NRegion, %op), (ule %op, @highmir.NHost))
+}
+
+// IsTask is isTask for other packages.
+func @highmir.IsTask(%op: u8) -> bool {
+  %r: bool = call @highmir.isTask(%op)
+  ret %r
+}
+
+// isToken: the kind names a region, or depends on a region or a prompt.
+func @highmir.isToken(%k: u8) -> bool {
+  ret (and (ule @highmir.TKRegion, %k), (ule %k, @highmir.TKQueue))
+}
+
+// IsWhole is isWhole for other packages.
+func @highmir.IsWhole(%op: u8) -> bool {
+  %r: bool = call @highmir.isWhole(%op)
+  ret %r
+}
+
+// join makes the pattern of a constant of a predicate or of a node from its halves.
+func @highmir.join(%low: u32, %high: u32) -> u64 {
+  %h: u64 = convert.wrap %high
+  %l: u64 = convert.wrap %low
+  ret (bit_or (shl %h, 32), %l)
+}
+
+// kindOfInt gives the kind of a scalar type: the types after TStr have the kinds from TKI8
+// on.
+func @highmir.kindOfInt(%ty: u32) -> u8 {
+  if (eq %ty, @highmir.TU8) { ret @highmir.TKU8 }
+  if (eq %ty, @highmir.TIsize) { ret @highmir.TKIsize }
+  if (eq %ty, @highmir.TF32) { ret @highmir.TKF32 }
+  if (eq %ty, @highmir.TF64) { ret @highmir.TKF64 }
+  %d: u8 = convert.wrap (sub.wrap %ty, @highmir.TI8)
+  ret (add.wrap %d, @highmir.TKI8)
+}
+
+// Layout.Known: the word is one that a target can have.
+func @highmir.Layout.Known(%l: @highmir.Layout) -> bool {
+  %w: u32 = field %l.Word
+  ret (or (or (eq %w, 16), (eq %w, 32)), (eq %w, 64))
+}
+
+// Words is the layout of a target whose largest scalar alignment is one word.
+func @highmir.Words(%bits: u32) -> @highmir.Layout {
+  %float: u8 = const 0
+  %l: @highmir.Layout = make (%bits, (div %bits, 8), %float)
+  ret %l
+}
+
+// Node.Const gives the constant of a node as a pattern.
+func @highmir.Node.Const(%n: ptr(@highmir.Node)) -> u64 {
+  %lo: u32 = load (addr %n.Imm)
+  %hi: u32 = load (addr %n.High)
+  %r: u64 = call @highmir.join(%lo, %hi)
+  ret %r
+}
+
+// Pred.Number returns the constant of a predicate node.
+func @highmir.Pred.Number(%p: ptr(@highmir.Pred)) -> u64 {
+  %op: u8 = load (addr %p.Op)
+  %a: u32 = load (addr %p.A)
+  %b: u32 = load (addr %p.B)
+  %w: u64 = call @highmir.join(%a, %b)
+  if (eq %op, @highmir.PNeg) {
+    %zero: u64 = const 0
+    ret (sub.wrap %zero, %w)
+  }
+  if (eq %op, @highmir.PWide) { ret %w }
+  %r: u64 = convert.wrap %a
+  ret %r
+}

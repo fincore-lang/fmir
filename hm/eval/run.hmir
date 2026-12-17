@@ -1,0 +1,914 @@
+// canonical extends the low bits of v to 64 bits by the sign of integer type ty, as the
+// backends do. A bool keeps its low byte. Values of other types do not change.
+func @eval.canonical(%m: ptr(@ir.Module), %ty: u32, %v: i64) -> i64 effects [State] {
+  if (eq %ty, @ir.TyBool) { ret (bit_and %v, @eval.BoolMask) }
+  if (ule (load (addr %m.Types.TypeCount)), %ty) { ret %v }
+  %t: ptr(@ir.Ty) = addr %m.Types.Types[%ty]
+  if (ne (load (addr %t.Kind)), @ir.TKInt) { ret %v }
+  %n: u32 = load (addr %t.A)
+  %nw: u64 = convert.wrap %n
+  if (or (eq %n, 0), (ule @eval.WordBits, %nw)) { ret %v }
+  %s: u64 = sub.wrap @eval.WordBits, %nw
+  %up: i64 = shl %v, %s
+  if (eq (load (addr %t.B)), 1) { ret (shr %up, %s) }
+  %bits: u64 = convert.wrap %up
+  %low: i64 = convert.wrap (shr %bits, %s)
+  ret %low
+}
+
+// isFloatBin says if op is a binary operation on floating point numbers.
+func @eval.isFloatBin(%op: u8) -> bool {
+  %arith: bool = or (or (eq %op, @ir.BinFAdd), (eq %op, @ir.BinFSub)), (or (eq %op, @ir.BinFMul), (eq %op, @ir.BinFDiv))
+  ret (or %arith, (or (eq %op, @ir.BinFMin), (eq %op, @ir.BinFMax)))
+}
+
+// signBit is the sign bit of a number of type ty.
+func @eval.signBit(%ty: u32) -> u64 {
+  %one: u64 = const 1
+  %sign32: u64 = const 31
+  %sign64: u64 = const 63
+  if (eq %ty, @ir.TyF32) { ret (shl %one, %sign32) }
+  ret (shl %one, %sign64)
+}
+
+// floatBin computes a op b on patterns with rule, see package softfloat. Min and max give b
+// when the operands are not ordered.
+func @eval.floatBin(%rule: u8, %op: u8, %wide: bool, %a: u64, %b: u64) -> u64 {
+  if (eq %op, @ir.BinFAdd) {
+    %sum: u64 = call @softfloat.Add(%rule, %wide, %a, %b)
+    ret %sum
+  }
+  if (eq %op, @ir.BinFSub) {
+    %diff: u64 = call @softfloat.Sub(%rule, %wide, %a, %b)
+    ret %diff
+  }
+  if (eq %op, @ir.BinFMul) {
+    %prod: u64 = call @softfloat.Mul(%rule, %wide, %a, %b)
+    ret %prod
+  }
+  if (eq %op, @ir.BinFDiv) {
+    %quot: u64 = call @softfloat.Div(%rule, %wide, %a, %b)
+    ret %quot
+  }
+  if (eq %op, @ir.BinFMin) {
+    %less: bool = call @softfloat.Lt(%wide, %a, %b)
+    if %less { ret %a }
+    ret %b
+  }
+  %more: bool = call @softfloat.Lt(%wide, %b, %a)
+  if %more { ret %a }
+  ret %b
+}
+
+// floatCmp compares patterns a and b. Every comparison but FNe is false for a NaN.
+func @eval.floatCmp(%op: u8, %wide: bool, %a: u64, %b: u64) -> bool {
+  if (eq %op, @ir.CmpFEq) {
+    %eq: bool = call @softfloat.Eq(%wide, %a, %b)
+    ret %eq
+  }
+  if (eq %op, @ir.CmpFNe) {
+    %same: bool = call @softfloat.Eq(%wide, %a, %b)
+    ret (not %same)
+  }
+  if (eq %op, @ir.CmpFLt) {
+    %lt: bool = call @softfloat.Lt(%wide, %a, %b)
+    ret %lt
+  }
+  if (eq %op, @ir.CmpFLe) {
+    %le: bool = call @softfloat.Le(%wide, %a, %b)
+    ret %le
+  }
+  if (eq %op, @ir.CmpFGt) {
+    %gt: bool = call @softfloat.Lt(%wide, %b, %a)
+    ret %gt
+  }
+  %ge: bool = call @softfloat.Le(%wide, %b, %a)
+  ret %ge
+}
+
+// wideOf says if value v is not of type f32: it is binary64.
+func @eval.wideOf(%m: ptr(@ir.Module), %v: u32) -> bool effects [State] {
+  ret (ne (load (addr %m.ValType[%v])), @ir.TyF32)
+}
+
+// VM.record writes a call of a function without blocks: function, number of words that
+// follow, arguments. A pointer stands for the bytes behind it, and the next argument is
+// their number.
+func @eval.VM.record(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst) -> bool effects [State] {
+  %b: u32 = field %ins.B
+  %c: u32 = field %ins.C
+  %outN: u32 = load (addr %vm.OutN)
+  %outw: usize = convert.wrap %outN
+  %need: usize = add.wrap (add.wrap %outw, (convert.wrap %c)), (convert.wrap @eval.RecordHead)
+  if (ult @eval.VMTrace, %need) { ret false }
+  %at: u32 = add.wrap %outN, 1
+  %fn: u64 = convert.wrap (field %ins.A)
+  store (addr %vm.Out[%outN]), %fn
+  store (addr %vm.OutN), (add.wrap %outN, @eval.RecordHead)
+  %z32: u32 = const 0
+  %yes: bool = const true
+  %no: bool = const false
+  %maxMem: u64 = convert.wrap @eval.VMMaxMem
+  %ok: bool = loop (%k: u32 = %z32) {
+    if (ule %c, %k) { break %yes }
+    %a: u32 = load (addr %m.Args[(add.wrap %b, %k)])
+    %v: u64 = convert.wrap (load (addr %vm.Vals[%a]))
+    %ty: u32 = load (addr %m.ValType[%a])
+    %t: ptr(@ir.Ty) = addr %m.Types.Types[%ty]
+    %n0: u32 = load (addr %vm.OutN)
+    %nw0: usize = convert.wrap %n0
+    if (or (ne (load (addr %t.Kind)), @ir.TKPtr), (ule %c, (add.wrap %k, 1))) {
+      if (ule @eval.VMTrace, %nw0) { break %no }
+      store (addr %vm.Out[%n0]), %v
+      store (addr %vm.OutN), (add.wrap %n0, 1)
+      next (add.wrap %k, 1)
+    }
+    %k2: u32 = add.wrap %k, 1
+    %len: u64 = convert.wrap (load (addr %vm.Vals[(load (addr %m.Args[(add.wrap %b, %k2)]))]))
+    %lenw: usize = convert.wrap %len
+    %end: usize = add.wrap (add.wrap %nw0, %lenw), 1
+    if (or (or (ult %maxMem, %len), (ult (sub.wrap %maxMem, %len), %v)), (ult @eval.VMTrace, %end)) { break %no }
+    store (addr %vm.Out[%n0]), %len
+    %zero: u64 = const 0
+    %last: u32 = loop (%i: u64 = %zero, %pos: u32 = (add.wrap %n0, 1)) {
+      if (ule %len, %i) { break %pos }
+      %byte: u64 = convert.wrap (load (addr %vm.Mem[(add.wrap %v, %i)]))
+      store (addr %vm.Out[%pos]), %byte
+      next (add.wrap %i, 1), (add.wrap %pos, 1)
+    }
+    store (addr %vm.OutN), %last
+    next (add.wrap %k2, 1)
+  }
+  if (not %ok) { ret false }
+  %words: u64 = convert.wrap (sub.wrap (sub.wrap (load (addr %vm.OutN)), %at), 1)
+  store (addr %vm.Out[%at]), %words
+  ret true
+}
+
+// trap is the step that ends the run with trap code.
+func @eval.trap(%code: u8, %steps: u32) -> @eval.Step {
+  %zero: i64 = const 0
+  %r: @eval.Result = make (false, true, false, %code, %zero, %steps, 0)
+  %s: @eval.Step = make (true, %r)
+  ret %s
+}
+
+// status is the step after an operation that gave trap code, 0 = the run goes on.
+func @eval.status(%code: u8, %steps: u32) -> @eval.Step {
+  if (ne %code, 0) {
+    %t: @eval.Step = call @eval.trap(%code, %steps)
+    ret %t
+  }
+  %zero: i64 = const 0
+  %r: @eval.Result = make (false, false, false, 0, %zero, %steps, 0)
+  %s: @eval.Step = make (false, %r)
+  ret %s
+}
+
+// VM.unary computes OpUnary. Clz and Ctz do nothing here.
+func @eval.VM.unary(%vm: ptr(@eval.VM), %ins: @ir.Inst) effects [State] {
+  %aux: u8 = field %ins.Aux
+  %dst: u32 = field %ins.Dst
+  %a: i64 = load (addr %vm.Vals[(field %ins.A)])
+  %zero: i64 = const 0
+  %one: i64 = const 1
+  if (eq %aux, @ir.UnNeg) { store (addr %vm.Vals[%dst]), (sub.wrap %zero, %a) }
+  if (eq %aux, @ir.UnFNeg) {
+    %sign: u64 = call @eval.signBit((field %ins.TypeID))
+    %bits: u64 = convert.wrap %a
+    %neg: i64 = convert.wrap (bit_xor %bits, %sign)
+    store (addr %vm.Vals[%dst]), %neg
+  }
+  if (eq %aux, @ir.UnNot) {
+    %not: i64 = if (eq %a, 0) { yield %one } else { yield %zero }
+    store (addr %vm.Vals[%dst]), %not
+  }
+  if (eq %aux, @ir.UnBitNot) { store (addr %vm.Vals[%dst]), (bit_not %a) }
+  if (eq %aux, @ir.UnPopCnt) {
+    %x: u64 = convert.wrap %a
+    %z32: u32 = const 0
+    %count: i64 = loop (%b: u32 = %z32, %rest: u64 = %x, %c: i64 = %zero) {
+      if (or (ule @eval.WordBits, (convert.wrap %b)), (eq %rest, 0)) { break %c }
+      next (add.wrap %b, 1), (bit_and %rest, (sub.wrap %rest, 1)), (add.wrap %c, 1)
+    }
+    store (addr %vm.Vals[%dst]), %count
+  }
+  ret
+}
+
+// VM.binary computes OpBinary and gives a trap code. The integer result is canonical for
+// TypeID; an unknown operation leaves Dst as it is, made canonical.
+func @eval.VM.binary(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst) -> u8 effects [State] {
+  %aux: u8 = field %ins.Aux
+  %dst: u32 = field %ins.Dst
+  %av: u32 = field %ins.A
+  %a: i64 = load (addr %vm.Vals[%av])
+  %b: i64 = load (addr %vm.Vals[(field %ins.B)])
+  %ua: u64 = convert.wrap %a
+  %ub: u64 = convert.wrap %b
+  %isFloat: bool = call @eval.isFloatBin(%aux)
+  if %isFloat {
+    %wide: bool = call @eval.wideOf(%m, %av)
+    %f: u64 = call @eval.floatBin((load (addr %vm.Float)), %aux, %wide, %ua, %ub)
+    %fv: i64 = convert.wrap %f
+    store (addr %vm.Vals[%dst]), %fv
+    ret 0
+  }
+  %division: bool = or (or (eq %aux, @ir.BinSDiv), (eq %aux, @ir.BinUDiv)), (or (eq %aux, @ir.BinSRem), (eq %aux, @ir.BinURem))
+  if (and %division, (eq %b, 0)) { ret @eval.TrapDiv0 }
+  %places: u64 = convert.wrap (bit_and %b, @eval.ShiftMask)
+  %old: i64 = load (addr %vm.Vals[%dst])
+  %r: i64 = if (eq %aux, @ir.BinAdd) { yield (add.wrap %a, %b) } else {
+    %r1: i64 = if (eq %aux, @ir.BinSub) { yield (sub.wrap %a, %b) } else {
+      %r2: i64 = if (eq %aux, @ir.BinMul) { yield (mul.wrap %a, %b) } else {
+        %r3: i64 = if (eq %aux, @ir.BinSDiv) { yield (div %a, %b) } else {
+          %r4: i64 = if (eq %aux, @ir.BinUDiv) {
+            %uq: i64 = convert.wrap (div %ua, %ub)
+            yield %uq
+          } else {
+            %r5: i64 = if (eq %aux, @ir.BinSRem) { yield (rem %a, %b) } else {
+              %r6: i64 = if (eq %aux, @ir.BinURem) {
+                %ur: i64 = convert.wrap (rem %ua, %ub)
+                yield %ur
+              } else {
+                %r7: i64 = if (eq %aux, @ir.BinAnd) { yield (bit_and %a, %b) } else {
+                  %r8: i64 = if (eq %aux, @ir.BinOr) { yield (bit_or %a, %b) } else {
+                    %r9: i64 = if (eq %aux, @ir.BinXor) { yield (bit_xor %a, %b) } else {
+                      %r10: i64 = if (eq %aux, @ir.BinShl) { yield (shl %a, %places) } else {
+                        %r11: i64 = if (eq %aux, @ir.BinLShr) {
+                          %ls: i64 = convert.wrap (shr %ua, %places)
+                          yield %ls
+                        } else {
+                          %r12: i64 = if (eq %aux, @ir.BinAShr) { yield (shr %a, %places) } else { yield %old }
+                          yield %r12
+                        }
+                        yield %r11
+                      }
+                      yield %r10
+                    }
+                    yield %r9
+                  }
+                  yield %r8
+                }
+                yield %r7
+              }
+              yield %r6
+            }
+            yield %r5
+          }
+          yield %r4
+        }
+        yield %r3
+      }
+      yield %r2
+    }
+    yield %r1
+  }
+  store (addr %vm.Vals[%dst]), %r
+  if (ne %dst, 0) {
+    %canon: i64 = call @eval.canonical(%m, (field %ins.TypeID), %r)
+    store (addr %vm.Vals[%dst]), %canon
+  }
+  ret 0
+}
+
+// VM.compare computes OpCmp: Dst = 1 when the relation holds, else 0.
+func @eval.VM.compare(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst) effects [State] {
+  %aux: u8 = field %ins.Aux
+  %av: u32 = field %ins.A
+  %a: i64 = load (addr %vm.Vals[%av])
+  %b: i64 = load (addr %vm.Vals[(field %ins.B)])
+  %ua: u64 = convert.wrap %a
+  %ub: u64 = convert.wrap %b
+  %eq: bool = and (eq %aux, @ir.CmpEq), (eq %a, %b)
+  %ne: bool = and (eq %aux, @ir.CmpNe), (ne %a, %b)
+  %slt: bool = and (eq %aux, @ir.CmpSLt), (slt %a, %b)
+  %sle: bool = and (eq %aux, @ir.CmpSLe), (sle %a, %b)
+  %sgt: bool = and (eq %aux, @ir.CmpSGt), (slt %b, %a)
+  %sge: bool = and (eq %aux, @ir.CmpSGe), (sle %b, %a)
+  %ult: bool = and (eq %aux, @ir.CmpULt), (ult %ua, %ub)
+  %ule: bool = and (eq %aux, @ir.CmpULe), (ule %ua, %ub)
+  %ugt: bool = and (eq %aux, @ir.CmpUGt), (ult %ub, %ua)
+  %uge: bool = and (eq %aux, @ir.CmpUGe), (ule %ub, %ua)
+  %ints: bool = or (or (or (or %eq, %ne), (or %slt, %sle)), (or %sgt, %sge)), (or (or %ult, %ule), (or %ugt, %uge))
+  %no: bool = const false
+  %floats: bool = if (and (ule @ir.CmpFEq, %aux), (ule %aux, @ir.CmpFGe)) {
+    %wide: bool = call @eval.wideOf(%m, %av)
+    %f: bool = call @eval.floatCmp(%aux, %wide, %ua, %ub)
+    yield %f
+  } else {
+    yield %no
+  }
+  %one: i64 = const 1
+  %zero: i64 = const 0
+  %r: i64 = if (or %ints, %floats) { yield %one } else { yield %zero }
+  store (addr %vm.Vals[(field %ins.Dst)]), %r
+  ret
+}
+
+// VM.cast computes OpCast and gives a trap code. ZExt and SExt take the width from the
+// operand and the sign from the operation.
+func @eval.VM.cast(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst) -> u8 effects [State] {
+  %aux: u8 = field %ins.Aux
+  %dst: u32 = field %ins.Dst
+  %ty: u32 = field %ins.TypeID
+  %av: u32 = field %ins.A
+  %a: i64 = load (addr %vm.Vals[%av])
+  %ua: u64 = convert.wrap %a
+  %rule: u8 = load (addr %vm.Float)
+  %to: bool = ne %ty, @ir.TyF32
+  %from: bool = call @eval.wideOf(%m, %av)
+  %size: u32 = call @ir.TypeTable.SizeOf((addr %m.Types), %ty)
+  if (eq %aux, @ir.CastSIToFP) {
+    %fi: u64 = call @softfloat.FromInt(%to, %ua)
+    %fiv: i64 = convert.wrap %fi
+    store (addr %vm.Vals[%dst]), %fiv
+    ret 0
+  }
+  if (and (eq %aux, @ir.CastFPToSI), (ule 4, %size)) {
+    %ti: u64 = call @softfloat.ToInt(%rule, %from, %ua, (mul.wrap %size, @eval.ByteBits))
+    %tiv: i64 = convert.wrap %ti
+    store (addr %vm.Vals[%dst]), %tiv
+    ret 0
+  }
+  if (or (eq %aux, @ir.CastFPExt), (eq %aux, @ir.CastFPTrunc)) {
+    %rs: u64 = call @softfloat.Resize(%rule, %from, %to, %ua)
+    %rsv: i64 = convert.wrap %rs
+    store (addr %vm.Vals[%dst]), %rsv
+    ret 0
+  }
+  // No processor here has these as one instruction, see highmir/float.fc.
+  if (or (or (eq %aux, @ir.CastUIToFP), (eq %aux, @ir.CastFPToUI)), (eq %aux, @ir.CastFPToSI)) { ret @eval.TrapUnsupported }
+  if (eq %aux, @ir.CastTrunc) {
+    %tr: i64 = call @eval.canonical(%m, %ty, %a)
+    store (addr %vm.Vals[%dst]), %tr
+    ret 0
+  }
+  if (or (eq %aux, @ir.CastZExt), (eq %aux, @ir.CastSExt)) {
+    %fromSize: u32 = call @ir.TypeTable.SizeOf((addr %m.Types), (load (addr %m.ValType[%av])))
+    %s32: u32 = sub.wrap 64, (mul.wrap @eval.ByteBits, %fromSize)
+    %s64: u64 = convert.wrap %s32
+    %s: u64 = bit_and %s64, 63
+    %x: i64 = shl %a, %s
+    %ux: u64 = convert.wrap %x
+    %zx: i64 = convert.wrap (shr %ux, %s)
+    %e: i64 = if (eq %aux, @ir.CastSExt) { yield (shr %x, %s) } else { yield %zx }
+    %ext: i64 = call @eval.canonical(%m, %ty, %e)
+    store (addr %vm.Vals[%dst]), %ext
+    ret 0
+  }
+  store (addr %vm.Vals[%dst]), %a
+  ret 0
+}
+
+// VM.alloca computes OpAlloca and gives a trap code. A slot has at least MinSlot bytes. The
+// stack of a fiber grows down to its continuation; the main stack grows up.
+func @eval.VM.alloca(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst) -> u8 effects [State] {
+  %b: u32 = field %ins.B
+  %size: u32 = call @ir.TypeTable.SizeOf((addr %m.Types), (field %ins.TypeID))
+  %one: u32 = if (ult %size, @eval.MinSlot) { yield @eval.MinSlot } else { yield %size }
+  %cnt: i64 = load (addr %vm.Vals[%b])
+  %zero: i64 = const 0
+  %cnt32: u32 = convert.wrap %cnt
+  %sz: u32 = if (and (ne %b, 0), (slt %zero, %cnt)) { yield (mul.wrap %one, %cnt32) } else { yield %one }
+  %top: u32 = load (addr %vm.StackTop)
+  %cur: u32 = load (addr %vm.cur)
+  %dst: u32 = field %ins.Dst
+  if (ne %cur, 0) {
+    %f: ptr(@eval.Fiber) = addr %vm.fibers[%cur]
+    %low: u32 = add.wrap (load (addr %f.cont)), @eval.ContBytes
+    if (or (ult %top, %sz), (ult (sub.wrap %top, %sz), %low)) { ret @eval.TrapOOB }
+    %down: u32 = bit_and (sub.wrap %top, %sz), @eval.Align8Mask
+    store (addr %vm.StackTop), %down
+    %dv: i64 = convert.wrap %down
+    store (addr %vm.Vals[%dst]), %dv
+    ret 0
+  }
+  %at: u32 = bit_and (add.wrap %top, @eval.Align8Add), @eval.Align8Mask
+  // The stack here is small: no room is a limit of the machine.
+  if (ule @eval.VMRegionBase, (add.wrap %at, %sz)) { ret @eval.TrapFuel }
+  store (addr %vm.StackTop), (add.wrap %at, %sz)
+  %av: i64 = convert.wrap %at
+  store (addr %vm.Vals[%dst]), %av
+  ret 0
+}
+
+// VM.region computes OpRegionEnter, OpRegionAlloc and OpRegionExit and gives a trap code.
+// A region allocation is zeroed and has at least MinSlot bytes.
+func @eval.VM.region(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst) -> u8 effects [State] {
+  %op: u8 = field %ins.Op
+  %dst: u32 = field %ins.Dst
+  %depth: usize = load (addr %vm.RegionDepth)
+  %top: u32 = load (addr %vm.RegionTop)
+  if (eq %op, @ir.OpRegionEnter) {
+    if (ult %depth, @eval.VMMaxRegions) {
+      store (addr %vm.RegionMarks[%depth]), %top
+      store (addr %vm.RegionDepth), (add.wrap %depth, 1)
+    }
+    %tv: i64 = convert.wrap %top
+    if (ne %dst, 0) { store (addr %vm.Vals[%dst]), %tv }
+    ret 0
+  }
+  if (eq %op, @ir.OpRegionExit) {
+    if (ne %depth, 0) {
+      %back: usize = sub.wrap %depth, 1
+      store (addr %vm.RegionDepth), %back
+      store (addr %vm.RegionTop), (load (addr %vm.RegionMarks[%back]))
+    }
+    ret 0
+  }
+  %b: u32 = field %ins.B
+  %size: u32 = call @ir.TypeTable.SizeOf((addr %m.Types), (field %ins.TypeID))
+  %req: i64 = load (addr %vm.Vals[%b])
+  %zero: i64 = const 0
+  %heapBase: i64 = convert.wrap @eval.VMHeapBase
+  if (and (ne %b, 0), (or (slt %req, %zero), (slt %heapBase, %req))) { ret @eval.TrapOOB }
+  %req32: u32 = convert.wrap %req
+  %asked: u32 = if (ne %b, 0) { yield %req32 } else { yield %size }
+  %sz: u32 = if (ult %asked, @eval.MinSlot) { yield @eval.MinSlot } else { yield %asked }
+  %at: u32 = bit_and (add.wrap %top, @eval.Align8Add), @eval.Align8Mask
+  %end: u32 = add.wrap %at, %sz
+  if (or (ule @eval.VMHeapBase, %end), (ult %end, %at)) { ret @eval.TrapOOB }
+  %z32: u32 = const 0
+  %zbyte: u8 = const 0
+  loop (%z: u32 = %z32) {
+    if (ule %sz, %z) { break }
+    store (addr %vm.Mem[(add.wrap %at, %z)]), %zbyte
+    next (add.wrap %z, 1)
+  }
+  store (addr %vm.RegionTop), %end
+  %av: i64 = convert.wrap %at
+  store (addr %vm.Vals[%dst]), %av
+  ret 0
+}
+
+// VM.heap computes OpAllocLinear, OpDealloc, OpRetain, OpRelease and OpIsUnique and gives a
+// trap code. A free of a dead object, or a use of it, is TrapUAF.
+func @eval.VM.heap(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst) -> u8 effects [State] {
+  %op: u8 = field %ins.Op
+  %dst: u32 = field %ins.Dst
+  if (eq %op, @ir.OpAllocLinear) {
+    %b: u32 = field %ins.B
+    %size: u32 = call @ir.TypeTable.SizeOf((addr %m.Types), (field %ins.TypeID))
+    %req: i64 = load (addr %vm.Vals[%b])
+    %zero: i64 = const 0
+    %req32: u32 = convert.wrap %req
+    %asked: u32 = if (and (ne %b, 0), (slt %zero, %req)) { yield %req32 } else { yield %size }
+    %sz: u32 = if (ult %asked, @eval.MinSlot) { yield @eval.MinSlot } else { yield %asked }
+    %at: u32 = bit_and (add.wrap (load (addr %vm.HeapTop)), @eval.Align8Add), @eval.Align8Mask
+    %count: usize = load (addr %vm.HeapCount)
+    %end: u32 = add.wrap %at, %sz
+    if (or (ult @eval.VMHeapEnd, %end), (ule @eval.VMMaxHeapObjs, %count)) { ret @eval.TrapOOB }
+    store (addr %vm.HeapTop), %end
+    %obj: @eval.HeapObj = make (%at, %sz, 1, true, true)
+    store (addr %vm.HeapObjs[%count]), %obj
+    store (addr %vm.HeapCount), (add.wrap %count, 1)
+    %av: i64 = convert.wrap %at
+    store (addr %vm.Vals[%dst]), %av
+    ret 0
+  }
+  %addr: u32 = convert.wrap (load (addr %vm.Vals[(field %ins.A)]))
+  %hit: @eval.HeapHit = call @eval.VM.findHeapObj(%vm, %addr)
+  %found: bool = field %hit.Found
+  %o: ptr(@eval.HeapObj) = addr %vm.HeapObjs[(field %hit.Index)]
+  %alive: bool = and %found, (load (addr %o.Alive))
+  %rc: u32 = load (addr %o.RefCount)
+  if (eq %op, @ir.OpIsUnique) {
+    %one: i64 = const 1
+    %no: i64 = const 0
+    %u: i64 = if (and %alive, (eq %rc, 1)) { yield %one } else { yield %no }
+    store (addr %vm.Vals[%dst]), %u
+    ret 0
+  }
+  if (not %alive) { ret @eval.TrapUAF }
+  %z32: u32 = const 0
+  if (eq %op, @ir.OpDealloc) {
+    store (addr %o.Alive), false
+    store (addr %o.RefCount), %z32
+    ret 0
+  }
+  if (eq %op, @ir.OpRetain) {
+    store (addr %o.RefCount), (add.wrap %rc, 1)
+    ret 0
+  }
+  // OpRelease.
+  if (eq %rc, 0) { ret @eval.TrapUAF }
+  %left: u32 = sub.wrap %rc, 1
+  store (addr %o.RefCount), %left
+  if (eq %left, 0) { store (addr %o.Alive), false }
+  ret 0
+}
+
+// VM.memory computes OpLoad, OpStore and OpZeroInit and gives a trap code. A load is
+// canonical for TypeID; a type of size 0 is a word.
+func @eval.VM.memory(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst) -> u8 effects [State] {
+  %op: u8 = field %ins.Op
+  %ty: u32 = field %ins.TypeID
+  %base: u32 = convert.wrap (load (addr %vm.Vals[(field %ins.A)]))
+  if (eq %op, @ir.OpZeroInit) {
+    %n: u32 = field %ins.B
+    %z32: u32 = const 0
+    %one: u32 = const 1
+    %zero: u64 = const 0
+    %ok: u8 = loop (%k: u32 = %z32) {
+      if (ule %n, %k) { break 0 }
+      %w: bool = call @eval.VM.writeU64(%vm, (add.wrap %base, %k), %one, %zero)
+      if (not %w) { break @eval.TrapOOB }
+      next (add.wrap %k, 1)
+    }
+    ret %ok
+  }
+  %size: u32 = call @ir.TypeTable.SizeOf((addr %m.Types), %ty)
+  %eight: u32 = const @eval.WordBytes
+  %sz: u32 = if (eq %size, 0) { yield %eight } else { yield %size }
+  if (eq %op, @ir.OpLoad) {
+    %word: @eval.Word = call @eval.VM.readU64(%vm, (add.wrap %base, (field %ins.B)), %sz)
+    if (not (field %word.OK)) { ret @eval.TrapOOB }
+    %raw: i64 = convert.wrap (field %word.Val)
+    %v: i64 = call @eval.canonical(%m, %ty, %raw)
+    store (addr %vm.Vals[(field %ins.Dst)]), %v
+    ret 0
+  }
+  %val: u64 = convert.wrap (load (addr %vm.Vals[(field %ins.B)]))
+  %stored: bool = call @eval.VM.writeU64(%vm, (add.wrap %base, (field %ins.C)), %sz, %val)
+  if (not %stored) { ret @eval.TrapOOB }
+  ret 0
+}
+
+// VM.values computes the operations that only set Dst and Meta: constants, copies, select,
+// addresses and fat pointers. It gives a trap code.
+func @eval.VM.values(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst, %fr: ptr(@eval.Frame)) -> u8 effects [State] {
+  %op: u8 = field %ins.Op
+  %dst: u32 = field %ins.Dst
+  %a: u32 = field %ins.A
+  %b: u32 = field %ins.B
+  if (eq %op, @ir.OpConstInt) {
+    %k: i64 = call @ir.Module.Const(%m, %a)
+    store (addr %vm.Vals[%dst]), %k
+    ret 0
+  }
+  if (eq %op, @ir.OpConstFloat) {
+    %x: f64 = load (addr %m.FloatConsts[%a])
+    %p: u64 = call @softfloat.Pattern(%x)
+    %wide: bool = ne (field %ins.TypeID), @ir.TyF32
+    %yes: bool = const true
+    %f: u64 = call @softfloat.Resize((load (addr %vm.Float)), %yes, %wide, %p)
+    %fv: i64 = convert.wrap %f
+    store (addr %vm.Vals[%dst]), %fv
+    ret 0
+  }
+  if (eq %op, @ir.OpSelect) {
+    %pick: u32 = if (ne (load (addr %vm.Vals[%a])), 0) { yield %b } else { yield (field %ins.C) }
+    store (addr %vm.Vals[%dst]), (load (addr %vm.Vals[%pick]))
+    ret 0
+  }
+  if (eq %op, @ir.OpAddrGlobal) {
+    if (ult %a, (load (addr %m.GlobalCount))) {
+      %ga: i64 = convert.wrap (load (addr %vm.GlobAddrs[%a]))
+      store (addr %vm.Vals[%dst]), %ga
+    }
+    ret 0
+  }
+  if (eq %op, @ir.OpFieldAddr) {
+    %off: i64 = convert.wrap %b
+    store (addr %vm.Vals[%dst]), (add.wrap (load (addr %vm.Vals[%a])), %off)
+    ret 0
+  }
+  if (eq %op, @ir.OpIndexAddr) {
+    %c: u32 = field %ins.C
+    %eight: u32 = const @eval.WordBytes
+    %stride: u32 = if (eq %c, 0) { yield %eight } else { yield %c }
+    %sw: i64 = convert.wrap %stride
+    %step: i64 = mul.wrap (load (addr %vm.Vals[%b])), %sw
+    store (addr %vm.Vals[%dst]), (add.wrap (load (addr %vm.Vals[%a])), %step)
+    ret 0
+  }
+  if (eq %op, @ir.OpFuncAddr) {
+    %fa: i64 = add.wrap @eval.VMFuncBase, (convert.wrap %a)
+    store (addr %vm.Vals[%dst]), %fa
+    ret 0
+  }
+  if (eq %op, @ir.OpClosureEnv) {
+    store (addr %vm.Vals[%dst]), (load (addr %fr.Env))
+    ret 0
+  }
+  if (eq %op, @ir.OpConstBytes) {
+    %text: slice(u8) = call @ir.StrPool.Slice((addr %m.Strings), %a)
+    %at: u32 = call @eval.VM.textAt(%vm, %m, %a)
+    if (eq %at, 0) { ret @eval.TrapFuel }
+    %placed: i64 = convert.wrap (load (addr %vm.strAt[%a]))
+    store (addr %vm.Vals[%dst]), %placed
+    %len: i64 = convert.wrap (field %text, 1)
+    store (addr %vm.Meta[%dst]), %len
+    ret 0
+  }
+  if (eq %op, @ir.OpFatMake) {
+    store (addr %vm.Vals[%dst]), (load (addr %vm.Vals[%a]))
+    store (addr %vm.Meta[%dst]), (load (addr %vm.Vals[%b]))
+    ret 0
+  }
+  if (eq %op, @ir.OpFatMeta) {
+    store (addr %vm.Vals[%dst]), (load (addr %vm.Meta[%a]))
+    ret 0
+  }
+  // OpCopy, OpBorrow, OpBorrowMut and OpFatData copy the value.
+  store (addr %vm.Vals[%dst]), (load (addr %vm.Vals[%a]))
+  ret 0
+}
+
+// VM.call computes OpCall and OpCallIndirect. A call of a function without blocks is
+// recorded and gives 0; when that function never returns, the run ends with the first
+// argument as status. Other calls push a frame.
+func @eval.VM.call(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst, %step: u32) -> @eval.Step effects [State] {
+  %op: u8 = field %ins.Op
+  %a: u32 = field %ins.A
+  %b: u32 = field %ins.B
+  %c: u32 = field %ins.C
+  %dst: u32 = field %ins.Dst
+  %depth: usize = load (addr %vm.FrameDepth)
+  if (ule @eval.VMMaxFrames, %depth) {
+    %full: @eval.Step = call @eval.trap(@eval.TrapFuel, %step)
+    ret %full
+  }
+  %indirect: bool = eq %op, @ir.OpCallIndirect
+  %fid: u32 = call @eval.VM.funcOf(%m, (load (addr %vm.Vals[%a])))
+  if (and %indirect, (ule (load (addr %m.FuncCount)), %fid)) {
+    %bad: @eval.Step = call @eval.trap(@eval.TrapOOB, %step)
+    ret %bad
+  }
+  %calleeSize: u32 = call @ir.TypeTable.SizeOf((addr %m.Types), (load (addr %m.ValType[%a])))
+  %zero: i64 = const 0
+  %closure: i64 = load (addr %vm.Meta[%a])
+  %env: i64 = if (and %indirect, (ule @eval.ClosureBytes, %calleeSize)) { yield %closure } else { yield %zero }
+  %target: u32 = if %indirect { yield %fid } else { yield %a }
+  %callee: ptr(@ir.Func) = addr %m.Funcs[%target]
+  if (and (eq (load (addr %callee.BlockCount)), 0), (not %indirect)) {
+    // Code of the target: the call is recorded, its result is 0.
+    %recorded: bool = call @eval.VM.record(%vm, %m, %ins)
+    if (not %recorded) {
+      %noRoom: @eval.Step = call @eval.trap(@eval.TrapFuel, %step)
+      ret %noRoom
+    }
+    if (eq (load (addr %callee.RetTypeID)), @ir.TyNever) {
+      %status: i64 = load (addr %vm.Vals[(load (addr %m.Args[%b]))])
+      %r: @eval.Result = make (true, false, true, 0, %status, %step, 0)
+      %exit: @eval.Step = make (true, %r)
+      ret %exit
+    }
+    if (ne %dst, 0) { store (addr %vm.Vals[%dst]), %zero }
+    %done: @eval.Step = call @eval.status(0, %step)
+    ret %done
+  }
+  %mark: u32 = load (addr %vm.SaveTop)
+  %kept: bool = call @eval.VM.saveActive(%vm, %m, %target)
+  if (not %kept) {
+    %noSave: @eval.Step = call @eval.trap(@eval.TrapFuel, %step)
+    ret %noSave
+  }
+  // Read all arguments before the first write: in a recursive call an argument can be a
+  // parameter of the same function.
+  %argBase: u32 = load (addr %vm.SaveTop)
+  %paramCount: u32 = load (addr %callee.ParamCount)
+  %paramStart: u32 = load (addr %callee.ParamStart)
+  %z32: u32 = const 0
+  %yes: bool = const true
+  %no: bool = const false
+  %saved: bool = loop (%k: u32 = %z32) {
+    if (or (ule %c, %k), (ule %paramCount, %k)) { break %yes }
+    %ok: bool = call @eval.VM.save(%vm, (load (addr %m.Args[(add.wrap %b, %k)])))
+    if (not %ok) { break %no }
+    next (add.wrap %k, 1)
+  }
+  if (not %saved) {
+    %noArgs: @eval.Step = call @eval.trap(@eval.TrapFuel, %step)
+    ret %noArgs
+  }
+  %saveTop: u32 = load (addr %vm.SaveTop)
+  loop (%j: u32 = %z32) {
+    %slot: u32 = add.wrap %argBase, %j
+    if (or (or (ule %c, %j), (ule %paramCount, %j)), (ule %saveTop, %slot)) { break }
+    %pv: u32 = load (addr %m.ParamVals[(add.wrap %paramStart, %j)])
+    %sv: ptr(@eval.SavedVal) = addr %vm.Saved[%slot]
+    store (addr %vm.Vals[%pv]), (load (addr %sv.I))
+    store (addr %vm.Meta[%pv]), (load (addr %sv.M))
+    next (add.wrap %j, 1)
+  }
+  store (addr %vm.SaveTop), %argBase
+  %frame: @eval.Frame = make (%target, (load (addr %callee.EntryBlock)), 0, (load (addr %vm.StackTop)), %dst, 0, %mark, %env)
+  store (addr %vm.Frames[%depth]), %frame
+  store (addr %vm.FrameDepth), (add.wrap %depth, 1)
+  %next: @eval.Step = call @eval.status(0, %step)
+  ret %next
+}
+
+// VM.ret computes OpReturn. The return of the first function of the main program ends the
+// run; that of a fiber continues its parent.
+func @eval.VM.ret(%vm: ptr(@eval.VM), %ins: @ir.Inst, %fr: ptr(@eval.Frame), %step: u32) -> @eval.Step effects [State] {
+  %a: u32 = field %ins.A
+  %zero: i64 = const 0
+  %val: i64 = load (addr %vm.Vals[%a])
+  %rInt: i64 = if (and (ule 1, (field %ins.Aux)), (ne %a, 0)) { yield %val } else { yield %zero }
+  %retDst: u32 = load (addr %fr.RetDst)
+  store (addr %vm.StackTop), (load (addr %fr.StackMark))
+  call @eval.VM.restoreTo(%vm, (load (addr %fr.SaveMark)))
+  %depth: usize = sub.wrap (load (addr %vm.FrameDepth)), 1
+  store (addr %vm.FrameDepth), %depth
+  %cur: u32 = load (addr %vm.cur)
+  if (and (eq %depth, 0), (ne %cur, 0)) {
+    %ended: bool = call @eval.VM.contEnd(%vm)
+    %code: u8 = if %ended { yield 0 } else { yield @eval.TrapOOB }
+    %s: @eval.Step = call @eval.status(%code, %step)
+    ret %s
+  }
+  if (eq %depth, 0) {
+    %live: u32 = call @eval.VM.liveHeapCount(%vm)
+    %r: @eval.Result = make (true, false, false, 0, %rInt, %step, %live)
+    %end: @eval.Step = make (true, %r)
+    ret %end
+  }
+  if (ne %retDst, 0) { store (addr %vm.Vals[%retDst]), %rInt }
+  %go: @eval.Step = call @eval.status(0, %step)
+  ret %go
+}
+
+// VM.exec runs instruction ins of frame fr.
+func @eval.VM.exec(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %ins: @ir.Inst, %fr: ptr(@eval.Frame), %step: u32) -> @eval.Step effects [State] {
+  %op: u8 = field %ins.Op
+  %aux: u8 = field %ins.Aux
+  %a: u32 = field %ins.A
+  %zero: u8 = const 0
+  %go: @eval.Step = call @eval.status(%zero, %step)
+  %none: bool = or (or (eq %op, @ir.OpNop), (eq %op, @ir.OpLoc)), (or (eq %op, @ir.OpTrustBoundary), (or (eq %op, @ir.OpEndBorrow), (eq %op, @ir.OpAssume)))
+  if %none { ret %go }
+  %value: bool = or (or (or (eq %op, @ir.OpConstInt), (eq %op, @ir.OpConstFloat)), (or (eq %op, @ir.OpCopy), (eq %op, @ir.OpSelect))), (or (or (eq %op, @ir.OpBorrow), (eq %op, @ir.OpBorrowMut)), (or (eq %op, @ir.OpAddrGlobal), (eq %op, @ir.OpFieldAddr)))
+  %value2: bool = or (or (or (eq %op, @ir.OpIndexAddr), (eq %op, @ir.OpFuncAddr)), (or (eq %op, @ir.OpClosureEnv), (eq %op, @ir.OpFatMake))), (eq %op, @ir.OpFatData)
+  %bytes: bool = and (and (eq %op, @ir.OpConstBytes), (eq %aux, 0)), (ult %a, (load (addr %m.Strings.StrCount)))
+  %meta: bool = and (eq %op, @ir.OpFatMeta), (eq %aux, 0)
+  if (or (or %value, %value2), (or %bytes, %meta)) {
+    %tv: u8 = call @eval.VM.values(%vm, %m, %ins, %fr)
+    %sv: @eval.Step = call @eval.status(%tv, %step)
+    ret %sv
+  }
+  if (eq %op, @ir.OpUnary) {
+    call @eval.VM.unary(%vm, %ins)
+    ret %go
+  }
+  if (eq %op, @ir.OpBinary) {
+    %tb: u8 = call @eval.VM.binary(%vm, %m, %ins)
+    %sb: @eval.Step = call @eval.status(%tb, %step)
+    ret %sb
+  }
+  if (eq %op, @ir.OpCmp) {
+    call @eval.VM.compare(%vm, %m, %ins)
+    ret %go
+  }
+  if (eq %op, @ir.OpCast) {
+    %tc: u8 = call @eval.VM.cast(%vm, %m, %ins)
+    %sc: @eval.Step = call @eval.status(%tc, %step)
+    ret %sc
+  }
+  if (eq %op, @ir.OpAlloca) {
+    %ta: u8 = call @eval.VM.alloca(%vm, %m, %ins)
+    %sa: @eval.Step = call @eval.status(%ta, %step)
+    ret %sa
+  }
+  if (or (or (eq %op, @ir.OpRegionEnter), (eq %op, @ir.OpRegionAlloc)), (eq %op, @ir.OpRegionExit)) {
+    %tr: u8 = call @eval.VM.region(%vm, %m, %ins)
+    %sr: @eval.Step = call @eval.status(%tr, %step)
+    ret %sr
+  }
+  if (and (ule @ir.OpAllocLinear, %op), (ule %op, @ir.OpIsUnique)) {
+    %th: u8 = call @eval.VM.heap(%vm, %m, %ins)
+    %sh: @eval.Step = call @eval.status(%th, %step)
+    ret %sh
+  }
+  if (or (or (eq %op, @ir.OpLoad), (eq %op, @ir.OpStore)), (eq %op, @ir.OpZeroInit)) {
+    %tm: u8 = call @eval.VM.memory(%vm, %m, %ins)
+    %sm: @eval.Step = call @eval.status(%tm, %step)
+    ret %sm
+  }
+  if (eq %op, @ir.OpAssert) {
+    %cond: i64 = load (addr %vm.Vals[%a])
+    %ta2: u8 = if (eq %cond, 0) { yield @eval.TrapAssert } else { yield %zero }
+    %sa2: @eval.Step = call @eval.status(%ta2, %step)
+    ret %sa2
+  }
+  %z32: u32 = const 0
+  if (eq %op, @ir.OpBr) {
+    store (addr %fr.CurBlock), %a
+    store (addr %fr.InstOff), %z32
+    ret %go
+  }
+  if (eq %op, @ir.OpCondBr) {
+    %c: u32 = field %ins.C
+    %to: u32 = if (ne (load (addr %vm.Vals[%a])), 0) { yield (field %ins.B) } else { yield %c }
+    store (addr %fr.CurBlock), %to
+    store (addr %fr.InstOff), %z32
+    ret %go
+  }
+  if (and (eq %op, @ir.OpContStart), (eq %aux, @eval.AuxFiber)) {
+    %started: bool = call @eval.VM.contStart(%vm, %m, %ins)
+    %ts: u8 = if %started { yield %zero } else { yield @eval.TrapFuel }
+    %ss: @eval.Step = call @eval.status(%ts, %step)
+    ret %ss
+  }
+  if (and (eq %op, @ir.OpContYield), (eq %aux, @eval.AuxFiber)) {
+    %yielded: bool = call @eval.VM.contYield(%vm, %m, %ins)
+    %ty: u8 = if %yielded { yield %zero } else { yield @eval.TrapFuel }
+    %sy: @eval.Step = call @eval.status(%ty, %step)
+    ret %sy
+  }
+  if (and (eq %op, @ir.OpContYield), (eq %aux, @eval.AuxSelf)) {
+    %cur: u32 = load (addr %vm.cur)
+    %f: ptr(@eval.Fiber) = addr %vm.fibers[%cur]
+    %own: i64 = convert.wrap (load (addr %f.cont))
+    %main: i64 = const 0
+    %self: i64 = if (eq %cur, 0) { yield %main } else { yield %own }
+    store (addr %vm.Vals[(field %ins.Dst)]), %self
+    ret %go
+  }
+  if (and (eq %op, @ir.OpContResume), (eq %aux, @eval.AuxFiber)) {
+    %resumed: bool = call @eval.VM.contResume(%vm, %m, %ins)
+    %tq: u8 = if %resumed { yield %zero } else { yield @eval.TrapFuel }
+    %sq: @eval.Step = call @eval.status(%tq, %step)
+    ret %sq
+  }
+  if (or (eq %op, @ir.OpCall), (eq %op, @ir.OpCallIndirect)) {
+    %called: @eval.Step = call @eval.VM.call(%vm, %m, %ins, %step)
+    ret %called
+  }
+  if (eq %op, @ir.OpReturn) {
+    %returned: @eval.Step = call @eval.VM.ret(%vm, %ins, %fr, %step)
+    ret %returned
+  }
+  if (eq %op, @ir.OpUnreachable) {
+    %unreachable: @eval.Step = call @eval.trap(@eval.TrapUnreachable, %step)
+    ret %unreachable
+  }
+  // An operation without a meaning here must not look like a successful run.
+  %unsupported: @eval.Step = call @eval.trap(@eval.TrapUnsupported, %step)
+  ret %unsupported
+}
+
+// VM.run executes function funcID with integer args for at most maxSteps instructions.
+func @eval.VM.run(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %funcID: u32, %args: slice(i64), %maxSteps: u32) -> @eval.Result effects [State] {
+  call @eval.VM.Reset(%vm, %m)
+  %z32: u32 = const 0
+  %noSuch: @eval.Step = call @eval.trap(@eval.TrapUnreachable, %z32)
+  if (ule (load (addr %m.FuncCount)), %funcID) { ret (field %noSuch.R) }
+  %fn: ptr(@ir.Func) = addr %m.Funcs[%funcID]
+  %entry: u32 = load (addr %fn.EntryBlock)
+  if (eq %entry, 0) { ret (field %noSuch.R) }
+  %paramCount: u32 = load (addr %fn.ParamCount)
+  %paramStart: u32 = load (addr %fn.ParamStart)
+  %nargs: usize = field %args, 1
+  loop (%i: u32 = %z32) {
+    %iw: usize = convert.wrap %i
+    if (or (ule %paramCount, %i), (ule %nargs, %iw)) { break }
+    %pv: u32 = load (addr %m.ParamVals[(add.wrap %paramStart, %i)])
+    store (addr %vm.Vals[%pv]), (load (addr %args[%iw]))
+    next (add.wrap %i, 1)
+  }
+  %zero: i64 = const 0
+  %first: @eval.Frame = make (%funcID, %entry, 0, (load (addr %vm.StackTop)), 0, 0, 0, %zero)
+  store (addr %vm.Frames[0]), %first
+  %one: usize = const 1
+  store (addr %vm.FrameDepth), %one
+  %r: @eval.Result = loop (%step: u32 = %z32) {
+    if (ule %maxSteps, %step) {
+      %fuel: @eval.Step = call @eval.trap(@eval.TrapFuel, %maxSteps)
+      break (field %fuel.R)
+    }
+    %depth: usize = load (addr %vm.FrameDepth)
+    if (eq %depth, 0) {
+      %live: u32 = call @eval.VM.liveHeapCount(%vm)
+      %ok: @eval.Result = make (true, false, false, 0, %zero, %step, %live)
+      break %ok
+    }
+    %fr: ptr(@eval.Frame) = addr %vm.Frames[(sub.wrap %depth, 1)]
+    %blk: ptr(@ir.Block) = addr %m.Blocks[(load (addr %fr.CurBlock))]
+    %off: u32 = load (addr %fr.InstOff)
+    if (ule (load (addr %blk.InstCount)), %off) {
+      %fell: @eval.Step = call @eval.trap(@eval.TrapUnreachable, %step)
+      break (field %fell.R)
+    }
+    %ins: @ir.Inst = load (addr %m.Insts[(add.wrap (load (addr %blk.InstStart)), %off)])
+    store (addr %fr.InstOff), (add.wrap %off, 1)
+    %s: @eval.Step = call @eval.VM.exec(%vm, %m, %ins, %fr, %step)
+    if (field %s.Done) { break (field %s.R) }
+    next (add.wrap %step, 1)
+  }
+  ret %r
+}
+
+// VM.Run executes function funcID with integer args for at most maxSteps instructions. It
+// gives TrapFuel, the limit of the machine, also when the program needs more of a global than
+// the memory here has.
+func @eval.VM.Run(%vm: ptr(@eval.VM), %m: ptr(@ir.Module), %funcID: u32, %args: slice(i64), %maxSteps: u32) -> @eval.Result effects [State] {
+  %r: @eval.Result = call @eval.VM.run(%vm, %m, %funcID, %args, %maxSteps)
+  if (and (field %r.Trap), (load (addr %vm.Far))) {
+    %fuel: @eval.Result = with %r.TrapCode, @eval.TrapFuel
+    ret %fuel
+  }
+  ret %r
+}

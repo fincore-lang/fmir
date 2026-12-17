@@ -1,0 +1,725 @@
+// Package blake3: the BLAKE3 hash, unkeyed mode, 32-byte output.
+// One call hashes one whole message. Nothing is allocated: every value is an array value.
+// The bytes of the digest.
+const @blake3.Size: usize = 32
+// The bytes of one chunk, a leaf of the tree.
+const @blake3.ChunkLen: usize = 1024
+// The largest remainder of a length modulo ChunkLen.
+const @blake3.ChunkLast: usize = 1023
+// The bytes of one block, the input of one compression.
+const @blake3.BlockLen: usize = 64
+// The largest remainder of a length modulo BlockLen.
+const @blake3.BlockLast: usize = 63
+// The bytes of a word and the bits of a byte.
+const @blake3.WordBytes: usize = 4
+const @blake3.ByteBits: usize = 8
+// The words of a block and of the state of a compression.
+const @blake3.BlockWords: usize = 16
+// The words of a chaining value.
+const @blake3.CvWords: usize = 8
+// The words of the initial value that the state takes after the chaining value.
+const @blake3.IvTail: usize = 4
+// The rounds of one compression.
+const @blake3.Rounds: u32 = 7
+// The bits of a word, and the mask of a shift amount below them.
+const @blake3.WordBits: u32 = 32
+const @blake3.ShiftMask: u32 = 31
+// The rotations of the mixing function, in order.
+const @blake3.Rot1: u32 = 16
+const @blake3.Rot2: u32 = 12
+const @blake3.Rot3: u32 = 8
+const @blake3.Rot4: u32 = 7
+// The flags of a compression.
+const @blake3.FlagChunkStart: u32 = 1
+const @blake3.FlagChunkEnd: u32 = 2
+const @blake3.FlagParent: u32 = 4
+const @blake3.FlagRoot: u32 = 8
+// No flag.
+const @blake3.NoFlags: u32 = 0
+// The subtrees that wait for a merge: enough for 2^64 bytes.
+const @blake3.MaxTreeDepth: usize = 54
+// The bytes of the largest input of a test.
+const @blake3_test.MaxInput: usize = 102400
+// The input byte i is i mod Pattern.
+const @blake3_test.Pattern: usize = 251
+// The hexadecimal digits of a byte, and the bits of one digit.
+const @blake3_test.DigitsPerByte: usize = 2
+const @blake3_test.DigitBits: u8 = 4
+const @blake3_test.DigitMask: u8 = 15
+
+// The result of merging a new chaining value into the tree: the new top and the merged value.
+type @blake3.Merge = struct(Top: usize, Cv: array(@blake3.CvWords, u32))
+// The subtrees that wait for a merge: Cv[0..Top) are their chaining values, the oldest first.
+type @blake3.Tree = struct(Cv: array(@blake3.MaxTreeDepth, array(@blake3.CvWords, u32)), Top: usize)
+
+// The initial value, the same as that of SHA-256
+// (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19).
+const @blake3.iv: array(@blake3.CvWords, u32) = (1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225)
+// The permutation of the message words between two rounds: word i of the next round is word
+// perm[i] of this round.
+const @blake3.perm: array(@blake3.BlockWords, u8) = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
+
+// rotr rotates the word x right by n bits, n taken modulo 32. It is total: for n = 0 both
+// shifts are 0.
+func @blake3.rotr(%x: u32, %n: u32) -> u32 {
+  %right: u32 = bit_and %n, @blake3.ShiftMask
+  %left: u32 = bit_and (sub.wrap @blake3.WordBits, %right), @blake3.ShiftMask
+  ret (bit_or (shr %x, %right), (shl %x, %left))
+}
+
+// mix is the function G of BLAKE3: it mixes the message words x and y into the words a, b, c
+// and d of the state v.
+func @blake3.mix(%v: array(@blake3.BlockWords, u32), %a: {usize | ult(self, @blake3.BlockWords)}, %b: {usize | ult(self, @blake3.BlockWords)}, %c: {usize | ult(self, @blake3.BlockWords)}, %d: {usize | ult(self, @blake3.BlockWords)}, %x: u32, %y: u32) -> array(@blake3.BlockWords, u32) {
+  %r1: u32 = const @blake3.Rot1
+  %r2: u32 = const @blake3.Rot2
+  %r3: u32 = const @blake3.Rot3
+  %r4: u32 = const @blake3.Rot4
+  %va: u32 = elem %v[%a]
+  %vb: u32 = elem %v[%b]
+  %vc: u32 = elem %v[%c]
+  %vd: u32 = elem %v[%d]
+  %a1: u32 = add.wrap (add.wrap %va, %vb), %x
+  %dx1: u32 = bit_xor %vd, %a1
+  %d1: u32 = call @blake3.rotr(%dx1, %r1)
+  %c1: u32 = add.wrap %vc, %d1
+  %bx1: u32 = bit_xor %vb, %c1
+  %b1: u32 = call @blake3.rotr(%bx1, %r2)
+  %a2: u32 = add.wrap (add.wrap %a1, %b1), %y
+  %dx2: u32 = bit_xor %d1, %a2
+  %d2: u32 = call @blake3.rotr(%dx2, %r3)
+  %c2: u32 = add.wrap %c1, %d2
+  %bx2: u32 = bit_xor %b1, %c2
+  %b2: u32 = call @blake3.rotr(%bx2, %r4)
+  %wa: array(@blake3.BlockWords, u32) = with_elem %v[%a], %a2
+  %wb: array(@blake3.BlockWords, u32) = with_elem %wa[%b], %b2
+  %wc: array(@blake3.BlockWords, u32) = with_elem %wb[%c], %c2
+  %wd: array(@blake3.BlockWords, u32) = with_elem %wc[%d], %d2
+  ret %wd
+}
+
+// permute gives the message words of the next round.
+func @blake3.permute(%m: array(@blake3.BlockWords, u32)) -> array(@blake3.BlockWords, u32) effects [State] {
+  %none: array(@blake3.BlockWords, u32) = zero
+  %start: usize = const 0
+  %out: array(@blake3.BlockWords, u32) = loop (%i: usize = %start, %acc: array(@blake3.BlockWords, u32) = %none) {
+    if (ule @blake3.BlockWords, %i) { break %acc }
+    %from: u8 = var_get @blake3.perm[%i]
+    %k: usize = convert.wrap %from
+    %word: u32 = elem %m[%k]
+    %next: array(@blake3.BlockWords, u32) = with_elem %acc[%i], %word
+    next (add.wrap %i, 1), %next
+  }
+  ret %out
+}
+
+// round is one round of a compression: four mixes of the columns of the state, then four of
+// its diagonals, with the message words m in pairs.
+func @blake3.round(%v: array(@blake3.BlockWords, u32), %m: array(@blake3.BlockWords, u32)) -> array(@blake3.BlockWords, u32) {
+  %n0: usize = const 0
+  %n1: usize = const 1
+  %n2: usize = const 2
+  %n3: usize = const 3
+  %n4: usize = const 4
+  %n5: usize = const 5
+  %n6: usize = const 6
+  %n7: usize = const 7
+  %n8: usize = const 8
+  %n9: usize = const 9
+  %n10: usize = const 10
+  %n11: usize = const 11
+  %n12: usize = const 12
+  %n13: usize = const 13
+  %n14: usize = const 14
+  %n15: usize = const 15
+  %i0: {usize | ult(self, @blake3.BlockWords)} = refine %n0
+  %i1: {usize | ult(self, @blake3.BlockWords)} = refine %n1
+  %i2: {usize | ult(self, @blake3.BlockWords)} = refine %n2
+  %i3: {usize | ult(self, @blake3.BlockWords)} = refine %n3
+  %i4: {usize | ult(self, @blake3.BlockWords)} = refine %n4
+  %i5: {usize | ult(self, @blake3.BlockWords)} = refine %n5
+  %i6: {usize | ult(self, @blake3.BlockWords)} = refine %n6
+  %i7: {usize | ult(self, @blake3.BlockWords)} = refine %n7
+  %i8: {usize | ult(self, @blake3.BlockWords)} = refine %n8
+  %i9: {usize | ult(self, @blake3.BlockWords)} = refine %n9
+  %i10: {usize | ult(self, @blake3.BlockWords)} = refine %n10
+  %i11: {usize | ult(self, @blake3.BlockWords)} = refine %n11
+  %i12: {usize | ult(self, @blake3.BlockWords)} = refine %n12
+  %i13: {usize | ult(self, @blake3.BlockWords)} = refine %n13
+  %i14: {usize | ult(self, @blake3.BlockWords)} = refine %n14
+  %i15: {usize | ult(self, @blake3.BlockWords)} = refine %n15
+  %m0: u32 = elem %m[%n0]
+  %m1: u32 = elem %m[%n1]
+  %m2: u32 = elem %m[%n2]
+  %m3: u32 = elem %m[%n3]
+  %m4: u32 = elem %m[%n4]
+  %m5: u32 = elem %m[%n5]
+  %m6: u32 = elem %m[%n6]
+  %m7: u32 = elem %m[%n7]
+  %m8: u32 = elem %m[%n8]
+  %m9: u32 = elem %m[%n9]
+  %m10: u32 = elem %m[%n10]
+  %m11: u32 = elem %m[%n11]
+  %m12: u32 = elem %m[%n12]
+  %m13: u32 = elem %m[%n13]
+  %m14: u32 = elem %m[%n14]
+  %m15: u32 = elem %m[%n15]
+  %col0: array(@blake3.BlockWords, u32) = call @blake3.mix(%v, %i0, %i4, %i8, %i12, %m0, %m1)
+  %col1: array(@blake3.BlockWords, u32) = call @blake3.mix(%col0, %i1, %i5, %i9, %i13, %m2, %m3)
+  %col2: array(@blake3.BlockWords, u32) = call @blake3.mix(%col1, %i2, %i6, %i10, %i14, %m4, %m5)
+  %col3: array(@blake3.BlockWords, u32) = call @blake3.mix(%col2, %i3, %i7, %i11, %i15, %m6, %m7)
+  %dia0: array(@blake3.BlockWords, u32) = call @blake3.mix(%col3, %i0, %i5, %i10, %i15, %m8, %m9)
+  %dia1: array(@blake3.BlockWords, u32) = call @blake3.mix(%dia0, %i1, %i6, %i11, %i12, %m10, %m11)
+  %dia2: array(@blake3.BlockWords, u32) = call @blake3.mix(%dia1, %i2, %i7, %i8, %i13, %m12, %m13)
+  %dia3: array(@blake3.BlockWords, u32) = call @blake3.mix(%dia2, %i3, %i4, %i9, %i14, %m14, %m15)
+  ret %dia3
+}
+
+// compress compresses one block into the chaining value cv and returns the first 8 output words.
+// counter is the number of the chunk (0 for a parent), len the bytes of the block, flags the
+// flags of the compression.
+func @blake3.compress(%cv: array(@blake3.CvWords, u32), %block: array(@blake3.BlockWords, u32), %counter: u64, %len: u32, %flags: u32) -> array(@blake3.CvWords, u32) effects [State] {
+  %k0: usize = const 0
+  %k1: usize = const 1
+  %k2: usize = const 2
+  %k3: usize = const 3
+  %k4: usize = const 4
+  %k5: usize = const 5
+  %k6: usize = const 6
+  %k7: usize = const 7
+  %cv0: u32 = elem %cv[%k0]
+  %cv1: u32 = elem %cv[%k1]
+  %cv2: u32 = elem %cv[%k2]
+  %cv3: u32 = elem %cv[%k3]
+  %cv4: u32 = elem %cv[%k4]
+  %cv5: u32 = elem %cv[%k5]
+  %cv6: u32 = elem %cv[%k6]
+  %cv7: u32 = elem %cv[%k7]
+  %iv0: u32 = var_get @blake3.iv[0]
+  %iv1: u32 = var_get @blake3.iv[1]
+  %iv2: u32 = var_get @blake3.iv[2]
+  %iv3: u32 = var_get @blake3.iv[3]
+  %low: u32 = convert.wrap %counter
+  %high: u32 = convert.wrap (shr %counter, 32)
+  %state: array(@blake3.BlockWords, u32) = make (%cv0, %cv1, %cv2, %cv3, %cv4, %cv5, %cv6, %cv7, %iv0, %iv1, %iv2, %iv3, %low, %high, %len, %flags)
+  %first: u32 = const 0
+  %mixed: array(@blake3.BlockWords, u32) = loop (%r: u32 = %first, %v: array(@blake3.BlockWords, u32) = %state, %m: array(@blake3.BlockWords, u32) = %block) {
+    if (ule @blake3.Rounds, %r) { break %v }
+    %after: array(@blake3.BlockWords, u32) = call @blake3.round(%v, %m)
+    %perm: array(@blake3.BlockWords, u32) = call @blake3.permute(%m)
+    next (add.wrap %r, 1), %after, %perm
+  }
+  %none: array(@blake3.CvWords, u32) = zero
+  %start: usize = const 0
+  %out: array(@blake3.CvWords, u32) = loop (%i: usize = %start, %acc: array(@blake3.CvWords, u32) = %none) {
+    if (ule @blake3.CvWords, %i) { break %acc }
+    %lo: u32 = elem %mixed[%i]
+    %hi: u32 = elem %mixed[(add.wrap %i, @blake3.CvWords)]
+    %next: array(@blake3.CvWords, u32) = with_elem %acc[%i], (bit_xor %lo, %hi)
+    next (add.wrap %i, 1), %next
+  }
+  ret %out
+}
+
+// parent gives the chaining value of a parent node with the children l and r.
+func @blake3.parent(%l: array(@blake3.CvWords, u32), %r: array(@blake3.CvWords, u32), %flags: u32) -> array(@blake3.CvWords, u32) effects [State] {
+  %none: array(@blake3.BlockWords, u32) = zero
+  %start: usize = const 0
+  %block: array(@blake3.BlockWords, u32) = loop (%i: usize = %start, %acc: array(@blake3.BlockWords, u32) = %none) {
+    if (ule @blake3.CvWords, %i) { break %acc }
+    %left: u32 = elem %l[%i]
+    %right: u32 = elem %r[%i]
+    %withLeft: array(@blake3.BlockWords, u32) = with_elem %acc[%i], %left
+    %withRight: array(@blake3.BlockWords, u32) = with_elem %withLeft[(add.wrap %i, @blake3.CvWords)], %right
+    next (add.wrap %i, 1), %withRight
+  }
+  %iv: array(@blake3.CvWords, u32) = var_get @blake3.iv
+  %counter: u64 = const 0
+  %blockLen: usize = const @blake3.BlockLen
+  %len: u32 = convert.wrap %blockLen
+  %parentFlags: u32 = bit_or %flags, @blake3.FlagParent
+  %cv: array(@blake3.CvWords, u32) = call @blake3.compress(%iv, %block, %counter, %len, %parentFlags)
+  ret %cv
+}
+
+// chunk hashes one chunk: data has at most ChunkLen bytes, and counter is the number of the chunk
+// in the message. root is FlagRoot when the chunk is the whole message, NoFlags otherwise.
+func @blake3.chunk(%data: slice(u8), %counter: u64, %root: u32) -> array(@blake3.CvWords, u32) effects [State] {
+  %zero: usize = const 0
+  %one: usize = const 1
+  %blockLen: usize = const @blake3.BlockLen
+  %noFlags: u32 = const @blake3.NoFlags
+  %startFlag: u32 = const @blake3.FlagChunkStart
+  %endFlags: u32 = bit_or %root, @blake3.FlagChunkEnd
+  %noWords: array(@blake3.BlockWords, u32) = zero
+  %n: usize = field %data, 1
+  %full: usize = div (add.wrap %n, @blake3.BlockLast), @blake3.BlockLen
+  // An empty chunk is one empty block.
+  %blocks: usize = if (eq %full, 0) { yield %one } else { yield %full }
+  %iv: array(@blake3.CvWords, u32) = var_get @blake3.iv
+  %cv: array(@blake3.CvWords, u32) = loop (%bi: usize = %zero, %acc: array(@blake3.CvWords, u32) = %iv) {
+    if (ule %blocks, %bi) { break %acc }
+    %from: usize = mul.wrap %bi, @blake3.BlockLen
+    %rest: usize = sub.wrap %n, %from
+    %len: usize = if (ult @blake3.BlockLen, %rest) { yield %blockLen } else { yield %rest }
+    // The bytes of the block, little endian, into words; the words after len stay 0.
+    %words: array(@blake3.BlockWords, u32) = loop (%i: usize = %zero, %w: array(@blake3.BlockWords, u32) = %noWords) {
+      if (ule %len, %i) { break %w }
+      %byte: u8 = load (addr %data[(add.wrap %from, %i)])
+      %wi: usize = div %i, @blake3.WordBytes
+      %shift: u32 = convert.wrap (mul.wrap (rem %i, @blake3.WordBytes), @blake3.ByteBits)
+      %old: u32 = elem %w[%wi]
+      %wide: u32 = convert.wrap %byte
+      %put: array(@blake3.BlockWords, u32) = with_elem %w[%wi], (bit_or %old, (shl %wide, %shift))
+      next (add.wrap %i, 1), %put
+    }
+    %first: u32 = if (eq %bi, 0) { yield %startFlag } else { yield %noFlags }
+    %last: u32 = if (eq (add.wrap %bi, 1), %blocks) { yield %endFlags } else { yield %noFlags }
+    %len32: u32 = convert.wrap %len
+    %flags: u32 = bit_or %first, %last
+    %after: array(@blake3.CvWords, u32) = call @blake3.compress(%acc, %words, %counter, %len32, %flags)
+    next (add.wrap %bi, 1), %after
+  }
+  ret %cv
+}
+
+// Sum returns the BLAKE3 hash of data, of any length.
+func @blake3.Sum(%data: slice(u8)) -> array(@blake3.Size, u8) effects [State] {
+  %zero: usize = const 0
+  %noFlags: u32 = const @blake3.NoFlags
+  %rootFlag: u32 = const @blake3.FlagRoot
+  %n: usize = field %data, 1
+  %cv: array(@blake3.CvWords, u32) = if (ule %n, @blake3.ChunkLen) {
+    %first: u64 = const 0
+    %whole: array(@blake3.CvWords, u32) = call @blake3.chunk(%data, %first, %rootFlag)
+    yield %whole
+  } else {
+    // The tree keeps the roots of complete subtrees, one bit of the count of chunks per entry.
+    // The last chunk stays outside, because only the final merge may set the root flag.
+    %chunks: usize = div (add.wrap %n, @blake3.ChunkLast), @blake3.ChunkLen
+    %empty: @blake3.Tree = zero
+    %tree: @blake3.Tree = loop (%ci: usize = %zero, %t: @blake3.Tree = %empty) {
+      if (ule %chunks, (add.wrap %ci, 1)) { break %t }
+      %from: usize = mul.wrap %ci, @blake3.ChunkLen
+      %to: usize = add.wrap %from, @blake3.ChunkLen
+      %part: slice(u8) = slice %data[%from, %to, %to]
+      %counter: u64 = convert.wrap %ci
+      %c: array(@blake3.CvWords, u32) = call @blake3.chunk(%part, %counter, %noFlags)
+      %stack: array(@blake3.MaxTreeDepth, array(@blake3.CvWords, u32)) = field %t.Cv
+      %top: usize = field %t.Top
+      // Every 0 bit at the bottom of the count of chunks so far is a merge.
+      %count: usize = add.wrap %ci, 1
+      %merged: @blake3.Merge = loop (%step: usize = %zero, %mtop: usize = %top, %mcv: array(@blake3.CvWords, u32) = %c, %total: usize = %count) {
+        %done: bool = or (ule @blake3.MaxTreeDepth, %step), (or (ne (bit_and %total, 1), 0), (eq %mtop, 0))
+        if %done {
+          %result: @blake3.Merge = make (%mtop, %mcv)
+          break %result
+        }
+        %below: usize = sub.wrap %mtop, 1
+        %left: array(@blake3.CvWords, u32) = elem %stack[%below]
+        %joined: array(@blake3.CvWords, u32) = call @blake3.parent(%left, %mcv, %noFlags)
+        next (add.wrap %step, 1), %below, %joined, (shr %total, 1)
+      }
+      %newTop: usize = field %merged.Top
+      %newCv: array(@blake3.CvWords, u32) = field %merged.Cv
+      %pushed: @blake3.Tree = if (ult %newTop, @blake3.MaxTreeDepth) {
+        %grown: array(@blake3.MaxTreeDepth, array(@blake3.CvWords, u32)) = with_elem %stack[%newTop], %newCv
+        %up: @blake3.Tree = make (%grown, (add.wrap %newTop, 1))
+        yield %up
+      } else { yield %t }
+      next (add.wrap %ci, 1), %pushed
+    }
+    %lastFrom: usize = mul.wrap (sub.wrap %chunks, 1), @blake3.ChunkLen
+    %lastPart: slice(u8) = slice %data[%lastFrom, %n, %n]
+    %lastCounter: u64 = convert.wrap (sub.wrap %chunks, 1)
+    %lastCv: array(@blake3.CvWords, u32) = call @blake3.chunk(%lastPart, %lastCounter, %noFlags)
+    %stack2: array(@blake3.MaxTreeDepth, array(@blake3.CvWords, u32)) = field %tree.Cv
+    %top2: usize = field %tree.Top
+    %root: array(@blake3.CvWords, u32) = loop (%step2: usize = %zero, %rtop: usize = %top2, %rcv: array(@blake3.CvWords, u32) = %lastCv) {
+      if (or (ule @blake3.MaxTreeDepth, %step2), (eq %rtop, 0)) { break %rcv }
+      %below2: usize = sub.wrap %rtop, 1
+      %flags: u32 = if (eq %below2, 0) { yield %rootFlag } else { yield %noFlags }
+      %left2: array(@blake3.CvWords, u32) = elem %stack2[%below2]
+      %joined2: array(@blake3.CvWords, u32) = call @blake3.parent(%left2, %rcv, %flags)
+      next (add.wrap %step2, 1), %below2, %joined2
+    }
+    yield %root
+  }
+  %noBytes: array(@blake3.Size, u8) = zero
+  %out: array(@blake3.Size, u8) = loop (%i: usize = %zero, %acc: array(@blake3.Size, u8) = %noBytes) {
+    if (ule @blake3.Size, %i) { break %acc }
+    %word: u32 = elem %cv[(div %i, @blake3.WordBytes)]
+    %shift: u32 = convert.wrap (mul.wrap (rem %i, @blake3.WordBytes), @blake3.ByteBits)
+    %byte: u8 = convert.wrap (shr %word, %shift)
+    %put: array(@blake3.Size, u8) = with_elem %acc[%i], %byte
+    next (add.wrap %i, 1), %put
+  }
+  ret %out
+}
+
+// Tests. The input of the official test vectors: byte i is i mod 251. The expected digests come
+// from the official C implementation of BLAKE3 (crate blake3 1.8.7, portable code), see
+// hm/_work/b3ref; the 24 lengths of the original test and "abc" equal the values that the
+// original test took from the Python package blake3.
+// same says if the hexadecimal text want is the digest h, in lower case.
+func @blake3_test.same(%h: array(@blake3.Size, u8), %want: str) -> bool {
+  %digits: str = text "0123456789abcdef"
+  %zero: usize = const 0
+  %yes: bool = const true
+  %no: bool = const false
+  if (ne (field %want, 1), (mul.wrap @blake3.Size, @blake3_test.DigitsPerByte)) { ret false }
+  %equal: bool = loop (%i: usize = %zero) {
+    if (ule @blake3.Size, %i) { break %yes }
+    %byte: u8 = elem %h[%i]
+    %highAt: usize = convert.wrap (shr %byte, @blake3_test.DigitBits)
+    %lowAt: usize = convert.wrap (bit_and %byte, @blake3_test.DigitMask)
+    %high: u8 = elem %digits[%highAt]
+    %low: u8 = elem %digits[%lowAt]
+    %at: usize = mul.wrap %i, @blake3_test.DigitsPerByte
+    %wantHigh: u8 = elem %want[%at]
+    %wantLow: u8 = elem %want[(add.wrap %at, 1)]
+    if (or (ne %high, %wantHigh), (ne %low, %wantLow)) { break %no }
+    next (add.wrap %i, 1)
+  }
+  ret %equal
+}
+
+// input gives the first n bytes of the input of the official test vectors.
+func @blake3_test.input(%n: usize) -> slice(u8) effects [Alloc, State] {
+  %max: usize = const @blake3_test.MaxInput
+  %all: slice(u8) = new_slice %max, %max
+  %zero: usize = const 0
+  loop (%i: usize = %zero) {
+    if (ule @blake3_test.MaxInput, %i) { break }
+    store (addr %all[%i]), (convert.wrap (rem %i, @blake3_test.Pattern))
+    next (add.wrap %i, 1)
+  }
+  %part: slice(u8) = slice %all[%zero, %n, %n]
+  ret %part
+}
+
+// check is 0 when the digest of the first n bytes of the input is want, 1 otherwise.
+func @blake3_test.check(%n: usize, %want: str) -> u8 effects [Alloc, State] {
+  %data: slice(u8) = call @blake3_test.input(%n)
+  %h: array(@blake3.Size, u8) = call @blake3.Sum(%data)
+  %ok: bool = call @blake3_test.same(%h, %want)
+  if %ok { ret 0 }
+  ret 1
+}
+
+// The original test: 24 lengths and "abc"; the result is the number of wrong digests.
+func @test.blake3.ReferenceVectors() -> u8 effects [Alloc, State] {
+  %fails0: u8 = const 0
+  %n0: usize = const 0
+  %want0: str = text "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+  %r0: u8 = call @blake3_test.check(%n0, %want0)
+  %fails1: u8 = add.wrap %fails0, %r0
+  %n1: usize = const 1
+  %want1: str = text "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"
+  %r1: u8 = call @blake3_test.check(%n1, %want1)
+  %fails2: u8 = add.wrap %fails1, %r1
+  %n3: usize = const 3
+  %want3: str = text "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f"
+  %r3: u8 = call @blake3_test.check(%n3, %want3)
+  %fails3: u8 = add.wrap %fails2, %r3
+  %n63: usize = const 63
+  %want63: str = text "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b"
+  %r63: u8 = call @blake3_test.check(%n63, %want63)
+  %fails4: u8 = add.wrap %fails3, %r63
+  %n64: usize = const 64
+  %want64: str = text "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"
+  %r64: u8 = call @blake3_test.check(%n64, %want64)
+  %fails5: u8 = add.wrap %fails4, %r64
+  %n65: usize = const 65
+  %want65: str = text "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"
+  %r65: u8 = call @blake3_test.check(%n65, %want65)
+  %fails6: u8 = add.wrap %fails5, %r65
+  %n127: usize = const 127
+  %want127: str = text "d81293fda863f008c09e92fc382a81f5a0b4a1251cba1634016a0f86a6bd640d"
+  %r127: u8 = call @blake3_test.check(%n127, %want127)
+  %fails7: u8 = add.wrap %fails6, %r127
+  %n128: usize = const 128
+  %want128: str = text "f17e570564b26578c33bb7f44643f539624b05df1a76c81f30acd548c44b45ef"
+  %r128: u8 = call @blake3_test.check(%n128, %want128)
+  %fails8: u8 = add.wrap %fails7, %r128
+  %n129: usize = const 129
+  %want129: str = text "683aaae9f3c5ba37eaaf072aed0f9e30bac0865137bae68b1fde4ca2aebdcb12"
+  %r129: u8 = call @blake3_test.check(%n129, %want129)
+  %fails9: u8 = add.wrap %fails8, %r129
+  %n1023: usize = const 1023
+  %want1023: str = text "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11"
+  %r1023: u8 = call @blake3_test.check(%n1023, %want1023)
+  %fails10: u8 = add.wrap %fails9, %r1023
+  %n1024: usize = const 1024
+  %want1024: str = text "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+  %r1024: u8 = call @blake3_test.check(%n1024, %want1024)
+  %fails11: u8 = add.wrap %fails10, %r1024
+  %n1025: usize = const 1025
+  %want1025: str = text "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"
+  %r1025: u8 = call @blake3_test.check(%n1025, %want1025)
+  %fails12: u8 = add.wrap %fails11, %r1025
+  %n2048: usize = const 2048
+  %want2048: str = text "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"
+  %r2048: u8 = call @blake3_test.check(%n2048, %want2048)
+  %fails13: u8 = add.wrap %fails12, %r2048
+  %n2049: usize = const 2049
+  %want2049: str = text "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
+  %r2049: u8 = call @blake3_test.check(%n2049, %want2049)
+  %fails14: u8 = add.wrap %fails13, %r2049
+  %n3072: usize = const 3072
+  %want3072: str = text "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2"
+  %r3072: u8 = call @blake3_test.check(%n3072, %want3072)
+  %fails15: u8 = add.wrap %fails14, %r3072
+  %n3073: usize = const 3073
+  %want3073: str = text "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"
+  %r3073: u8 = call @blake3_test.check(%n3073, %want3073)
+  %fails16: u8 = add.wrap %fails15, %r3073
+  %n4096: usize = const 4096
+  %want4096: str = text "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969"
+  %r4096: u8 = call @blake3_test.check(%n4096, %want4096)
+  %fails17: u8 = add.wrap %fails16, %r4096
+  %n4097: usize = const 4097
+  %want4097: str = text "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995"
+  %r4097: u8 = call @blake3_test.check(%n4097, %want4097)
+  %fails18: u8 = add.wrap %fails17, %r4097
+  %n5120: usize = const 5120
+  %want5120: str = text "9cadc15fed8b5d854562b26a9536d9707cadeda9b143978f319ab34230535833"
+  %r5120: u8 = call @blake3_test.check(%n5120, %want5120)
+  %fails19: u8 = add.wrap %fails18, %r5120
+  %n7168: usize = const 7168
+  %want7168: str = text "61da957ec2499a95d6b8023e2b0e604ec7f6b50e80a9678b89d2628e99ada77a"
+  %r7168: u8 = call @blake3_test.check(%n7168, %want7168)
+  %fails20: u8 = add.wrap %fails19, %r7168
+  %n8192: usize = const 8192
+  %want8192: str = text "aae792484c8efe4f19e2ca7d371d8c467ffb10748d8a5a1ae579948f718a2a63"
+  %r8192: u8 = call @blake3_test.check(%n8192, %want8192)
+  %fails21: u8 = add.wrap %fails20, %r8192
+  %n16384: usize = const 16384
+  %want16384: str = text "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4"
+  %r16384: u8 = call @blake3_test.check(%n16384, %want16384)
+  %fails22: u8 = add.wrap %fails21, %r16384
+  %n31744: usize = const 31744
+  %want31744: str = text "62b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47"
+  %r31744: u8 = call @blake3_test.check(%n31744, %want31744)
+  %fails23: u8 = add.wrap %fails22, %r31744
+  %n102400: usize = const 102400
+  %want102400: str = text "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"
+  %r102400: u8 = call @blake3_test.check(%n102400, %want102400)
+  %fails24: u8 = add.wrap %fails23, %r102400
+  %abc: str = text "abc"
+  %abcBytes: slice(u8) = bytes_of %abc
+  %h: array(@blake3.Size, u8) = call @blake3.Sum(%abcBytes)
+  %wantAbc: str = text "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+  %okAbc: bool = call @blake3_test.same(%h, %wantAbc)
+  if %okAbc { ret %fails24 }
+  ret (add.wrap %fails24, 1)
+}
+
+func @test.blake3.Len0() -> u8 effects [Alloc, State] {
+  %n: usize = const 0
+  %want: str = text "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len1() -> u8 effects [Alloc, State] {
+  %n: usize = const 1
+  %want: str = text "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len2() -> u8 effects [Alloc, State] {
+  %n: usize = const 2
+  %want: str = text "7b7015bb92cf0b318037702a6cdd81dee41224f734684c2c122cd6359cb1ee63"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len3() -> u8 effects [Alloc, State] {
+  %n: usize = const 3
+  %want: str = text "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len63() -> u8 effects [Alloc, State] {
+  %n: usize = const 63
+  %want: str = text "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len64() -> u8 effects [Alloc, State] {
+  %n: usize = const 64
+  %want: str = text "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len65() -> u8 effects [Alloc, State] {
+  %n: usize = const 65
+  %want: str = text "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len127() -> u8 effects [Alloc, State] {
+  %n: usize = const 127
+  %want: str = text "d81293fda863f008c09e92fc382a81f5a0b4a1251cba1634016a0f86a6bd640d"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len128() -> u8 effects [Alloc, State] {
+  %n: usize = const 128
+  %want: str = text "f17e570564b26578c33bb7f44643f539624b05df1a76c81f30acd548c44b45ef"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len129() -> u8 effects [Alloc, State] {
+  %n: usize = const 129
+  %want: str = text "683aaae9f3c5ba37eaaf072aed0f9e30bac0865137bae68b1fde4ca2aebdcb12"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len1023() -> u8 effects [Alloc, State] {
+  %n: usize = const 1023
+  %want: str = text "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len1024() -> u8 effects [Alloc, State] {
+  %n: usize = const 1024
+  %want: str = text "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len1025() -> u8 effects [Alloc, State] {
+  %n: usize = const 1025
+  %want: str = text "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len2048() -> u8 effects [Alloc, State] {
+  %n: usize = const 2048
+  %want: str = text "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len2049() -> u8 effects [Alloc, State] {
+  %n: usize = const 2049
+  %want: str = text "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len3072() -> u8 effects [Alloc, State] {
+  %n: usize = const 3072
+  %want: str = text "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len3073() -> u8 effects [Alloc, State] {
+  %n: usize = const 3073
+  %want: str = text "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len4096() -> u8 effects [Alloc, State] {
+  %n: usize = const 4096
+  %want: str = text "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len4097() -> u8 effects [Alloc, State] {
+  %n: usize = const 4097
+  %want: str = text "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len5120() -> u8 effects [Alloc, State] {
+  %n: usize = const 5120
+  %want: str = text "9cadc15fed8b5d854562b26a9536d9707cadeda9b143978f319ab34230535833"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len5121() -> u8 effects [Alloc, State] {
+  %n: usize = const 5121
+  %want: str = text "628bd2cb2004694adaab7bbd778a25df25c47b9d4155a55f8fbd79f2fe154cff"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len6144() -> u8 effects [Alloc, State] {
+  %n: usize = const 6144
+  %want: str = text "3e2e5b74e048f3add6d21faab3f83aa44d3b2278afb83b80b3c35164ebeca205"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len6145() -> u8 effects [Alloc, State] {
+  %n: usize = const 6145
+  %want: str = text "f1323a8631446cc50536a9f705ee5cb619424d46887f3c376c695b70e0f0507f"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len7168() -> u8 effects [Alloc, State] {
+  %n: usize = const 7168
+  %want: str = text "61da957ec2499a95d6b8023e2b0e604ec7f6b50e80a9678b89d2628e99ada77a"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len7169() -> u8 effects [Alloc, State] {
+  %n: usize = const 7169
+  %want: str = text "a003fc7a51754a9b3c7fae0367ab3d782dccf28855a03d435f8cfe74605e7817"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len8192() -> u8 effects [Alloc, State] {
+  %n: usize = const 8192
+  %want: str = text "aae792484c8efe4f19e2ca7d371d8c467ffb10748d8a5a1ae579948f718a2a63"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len8193() -> u8 effects [Alloc, State] {
+  %n: usize = const 8193
+  %want: str = text "bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len16384() -> u8 effects [Alloc, State] {
+  %n: usize = const 16384
+  %want: str = text "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len31744() -> u8 effects [Alloc, State] {
+  %n: usize = const 31744
+  %want: str = text "62b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
+
+func @test.blake3.Len102400() -> u8 effects [Alloc, State] {
+  %n: usize = const 102400
+  %want: str = text "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"
+  %r: u8 = call @blake3_test.check(%n, %want)
+  ret %r
+}
