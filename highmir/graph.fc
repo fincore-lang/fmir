@@ -347,6 +347,7 @@ type Graph struct {
 	Names       [MaxNameBuf]byte
 	NameLen     u32
 	FieldOf     [MaxTypes]u32 // the view (view.fc): named type -> 1 + its first field name, 0 = none
+	ShapeOf     [MaxTypes]u32 // the view: structure or array type -> 1 + the first named type for it
 	FieldNames  [MaxFieldNames]NameRange
 	FieldCount  u32
 	Numbers     [MaxNumbers]Number // the view: named numbers and how numbers were written
@@ -413,6 +414,7 @@ func (g *Graph) addType(t Type) u32 {
 	if usize(g.TypeCount) >= MaxTypes { g.Full = true; return TNone }
 	g.Types[g.TypeCount] = t
 	g.FieldOf[g.TypeCount] = 0
+	g.ShapeOf[g.TypeCount] = 0
 	g.TypeCount++
 	return g.TypeCount - 1
 }

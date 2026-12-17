@@ -231,6 +231,7 @@ type Printer struct {
 	spellV [MaxValues]u32
 	vname  [MaxValues]u32 // 1 + the index of the name of a value
 	fn     u32
+	done   [MaxTypes]bool
 }
 
 func (p *Printer) str(out []byte, s string) {
@@ -328,14 +329,29 @@ func (p *Printer) datalog(g const *Graph, out []byte, n const *Node, level u32) 
 	p.str(out, "}")
 }
 
+// parts writes a type that is a part or the type of a value. The readable text writes the name of
+// a named structure for its shape.
 func (p *Printer) parts(g const *Graph, out []byte, t u32, depth u32) decreases(depth) {
+	if depth == 0 { p.full = true; return }
+	if p.View && p.shapeName(g, t) {
+		p.str(out, "@")
+		p.name(out, g.TypeName(g.ShapeOf[t]-1))
+		return
+	}
+	p.inner(g, out, t, depth)
+}
+
+func (p const *Printer) shapeName(g const *Graph, t u32) bool { return usize(t) < MaxTypes && g.ShapeOf[t] != 0 && (g.KindOf(t) == TKStruct || g.KindOf(t) == TKVec) }
+
+// inner writes a type in full at the top: a definition, or the type behind an address.
+func (p *Printer) inner(g const *Graph, out []byte, t u32, depth u32) decreases(depth) {
 	if depth == 0 { p.full = true; return }
 	q := g.Types[t]
 	if q.Kind == TKNamed { p.str(out, "@"); p.name(out, g.TypeName(t)); return }
 	if q.Kind == TKStr { p.str(out, "str"); return }
 	if q.Kind == TKPtr || q.Kind == TKSlice {
 		if q.Kind == TKPtr { p.str(out, "ptr(") } else { p.str(out, "slice(") }
-		if q.Elem != TNone { p.parts(g, out, q.Elem, depth-1) }
+		if q.Elem != TNone { p.inner(g, out, q.Elem, depth-1) }
 		p.str(out, ")")
 		return
 	}
@@ -478,7 +494,7 @@ func (p *Printer) task(g const *Graph, out []byte, n const *Node, level u32, dep
 
 // block writes { region }. The readable text keeps a region of one yield, ret, break or next
 // on the line of its if.
-func (p *Printer) block(g const *Graph, out []byte, r u32, level u32, depth u32) decreases(depth) {
+func (p *Printer) block(g const *Graph, out []byte, r u32, level u32, depth u32, statement bool) decreases(depth) {
 	if depth == 0 { p.full = true; return }
 	if p.View && p.oneLine(g, r) {
 		p.str(out, "{ ")
@@ -488,7 +504,7 @@ func (p *Printer) block(g const *Graph, out []byte, r u32, level u32, depth u32)
 		return
 	}
 	p.str(out, "{\n")
-	p.region(g, out, r, level+1, depth-1)
+	p.regionAt(g, out, r, level+1, depth-1, p.View && statement)
 	p.indent(out, level)
 	p.str(out, "}")
 }
@@ -538,12 +554,16 @@ func (p *Printer) indent(out []byte, level u32) {
 	for i := u32(0); i < level; i++ { p.str(out, "  ") }
 }
 
-func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32) decreases(depth) {
+func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32) decreases(depth) { p.regionAt(g, out, r, level, depth, false) }
+
+// regionAt writes a region; `quiet` leaves out a last yield without a value.
+func (p *Printer) regionAt(g const *Graph, out []byte, r u32, level u32, depth u32, quiet bool) decreases(depth) {
 	if depth == 0 { p.full = true; return }
 	id := g.Regions[r].First
 	for at := u32(0); at < g.NodeCount && id != 0 && !p.full; at++ {
 		n := g.Nodes[id]
 		op := n.Op
+		if quiet && n.Next == 0 && op == NYield && n.A == 0 { break }
 		if p.View && n.Dst != 0 && usize(n.Dst) < MaxValues && p.fold[n.Dst] {
 			id = n.Next
 			continue
@@ -625,10 +645,10 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			p.str(out, " ")
 			p.val(g, out, n.A)
 			p.str(out, " ")
-			p.block(g, out, n.Then, level, depth-1)
+			p.block(g, out, n.Then, level, depth-1, n.Dst == 0)
 			if !p.View || n.Dst != 0 || !p.emptyElse(g, n.Else) {
 				p.str(out, " else ")
-				p.block(g, out, n.Else, level, depth-1)
+				p.block(g, out, n.Else, level, depth-1, n.Dst == 0)
 			}
 		} else if isTask(op) {
 			p.task(g, out, &n, level, depth-1)
@@ -645,14 +665,20 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 // typeNames writes the types with a name in the order of the names.
 func (p *Printer) typeNames(g const *Graph, out []byte) {
 	var last u32 = TNone
+	for t := u32(0); t < g.TypeCount; t++ { p.done[t] = false }
 	for round := u32(0); round < g.TypeCount; round++ {
 		var best u32 = TNone
-		for i := firstType; i < g.TypeCount; i++ {
-			if g.Types[i].Kind != TKNamed || (last != TNone && !nameLess(g.TypeName(last), g.TypeName(i))) { continue }
-			if best == TNone || nameLess(g.TypeName(i), g.TypeName(best)) { best = i }
+		// In the readable text a definition comes after the named types of its parts.
+		for pass := 0; pass < 2 && best == TNone; pass++ {
+			for i := firstType; i < g.TypeCount; i++ {
+				if g.Types[i].Kind != TKNamed || p.done[i] || (!p.View && last != TNone && !nameLess(g.TypeName(last), g.TypeName(i))) { continue }
+				if p.View && pass == 0 && !p.ready(g, g.Types[i].Elem, maxNest*2, true) { continue }
+				if best == TNone || nameLess(g.TypeName(i), g.TypeName(best)) { best = i }
+			}
 		}
 		if best == TNone { break }
 		last = best
+		p.done[best] = true
 		p.str(out, "type @")
 		p.name(out, g.TypeName(best))
 		p.str(out, " = ")
@@ -666,10 +692,23 @@ func (p *Printer) typeNames(g const *Graph, out []byte) {
 				p.parts(g, out, g.Args[q.Pred+i], maxNest*2-1)
 			}
 			p.str(out, ")")
-		} else { p.parts(g, out, g.Types[best].Elem, maxNest*2) }
+		} else { p.inner(g, out, g.Types[best].Elem, maxNest*2) }
 		p.str(out, "\n")
 	}
 	if last != TNone && g.StaticCount+g.FuncCount > 0 { p.str(out, "\n") }
+}
+
+// ready: the named types that the definition `t` writes for its parts are written already.
+func (p const *Printer) ready(g const *Graph, t u32, depth u32, top bool) bool decreases(depth) {
+	if depth == 0 || t == TNone { return true }
+	if !top && p.shapeName(g, t) { return p.done[g.ShapeOf[t]-1] }
+	q := g.Types[t]
+	if q.Kind == TKVec { return p.ready(g, q.Elem, depth-1, false) }
+	if q.Kind == TKStruct || q.Kind == TKFn {
+		for i := u32(0); i < q.Len; i++ { if !p.ready(g, g.Args[q.Pred+i], depth-1, false) { return false } }
+		if q.Kind == TKFn { return p.ready(g, q.Elem, depth-1, false) }
+	}
+	return true
 }
 
 func nameLess(a const []byte, b const []byte) bool {

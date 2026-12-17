@@ -320,6 +320,7 @@ func TestFieldNamesAreAView(t *testing.T) {
 	if !highmir.Equal(&g, &g2, &cmp) { t.Error("the names change the graph") }
 	namedNumbersAreAView(t)
 	valueNamesAreAView(t)
+	namedPartsAreTheirShape(t)
 }
 
 func TestWrongFieldNames(t *testing.T) {
@@ -385,4 +386,22 @@ func valueNamesAreAView(t *testing.T) {
 		"func @g(%x: u32) -> u32 {\n  %1: u32 = add.wrap %x, 1\n  ret %1\n}\n",
 	}
 	for i := 0; i < 3; i++ { if highmir.Parse(const []byte(bad[i]), &g, &pa) { t.Error(bad[i]) } }
+}
+
+// A named type as a part or as the type of a value stands for its definition; the readable text
+// writes the name again, and a definition after the named types of its parts.
+const partsView = "type @z = struct(a: u32, b: u32)\ntype @a = struct(n: u32, in: @z)\n\nfunc @h(%p: ptr(@a)) -> u32 effects [State] {\n  %v: @z = load (addr %p.in)\n  ret (add.wrap (field %v.a), (field %v.b))\n}\n"
+
+const partsFlat = "type @a = struct(u32, struct(u32, u32))\ntype @z = struct(u32, u32)\n\nfunc @h(%0: ptr(@a)) -> u32 effects [State] {\n  %1: usize = const 1\n  %2: ptr(struct(u32, u32)) = addr %0[%1]\n  %3: struct(u32, u32) = load %2\n  %4: u32 = field %3, 0\n  %5: u32 = field %3, 1\n  %6: u32 = add.wrap %4, %5\n  ret %6\n}\n"
+
+func namedPartsAreTheirShape(t *testing.T) {
+	ids(t, partsView, &g, &ia)
+	var text [4096]byte
+	k, _ := highmir.Print(&g, &pr, text[:])
+	if string(text[:k]) != partsFlat { t.Error(string(text[:k])) }
+	pr.View = true
+	k, _ = highmir.Print(&g, &pr, text[:])
+	pr.View = false
+	if string(text[:k]) != partsView { t.Error(string(text[:k])) }
+	if highmir.Parse(const []byte("type @a = struct(n: u32, in: @z)\ntype @z = struct(u32)\n"), &g2, &pa) { t.Error("a part before its definition") }
 }

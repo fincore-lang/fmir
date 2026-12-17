@@ -52,6 +52,7 @@ type Parser struct {
 	pendA    usize
 	pendB    usize
 	cur    u32 // the region of the operation: a nested expression goes there
+	expect u32 // the type that the place of the next value gives, for a nested convert
 
 	// Calls keep the place of the callee name until all functions are known.
 	callNode [4096]u32
@@ -169,9 +170,11 @@ func (p *Parser) value(g *Graph, t const []byte) (u32, bool) { return p.valueAt(
 
 // valueAt is a value, or a nested expression up to `depth` levels deep.
 func (p *Parser) valueAt(g *Graph, t const []byte, depth u32) (u32, bool) decreases(depth) {
+	want := p.expect
+	p.expect = TNone
 	if p.isPunct('(') {
 		if depth == 0 { return 0, p.fail("expressions are nested too deep") }
-		return p.nested(g, t, depth-1)
+		return p.nested(g, t, depth-1, want)
 	}
 	if p.tok.kind == tkFunc {
 		k, found := g.FindNumber(t[p.tok.a:p.tok.b])
@@ -294,6 +297,7 @@ func (p *Parser) part(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 		n, sp, ok := p.length(g, t)
 		if !ok || !p.want(t, ',', "expected , before the element type") { return 0, false }
 		e, okE := p.part(g, t, depth-1)
+		if okE { e, okE = p.shape(g, t, e) }
 		if !okE || !p.want(t, ')', "expected ) after the element type") { return 0, false }
 		ty := g.Vec(n, e)
 		g.Spell(SpellType, ty, sp)
@@ -307,6 +311,7 @@ func (p *Parser) part(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 		for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
 			if n > 0 && !p.want(t, ',', "expected , between parameter types") { return 0, false }
 			x, ok := p.part(g, t, depth-1)
+			if ok { x, ok = p.shape(g, t, x) }
 			if !ok { return 0, false }
 			if n >= 64 { return 0, p.fail("more than 64 parameters") }
 			ps[n] = x
@@ -317,6 +322,7 @@ func (p *Parser) part(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 		if p.isPunct('>') {
 			p.next(t)
 			x, okR := p.part(g, t, depth-1)
+			if okR { x, okR = p.shape(g, t, x) }
 			if !okR { return 0, false }
 			r = x
 		}
@@ -353,6 +359,7 @@ func (p *Parser) part(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 	for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
 		if n > 0 && !p.want(t, ',', "expected , between field types") { return 0, false }
 		x, ok := p.part(g, t, depth-1)
+		if ok { x, ok = p.shape(g, t, x) }
 		if !ok { return 0, false }
 		if n >= MaxParts { return 0, p.fail("a structure has up to 4096 fields") }
 		ps[n] = x
@@ -363,7 +370,11 @@ func (p *Parser) part(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 }
 
 func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
-	if p.isWord(t, "struct") || p.isWord(t, "array") || p.isWord(t, "ptr") || p.isWord(t, "slice") || p.isWord(t, "str") || p.tok.kind == tkFunc { return p.part(g, t, maxNest*2) }
+	if p.isWord(t, "struct") || p.isWord(t, "array") || p.isWord(t, "ptr") || p.isWord(t, "slice") || p.isWord(t, "str") || p.tok.kind == tkFunc {
+		x, ok := p.part(g, t, maxNest*2)
+		if !ok { return 0, false }
+		return p.shape(g, t, x)
+	}
 	if p.isPunct('[') {
 		p.next(t)
 		n, sp, okN := p.length(g, t)
@@ -694,8 +705,19 @@ func (p *Parser) binaryAt(g *Graph, t const []byte, depth u32) (u32, u32, bool) 
 	a, okA := p.valueAt(g, t, depth)
 	if !okA || !p.want(t, ',', "expected , between operands") { return 0, 0, false }
 	if p.isLiteral(t) { b, okB := p.literal(g, t, g.TypeOf(a)); return a, b, okB }
+	p.expect = g.Erase(g.TypeOf(a))
 	b, okB := p.valueAt(g, t, depth)
 	return a, b, okB
+}
+
+// endBranch ends a branch of an if without a result with yield, when it has no end.
+func (p *Parser) endBranch(g *Graph, r u32) {
+	last := g.Regions[r].Last
+	if last != 0 {
+		op := g.Nodes[last].Op
+		if op == NYield || op == NRet || op == NBreak || op == NNext { return }
+	}
+	_ = g.add(r, Node{Op: NYield}, TNone)
 }
 
 // isLiteral: the next token is a number, true or false.
@@ -703,7 +725,8 @@ func (p const *Parser) isLiteral(t const []byte) bool { return p.tok.kind == tkN
 
 // operand is a value, or a literal of type `ty` when `ty` is not TNone.
 func (p *Parser) operand(g *Graph, t const []byte, ty u32) (u32, bool) {
-	if ty != TNone && p.isLiteral(t) { return p.literal(g, t, ty) }
+	if ty == TNone { return p.value(g, t) }
+	if p.isLiteral(t) { return p.literal(g, t, ty) }
 	if ty != TNone && g.IsAggregate(ty) && p.isPunct('(') {
 		// (make (...)): the place gives the type of the structure.
 		tok := p.tok
@@ -720,6 +743,7 @@ func (p *Parser) operand(g *Graph, t const []byte, ty u32) (u32, bool) {
 		p.pos = pos
 		p.Line = line
 	}
+	p.expect = g.Erase(ty)
 	return p.value(g, t)
 }
 
@@ -748,6 +772,7 @@ func (p *Parser) makeOf(g *Graph, t const []byte, r u32, ty u32) (u32, bool) {
 // operandIn is operand without a nested make: a part of a make is a number or a value.
 func (p *Parser) operandIn(g *Graph, t const []byte, ty u32) (u32, bool) {
 	if ty != TNone && p.isLiteral(t) { return p.literal(g, t, ty) }
+	p.expect = g.Erase(ty)
 	return p.value(g, t)
 }
 
@@ -772,11 +797,19 @@ func (p *Parser) literal(g *Graph, t const []byte, ty u32) (u32, bool) {
 
 // nested is (operation operands): a value without a number, made in the current region before
 // the operation around it. Its type comes from the operands.
-func (p *Parser) nested(g *Graph, t const []byte, depth u32) (u32, bool) decreases(depth) {
+func (p *Parser) nested(g *Graph, t const []byte, depth u32, want u32) (u32, bool) decreases(depth) {
 	p.next(t)
 	r := p.cur
 	var v u32 = 0
-	if p.isWord(t, "load") {
+	if (p.isWord(t, "convert.wrap") || p.isWord(t, "convert.trap")) && IsInt(want) {
+		// The place gives the type: an index, the second operand, a result or a stored value.
+		mode := ModeWrap
+		if p.isWord(t, "convert.trap") { mode = ModeTrap }
+		p.next(t)
+		a, ok := p.valueAt(g, t, depth)
+		if !ok { return 0, false }
+		v = g.value(g.add(r, Node{Op: NConv, Mode: mode, A: a}, want))
+	} else if p.isWord(t, "load") {
 		p.next(t)
 		a, ok := p.valueAt(g, t, depth)
 		if !ok { return 0, false }
@@ -839,6 +872,14 @@ func (p *Parser) length(g *Graph, t const []byte) (u32, u32, bool) {
 	if !ok { return 0, 0, false }
 	if (v >> 32) != 0 { return 0, 0, p.fail("the length of an array is up to 2^32-1") }
 	return u32(v), e, true
+}
+
+// shape is the definition of a named type that stands as a part or as the type of a value. Only
+// an address keeps the name, so a type can lead to itself.
+func (p *Parser) shape(g *Graph, t const []byte, ty u32) (u32, bool) {
+	if g.KindOf(ty) != TKNamed { return ty, true }
+	if g.Types[ty].Elem == TNone { return 0, p.fail("a named type is a part or the type of a value before its definition") }
+	return g.Types[ty].Elem, true
 }
 
 // fieldNumber parses `, N` or `.name` after a value of a structure.
@@ -926,6 +967,7 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		if node == 0 { return p.fail("a graph table is full") }
 		if ty != TNone && !p.bind(g.Result(node)) { return false }
 		if !p.want(t, '{', "expected { after the condition") || !p.region(g, t, g.Then(node), depth-1) { return false }
+		if ty == TNone { p.endBranch(g, g.Then(node)) }
 		if !p.isWord(t, "else") && ty == TNone {
 			// if c { ... } is if c { ... } else { yield }
 			_ = g.add(g.Else(node), Node{Op: NYield}, TNone)
@@ -933,7 +975,9 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		}
 		if !p.isWord(t, "else") { return p.fail("expected else") }
 		p.next(t)
-		return p.want(t, '{', "expected { after else") && p.region(g, t, g.Else(node), depth-1)
+		if !p.want(t, '{', "expected { after else") || !p.region(g, t, g.Else(node), depth-1) { return false }
+		if ty == TNone { p.endBranch(g, g.Else(node)) }
+		return !g.Full || p.fail("a graph table is full")
 	}
 	if p.isWord(t, "loop") { return p.loop(g, t, r, ty, depth-1) }
 	for op := NRegion; op <= NHost; op++ {

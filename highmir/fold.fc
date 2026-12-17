@@ -172,6 +172,8 @@ func (p *Printer) foldRegion(g const *Graph, r u32, base u32, depth u32) decreas
 			d := g.Nodes[g.Values[v].Def]
 			// A make goes only where the place gives its type: the result, a stored value.
 			if d.Op == NMake && ((lit[i-1] != litRet && lit[i-1] != litStore) || g.TypeOf(v) != p.literalType(g, &n, lit[i-1], i-1)) { continue }
+			// So does a convert: the place gives the type.
+			if d.Op == NConv && (lit[i-1] == litNone || g.TypeOf(v) != p.literalType(g, &n, lit[i-1], i-1)) { continue }
 			if d.Op == NConst && p.spellV[v] != 0 && !p.namedValue(g, v) { continue }
 			if d.Op == NConst && p.spellV[v] == 0 {
 				ty := g.TypeOf(v)
@@ -188,7 +190,7 @@ func (p *Printer) foldRegion(g const *Graph, r u32, base u32, depth u32) decreas
 			p.foldRegion(g, n.Then, top, depth-1)
 			if n.Op == NCase { p.foldRegion(g, n.Else, top, depth-1) }
 		}
-		if n.Dst != 0 && p.uses[n.Dst] == 1 && p.vname[n.Dst] == 0 && usize(top) < maxFoldStack && h < maxFoldHeight && (nestable(g, &n) || n.Op == NMake) {
+		if n.Dst != 0 && p.uses[n.Dst] == 1 && p.vname[n.Dst] == 0 && usize(top) < maxFoldStack && h < maxFoldHeight && (nestable(g, &n) || n.Op == NMake || (n.Op == NConv && n.Mode != ModeNone && IsInt(g.TypeOf(n.Dst)))) {
 			p.stack[top] = n.Dst
 			p.heights[top] = h + 1
 			top++

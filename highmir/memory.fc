@@ -76,7 +76,13 @@ func (g *Graph) Named(name const []byte) u32 {
 	return g.addType(Type{Kind: TKNamed, Pred: at, Len: u32(len(name))})
 }
 
-func (g *Graph) SetNamed(ty u32, is u32) { if g.KindOf(ty) == TKNamed { g.Types[ty].Elem = g.Erase(is) } }
+func (g *Graph) SetNamed(ty u32, is u32) {
+	if g.KindOf(ty) != TKNamed { return }
+	is = g.Erase(is)
+	g.Types[ty].Elem = is
+	// The view: the readable text writes the name for the structure.
+	if is != TNone && usize(is) < MaxTypes && g.ShapeOf[is] == 0 && (g.KindOf(is) == TKStruct || g.KindOf(is) == TKVec) { g.ShapeOf[is] = ty + 1 }
+}
 
 func (g *Graph) Nil(r u32, ty u32) u32 { return g.value(g.add(r, Node{Op: NNil}, ty)) }
 func (g *Graph) New(r u32, elem u32) u32 { ty := g.Ptr(elem); return g.value(g.add(r, Node{Op: NNew}, ty)) }
@@ -670,7 +676,7 @@ func (p *Printer) stepsAt(g const *Graph, out []byte, n const *Node, depth u32) 
 	for k := u32(0); k < n.ArgCount; k++ {
 		v := g.Args[n.ArgStart+k]
 		i, known := g.indexOf(v)
-		if p.View && usize(v) < MaxValues && p.fold[v] && !element && known && g.HasFieldNames(cur) && i < u64(g.Types[g.Types[cur].Elem].Len) {
+		if p.View && usize(v) < MaxValues && p.fold[v] && !element && known && g.HasFieldNames(cur) && i < u64(g.Types[g.Unfold(cur)].Len) {
 			p.str(out, ".")
 			p.name(out, g.FieldName(cur, u32(i)))
 		} else {
@@ -726,7 +732,7 @@ func (p *Parser) stepsAt(g *Graph, t const []byte, n *Node, depth u32) bool decr
 		p.next(t)
 		var x u32 = 0
 		ok := true
-		if p.tok.kind == tkNum { x, ok = p.literal(g, t, TUsize) } else { x, ok = p.valueAt(g, t, depth) }
+		if p.tok.kind == tkNum { x, ok = p.literal(g, t, TUsize) } else { p.expect = TUsize; x, ok = p.valueAt(g, t, depth) }
 		if !ok || !p.want(t, ']', "expected ] after a step") { return false }
 		path[n.ArgCount] = x
 		n.ArgCount++
@@ -840,6 +846,7 @@ func (p *Parser) namedStruct(g *Graph, t const []byte, ty u32) bool {
 			}
 		}
 		x, ok := p.part(g, t, maxNest*2-1)
+		if ok { x, ok = p.shape(g, t, x) }
 		if !ok { return false }
 		ps[n] = x
 		n++
