@@ -55,6 +55,22 @@ func (g *Graph) AddTextCells(b const []byte) {
 	g.AddCell(CellNumber, u64(len(b)))
 }
 
+// Holds says that constant `v` has function `f` in one of its cells.
+func (g const *Graph) Holds(v u32, f u32) bool {
+	if v >= g.StaticCount || !g.Statics[v].Const { return false }
+	cells := g.cellsOf(v)
+	for i := usize(0); i < len(cells); i++ { if cells[i].Kind == CellFunc && cells[i].V == u64(f) { return true } }
+	return false
+}
+
+// Taken says that the program has the address of function `f`: a func_ref, or a cell of a constant.
+// Such a function can be called through a value.
+func (g const *Graph) Taken(f u32) bool {
+	for id := u32(1); id < g.NodeCount; id++ { if g.Nodes[id].Op == NFuncRef && g.Nodes[id].Callee == f { return true } }
+	for i := u32(0); i < g.ConstN; i++ { if g.Consts[i].Kind == CellFunc && g.Consts[i].V == u64(f) { return true } }
+	return false
+}
+
 func (g const *Graph) cellsOf(v u32) const []Cell { s := g.Statics[v]; return g.Consts[usize(s.First) : usize(s.First)+usize(s.Count)] }
 
 func (c *Check) constant(g const *Graph, v u32) bool {
@@ -92,6 +108,9 @@ func (g const *Graph) isFn(f u32, ty u32) bool {
 	for k := u32(0); k < fn.ParamCount; k++ { if !g.SameRep(g.Args[t.Pred+k], g.TypeOf(g.Param(f, k))) { return false } }
 	return true
 }
+
+// Fits says that function `f` can be the value of function type `ty`.
+func (g const *Graph) Fits(f u32, ty u32) bool { return f < g.FuncCount && g.KindOf(ty) == TKFn && g.isFn(f, ty) }
 
 func sameOrNone(g const *Graph, a u32, b u32) bool { if a == TNone || b == TNone { return a == b }; return g.SameRep(a, b) }
 

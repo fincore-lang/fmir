@@ -558,7 +558,7 @@ func (c *Check) region(g const *Graph, r u32, at place, depth u32) u8 decreases(
 			return endNone
 		}
 		op := n.Op
-		noDst := (op == NCall && n.Callee < g.FuncCount && g.Funcs[n.Callee].Result == TNone) || op == NDefer || op == NDispose || op == NPut || op == NWrite || op == NStore || op == NVarSet || op == NYield || op == NRet || op == NNext || op == NBreak
+		noDst := (op == NCall && n.Callee < g.FuncCount && g.Funcs[n.Callee].Result == TNone) || (op == NCallInd && g.KindOf(g.TypeOf(n.A)) == TKFn && g.Types[g.TypeOf(n.A)].Elem == TNone) || op == NDefer || op == NDispose || op == NPut || op == NWrite || op == NStore || op == NVarSet || op == NYield || op == NRet || op == NNext || op == NBreak
 		if op != NIf && op != NLoop && !hasBody(op) && noDst != (n.Dst == 0) { _ = c.fail(g, EStructure, 0, "result is missing or not allowed"); return endNone }
 		if op == NIf {
 			ty := g.TypeOf(n.Dst)

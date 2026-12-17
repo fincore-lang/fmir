@@ -88,7 +88,7 @@ func (w *Owner) define(v u32, r u32) {
 func isRef(g const *Graph, v u32) bool { return v != 0 && g.HasPointer(g.TypeOf(v)) }
 
 // Moves: the result has the same address as operand A.
-func (g const *Graph) Moves(n const *Node) bool { return (n.Op == NSlice || n.Op == NAddr) && isRef(g, n.A) }
+func (g const *Graph) Moves(n const *Node) bool { return (n.Op == NSlice || n.Op == NAddr || n.Op == NAs) && isRef(g, n.A) }
 
 // Derives: the result has some of the addresses of operand A and no other ones.
 func (g const *Graph) Derives(n const *Node) bool { return g.Moves(n) || ((n.Op == NField || n.Op == NElem) && isRef(g, n.Dst)) }
