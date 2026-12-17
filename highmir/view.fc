@@ -266,3 +266,26 @@ func (p const *Printer) namedValue(g const *Graph, v u32) bool {
 	e := p.spellV[v]
 	return e != 0 && g.Exprs[e].Op == ExName && g.Numbers[g.Exprs[e].A].Type == g.TypeOf(v)
 }
+
+// Value names: %ok instead of %17. The numbers stay for the values without a name.
+
+const MaxValueNames usize = 65536
+
+type ValueName struct {
+	Value u32
+	Name  NameRange
+}
+
+func (g *Graph) NameValue(v u32, name const []byte) bool {
+	if usize(g.ValueNameCount) >= MaxValueNames { g.Full = true; return false }
+	r, ok := g.KeepName(name)
+	if !ok { return false }
+	g.ValueNames[g.ValueNameCount] = ValueName{Value: v, Name: r}
+	g.ValueNameCount++
+	return true
+}
+
+func (g const *Graph) ValueNameAt(i u32) const []byte {
+	r := g.ValueNames[i].Name
+	return g.Names[usize(r.Off) : usize(r.Off)+usize(r.Len)]
+}

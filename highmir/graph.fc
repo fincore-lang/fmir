@@ -27,7 +27,7 @@ const (
 	MaxRegions  usize = 262144
 	MaxFuncs    usize = 8192
 	MaxArgs     usize = 524288
-	MaxNameBuf  usize = 262144
+	MaxNameBuf  usize = 1048576
 	MaxTextBuf  usize = 4194304
 	MaxArrayLen u32   = 65536
 	MaxDepth    u32   = 64 // nesting of regions and of predicates
@@ -355,6 +355,8 @@ type Graph struct {
 	ExprCount   u32
 	Spellings   [MaxSpellings]Spelling
 	SpellingCount u32
+	ValueNames  [MaxValueNames]ValueName
+	ValueNameCount u32
 	Full        bool // a table is full; the graph is not complete
 }
 
@@ -384,6 +386,7 @@ func (g *Graph) Reset() {
 	g.NumberCount = 0
 	g.ExprCount = 1
 	g.SpellingCount = 0
+	g.ValueNameCount = 0
 	g.StaticCount = 0
 	g.ConstN = 0
 	g.TextLen = 0

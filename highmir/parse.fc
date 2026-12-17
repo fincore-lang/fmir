@@ -17,6 +17,7 @@ const (
 	tkText  u8 = 7 // "...": the range is inside the quotes
 
 	MaxLocals usize = 65536
+	MaxNamedLocals usize = 8192
 )
 
 type token struct {
@@ -38,8 +39,18 @@ type Parser struct {
 	pos    usize
 	tok    token
 	fn     u32
-	locals [MaxLocals]u32 // ValueID of %N in the current function
+	locals [MaxLocals]u32 // ValueID of each value of the current function, in the order of definition
 	count  u32
+	// %N is the value numbered[N]; %name is the value named[k] with that name (view.fc).
+	numbered [MaxLocals]u32 // index in locals
+	numberN  u32
+	named    [MaxNamedLocals]u32
+	nameA    [MaxNamedLocals]usize
+	nameB    [MaxNamedLocals]usize
+	namedN   u32
+	pending  bool // the next bind gets the name nameA/nameB of `pendA`..`pendB`
+	pendA    usize
+	pendB    usize
 	cur    u32 // the region of the operation: a nested expression goes there
 
 	// Calls keep the place of the callee name until all functions are known.
@@ -78,6 +89,14 @@ func (p *Parser) next(t const []byte) {
 		if ch == '@' { kind = tkFunc; p.pos++; start++ }
 		for p.pos < len(t) && isNameByte(t[p.pos], false) { p.pos++ }
 		p.tok = token{kind: kind, a: start, b: p.pos}
+		return
+	}
+	if ch == '%' && p.pos+1 < len(t) && isNameByte(t[p.pos+1], true) {
+		// %name: letters, digits and _, so that %m.Funcs is a value and a field.
+		p.pos++
+		from := p.pos
+		for p.pos < len(t) && isNameByte(t[p.pos], false) && t[p.pos] != '.' && t[p.pos] != '/' && t[p.pos] != '$' { p.pos++ }
+		p.tok = token{kind: tkVal, a: from, b: p.pos}
 		return
 	}
 	minus := ch == '-' && p.pos+1 < len(t) && t[p.pos+1] >= '0' && t[p.pos+1] <= '9'
@@ -165,16 +184,52 @@ func (p *Parser) valueAt(g *Graph, t const []byte, depth u32) (u32, bool) decrea
 		return v, true
 	}
 	if p.tok.kind != tkVal { return 0, p.fail("expected a value, for example %0") }
-	if p.tok.num >= p.count { return 0, p.fail("value is not defined above") }
-	v := p.locals[p.tok.num]
+	if p.tok.b > p.tok.a {
+		k, found := p.nameOf(t, t[p.tok.a:p.tok.b])
+		if !found { return 0, p.fail("value is not defined above") }
+		p.next(t)
+		return p.locals[p.named[k]], true
+	}
+	if p.tok.num >= p.numberN { return 0, p.fail("value is not defined above") }
+	v := p.locals[p.numbered[p.tok.num]]
 	p.next(t)
 	return v, true
+}
+
+func (p const *Parser) nameOf(t const []byte, name const []byte) (u32, bool) {
+	for k := u32(0); k < p.namedN; k++ { if sameBytes(t[p.nameA[k]:p.nameB[k]], name) { return k, true } }
+	return 0, false
+}
+
+// defined reads the name of a new value: %N with the next number, or a new %name.
+func (p *Parser) defined(t const []byte, why string) bool {
+	if p.tok.kind != tkVal { return p.fail(why) }
+	if p.tok.b > p.tok.a {
+		if _, found := p.nameOf(t, t[p.tok.a:p.tok.b]); found { return p.fail("two values of the function have the same name") }
+		p.pending = true
+		p.pendA = p.tok.a
+		p.pendB = p.tok.b
+	} else if p.tok.num != p.numberN { return p.fail(why) }
+	p.next(t)
+	return true
 }
 
 func (p *Parser) bind(v u32) bool {
 	if usize(p.count) >= MaxLocals { return p.fail("too many values in one function") }
 	if v == 0 { return p.fail("a graph table is full") }
 	p.locals[p.count] = v
+	if p.pending {
+		if usize(p.namedN) >= MaxNamedLocals { return p.fail("too many named values in one function") }
+		p.pending = false
+		p.named[p.namedN] = p.count
+		p.nameA[p.namedN] = p.pendA
+		p.nameB[p.namedN] = p.pendB
+		p.namedN++
+		p.count++
+		return true
+	}
+	p.numbered[p.numberN] = p.count
+	p.numberN++
 	p.count++
 	return true
 }
@@ -487,8 +542,7 @@ func (p *Parser) loop(g *Graph, t const []byte, r u32, ty u32, depth u32) bool d
 	n := usize(0)
 	for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
 		if n > 0 && !p.want(t, ',', "expected , between carried values") { return false }
-		if p.tok.kind != tkVal || p.tok.num != p.count { return p.fail("values must be numbered in the order of their definition") }
-		p.next(t)
+		if !p.defined(t, "values must be numbered in the order of their definition") { return false }
 		if !p.want(t, ':', "expected : after the carried value") { return false }
 		vt, ok := p.ty(g, t)
 		if !ok || !p.want(t, '=', "expected = before the first value") { return false }
@@ -515,9 +569,7 @@ func (p *Parser) times(t const []byte) (u32, bool) {
 
 // fresh checks that the next value is new.
 func (p *Parser) fresh(t const []byte) bool {
-	if p.tok.kind != tkVal || p.tok.num != p.count { return p.fail("values must be numbered in the order of their definition") }
-	p.next(t)
-	return true
+	return p.defined(t, "values must be numbered in the order of their definition")
 }
 
 // task parses the operations of stage A6. `ty` is TNone for a statement.
@@ -984,8 +1036,7 @@ func (p *Parser) region(g *Graph, t const []byte, r u32, depth u32) bool decreas
 	for at := usize(0); at <= len(t) && !p.isPunct('}'); at++ {
 		var ty u32 = TNone
 		if p.tok.kind == tkVal {
-			if p.tok.num != p.count { return p.fail("values must be numbered in the order of their definition") }
-			p.next(t)
+			if !p.defined(t, "values must be numbered in the order of their definition") { return false }
 			if !p.want(t, ':', "expected : after the value") { return false }
 			x, ok := p.ty(g, t)
 			if !ok || !p.want(t, '=', "expected = after the type") { return false }
@@ -1008,12 +1059,14 @@ func (p *Parser) function(g *Graph, t const []byte) bool {
 	if outside { f = g.NewExtern(t[p.tok.a:p.tok.b]) } else { f = g.NewFunc(t[p.tok.a:p.tok.b]) }
 	if g.Full { return p.fail("a graph table is full") }
 	p.count = 0
+	p.numberN = 0
+	p.namedN = 0
+	p.pending = false
 	p.next(t)
 	if !p.want(t, '(', "expected ( after the function name") { return false }
 	for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
 		if p.count > 0 && !p.want(t, ',', "expected , between parameters") { return false }
-		if p.tok.kind != tkVal || p.tok.num != p.count { return p.fail("parameters must be numbered %0, %1, ...") }
-		p.next(t)
+		if !p.defined(t, "parameters must be numbered %0, %1, ...") { return false }
 		if !p.want(t, ':', "expected : after the parameter") { return false }
 		ty, ok := p.ty(g, t)
 		if !ok || !p.bind(g.AddParam(f, ty)) { return false }
@@ -1049,6 +1102,7 @@ func Parse(text const []byte, g *Graph, p *Parser) bool {
 		if p.isWord(text, "type") { if !p.typeName(g, text) { return false }; continue }
 		if p.isWord(text, "var") || p.isWord(text, "const") { if !p.variable(g, text, p.isWord(text, "const")) { return false }; continue }
 		if !p.function(g, text) { return false }
+		for k := u32(0); k < p.namedN; k++ { if !g.NameValue(p.locals[p.named[k]], text[p.nameA[k]:p.nameB[k]]) { return p.fail("a graph table is full") } }
 	}
 	for i := u32(0); i < p.callN; i++ {
 		f, ok := g.FindFunc(text[p.callA[i]:p.callB[i]])

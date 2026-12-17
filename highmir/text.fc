@@ -160,40 +160,48 @@ type Numbering struct {
 	next u32
 }
 
-func (nb *Numbering) region(g const *Graph, r u32, depth u32, skip const []bool) decreases(depth) {
+func (nb *Numbering) region(g const *Graph, r u32, depth u32, skip const []bool, names const []u32) decreases(depth) {
 	if depth == 0 || r >= g.RegionCount { return }
 	id := g.Regions[r].First
 	for step := u32(0); step < g.NodeCount && id != 0; step++ {
 		n := g.Nodes[id]
-		if n.Dst != 0 && (usize(n.Dst) >= len(skip) || !skip[n.Dst]) { nb.Num[n.Dst] = nb.next; nb.next++ }
+		if n.Dst != 0 { nb.give(n.Dst, skip, names) }
 		if n.Op == NIf {
-			nb.region(g, n.Then, depth-1, skip)
-			nb.region(g, n.Else, depth-1, skip)
+			nb.region(g, n.Then, depth-1, skip, names)
+			nb.region(g, n.Else, depth-1, skip, names)
 		} else if n.Op == NLoop {
-			for k := u32(0); k < n.ArgCount; k++ { nb.Num[g.Args[n.ArgStart+n.ArgCount+k]] = nb.next; nb.next++ }
-			nb.region(g, n.Then, depth-1, skip)
+			for k := u32(0); k < n.ArgCount; k++ { nb.give(g.Args[n.ArgStart+n.ArgCount+k], skip, names) }
+			nb.region(g, n.Then, depth-1, skip, names)
 		} else if hasBody(n.Op) {
-			if n.Token != 0 { nb.Num[n.Token] = nb.next; nb.next++ }
-			nb.region(g, n.Then, depth-1, skip)
+			if n.Token != 0 { nb.give(n.Token, skip, names) }
+			nb.region(g, n.Then, depth-1, skip, names)
 			if n.Op == NCase {
-				for k := u32(0); k < 2; k++ { nb.Num[g.Args[n.ArgStart+k]] = nb.next; nb.next++ }
-				nb.region(g, n.Else, depth-1, skip)
+				for k := u32(0); k < 2; k++ { nb.give(g.Args[n.ArgStart+k], skip, names) }
+				nb.region(g, n.Else, depth-1, skip, names)
 			}
 		}
 		id = n.Next
 	}
 }
 
-func (nb *Numbering) function(g const *Graph, f u32) {
-	var none [1]bool
-	nb.skipping(g, f, none[:0])
+// give numbers `v` unless the text writes it inside its use or by its name.
+func (nb *Numbering) give(v u32, skip const []bool, names const []u32) {
+	if (usize(v) < len(skip) && skip[v]) || (usize(v) < len(names) && names[v] != 0) { return }
+	nb.Num[v] = nb.next
+	nb.next++
 }
 
-// skipping numbers the values of `f` without those in `skip`.
-func (nb *Numbering) skipping(g const *Graph, f u32, skip const []bool) {
-	nb.next = g.Funcs[f].ParamCount
-	for k := u32(0); k < g.Funcs[f].ParamCount; k++ { nb.Num[g.Param(f, k)] = k }
-	nb.region(g, g.Funcs[f].Body, MaxDepth, skip)
+func (nb *Numbering) function(g const *Graph, f u32) {
+	var none [1]bool
+	var nameless [1]u32
+	nb.skipping(g, f, none[:0], nameless[:0])
+}
+
+// skipping numbers the values of `f` without those in `skip` and those with a name.
+func (nb *Numbering) skipping(g const *Graph, f u32, skip const []bool, names const []u32) {
+	nb.next = 0
+	for k := u32(0); k < g.Funcs[f].ParamCount; k++ { nb.give(g.Param(f, k), skip, names) }
+	nb.region(g, g.Funcs[f].Body, MaxDepth, skip, names)
 }
 
 // RuleVars renumbers the variables of one rule by their first use.
@@ -220,6 +228,7 @@ type Printer struct {
 	spellT [MaxTypes]u32 // the spellings of the view, see view.fc
 	spellP [MaxPreds]u32
 	spellV [MaxValues]u32
+	vname  [MaxValues]u32 // 1 + the index of the name of a value
 }
 
 func (p *Printer) str(out []byte, s string) {
@@ -248,6 +257,7 @@ func (p *Printer) valAt(g const *Graph, out []byte, v u32, depth u32) decreases(
 		return
 	}
 	p.str(out, "%")
+	if p.View && usize(v) < MaxValues && p.vname[v] != 0 { p.name(out, g.ValueNameAt(p.vname[v]-1)); return }
 	p.num(out, p.nb.Num[v])
 }
 
@@ -632,6 +642,8 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	if p.View {
 		p.countUses(g)
 		p.spellings(g)
+		for v := u32(0); v < g.ValueCount; v++ { p.vname[v] = 0 }
+		for i := u32(0); i < g.ValueNameCount; i++ { if g.ValueNames[i].Value < g.ValueCount { p.vname[g.ValueNames[i].Value] = i + 1 } }
 		p.numbers(g, out)
 	}
 	p.typeNames(g, out)
@@ -647,7 +659,7 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	for f := u32(0); f < g.FuncCount && !p.full; f++ {
 		if p.View {
 			p.foldRegion(g, g.Funcs[f].Body, 0, MaxDepth)
-			p.nb.skipping(g, f, p.fold[:])
+			p.nb.skipping(g, f, p.fold[:], p.vname[:])
 		} else { p.nb.function(g, f) }
 		if f > 0 { p.str(out, "\n") }
 		if g.Funcs[f].Extern { p.str(out, "extern @") } else { p.str(out, "func @") }
