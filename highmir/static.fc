@@ -148,6 +148,19 @@ func (p *Parser) variable(g *Graph, t const []byte, fixed bool) bool {
 	if !p.want(t, ':', "expected : after the name of a variable") { return false }
 	ty, ok := p.ty(g, t)
 	if !ok { return false }
+	if fixed && p.isPunct('=') {
+		// const @n: T = expression is a named number; const @c: T = (...) is a constant object.
+		tok := p.tok
+		pos := p.pos
+		line := p.Line
+		p.next(t)
+		object := p.isPunct('(')
+		p.tok = tok
+		p.pos = pos
+		p.Line = line
+		if !object { return p.numberDecl(g, t, t[a:b], ty) }
+	}
+	if _, found := g.FindNumber(t[a:b]); found { return p.fail("the name is already a number") }
 	v := g.NewStatic(t[a:b], ty)
 	if fixed && !g.Full { return p.constant(g, t, v) }
 	return !g.Full || p.fail("a graph table is full")

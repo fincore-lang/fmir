@@ -329,4 +329,35 @@ func TestWrongFieldNames(t *testing.T) {
 		"type @p = struct(a.b: u32)\n",
 	}
 	for i := 0; i < 5; i++ { if highmir.Parse(const []byte(bad[i]), &g, &pa) { t.Error(bad[i]) } }
+	wrongNamedNumbers(t)
+}
+
+const numbersView = "const @cnf.MaxVars: u32 = 1 << 15\nconst @cnf.Room: u32 = 2 * (@cnf.MaxVars + 1)\n\ntype @cnf.vars = struct(n: u32, seen: array(@cnf.MaxVars + 1, u8))\n\nfunc @cnf.ok(%0: {u32 | ult(self, @cnf.MaxVars)}, %1: ptr(@cnf.vars)) -> bool effects [State] {\n  %2: u32 = const @cnf.Room\n  ret (and (ult %0, @cnf.MaxVars), (ult (load (addr %1.n)), %2))\n}\n"
+
+const numbersFlat = "type @cnf.vars = struct(u32, array(32769, u8))\n\nfunc @cnf.ok(%0: {u32 | ult(self, 32768)}, %1: ptr(@cnf.vars)) -> bool effects [State] {\n  %2: u32 = const 65538\n  %3: u32 = const 32768\n  %4: bool = ult %0, %3\n  %5: usize = const 0\n  %6: ptr(u32) = addr %1[%5]\n  %7: u32 = load %6\n  %8: bool = ult %7, %2\n  %9: bool = and %4, %8\n  ret %9\n}\n"
+
+func namedNumbersAreAView(t *testing.T) {
+	ids(t, numbersView, &g, &ia)
+	ids(t, numbersFlat, &g2, &ib)
+	if !highmir.SameId(&ia.Body[0], &ib.Body[0]) || !highmir.SameId(&ia.Inst[0], &ib.Inst[0]) { t.Error("named numbers must not change an identity") }
+	var text [4096]byte
+	k, _ := highmir.Print(&g, &pr, text[:])
+	if string(text[:k]) != numbersFlat { t.Error(string(text[:k])) }
+	pr.View = true
+	k, _ = highmir.Print(&g, &pr, text[:])
+	pr.View = false
+	if string(text[:k]) != numbersView { t.Error(string(text[:k])) }
+	if !highmir.Equal(&g, &g2, &cmp) { t.Error("the names change the graph") }
+}
+
+func wrongNamedNumbers(t *testing.T) {
+	bad := [6]string{
+		"const @n: u8 = 256\n",
+		"const @n: u32 = 1 << 64\n",
+		"const @n: u32 = @m\n",
+		"const @n: bool = 1\n",
+		"const @n: u32 = 1\nconst @n: u32 = 2\n",
+		"const @n: u64 = 4294967296\ntype @t = struct(array(@n, u8))\n",
+	}
+	for i := 0; i < 6; i++ { if highmir.Parse(const []byte(bad[i]), &g, &pa) { t.Error(bad[i]) } }
 }

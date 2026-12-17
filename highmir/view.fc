@@ -69,3 +69,200 @@ func (g const *Graph) afterStep(ty u32, step u32, element bool) u32 {
 	if ty == TNone { return TNone }
 	return g.stepType(ty, step)
 }
+
+// Named numbers: `const @cnf.MaxVars: u32 = 1 << 15`. A use in the length of an array, in a
+// predicate or as an operand carries the value; the view keeps how it was written. The
+// expressions have + * << >> and parentheses, and the parser computes them.
+
+const (
+	MaxNumbers   usize = 4096
+	MaxExprs     usize = 16384
+	MaxSpellings usize = 16384
+)
+
+type Number struct {
+	Name  NameRange
+	Type  u32
+	Value u64
+	Expr  u32
+}
+
+const (
+	ExNum   u8 = 1 // A, B = the low and the high half
+	ExName  u8 = 2 // A = the number
+	ExAdd   u8 = 3
+	ExMul   u8 = 4
+	ExShl   u8 = 5
+	ExShr   u8 = 6
+	ExParen u8 = 7
+)
+
+type Expr struct {
+	Op u8
+	A  u32
+	B  u32
+}
+
+// What a spelling writes: the length of array type Id, the number of predicate Id, the
+// constant value Id.
+const (
+	SpellType  u8 = 1
+	SpellPred  u8 = 2
+	SpellValue u8 = 3
+)
+
+type Spelling struct {
+	Kind u8
+	Id   u32
+	Expr u32
+}
+
+func (g *Graph) AddExpr(op u8, a u32, b u32) u32 {
+	if usize(g.ExprCount) >= MaxExprs { g.Full = true; return 0 }
+	g.Exprs[g.ExprCount] = Expr{Op: op, A: a, B: b}
+	g.ExprCount++
+	return g.ExprCount - 1
+}
+
+func (g const *Graph) NumberName(k u32) const []byte {
+	r := g.Numbers[k].Name
+	return g.Names[usize(r.Off) : usize(r.Off)+usize(r.Len)]
+}
+
+func (g const *Graph) FindNumber(name const []byte) (u32, bool) {
+	for k := u32(0); k < g.NumberCount; k++ { if sameBytes(g.NumberName(k), name) { return k, true } }
+	return 0, false
+}
+
+func (g *Graph) AddNumber(name const []byte, ty u32, v u64, e u32) bool {
+	if usize(g.NumberCount) >= MaxNumbers { g.Full = true; return false }
+	r, ok := g.KeepName(name)
+	if !ok { return false }
+	g.Numbers[g.NumberCount] = Number{Name: r, Type: ty, Value: v, Expr: e}
+	g.NumberCount++
+	return true
+}
+
+// Spell keeps how the number at (kind, id) was written. A plain number needs no spelling; a
+// type keeps its first spelling.
+func (g *Graph) Spell(kind u8, id u32, e u32) {
+	if e == 0 || id == 0 || g.Exprs[e].Op == ExNum { return }
+	if kind == SpellType { for i := u32(0); i < g.SpellingCount; i++ { if g.Spellings[i].Kind == kind && g.Spellings[i].Id == id { return } } }
+	if usize(g.SpellingCount) >= MaxSpellings { g.Full = true; return }
+	g.Spellings[g.SpellingCount] = Spelling{Kind: kind, Id: id, Expr: e}
+	g.SpellingCount++
+}
+
+// constExpr parses a sum of products of numbers, named numbers and parentheses.
+func (p *Parser) constExpr(g *Graph, t const []byte, depth u32) (u64, u32, bool) decreases(depth) {
+	if depth == 0 { return 0, 0, p.fail("a constant expression is nested too deep") }
+	a, ea, ok := p.constProduct(g, t, depth-1)
+	for round := 0; ok && round < 4096 && p.isPunct('+'); round++ {
+		p.next(t)
+		b, eb, okB := p.constProduct(g, t, depth-1)
+		if !okB { return 0, 0, false }
+		if a+b < a { return 0, 0, p.fail("the constant expression is larger than 64 bits") }
+		a += b
+		ea = g.AddExpr(ExAdd, ea, eb)
+	}
+	return a, ea, ok
+}
+
+func (p *Parser) constProduct(g *Graph, t const []byte, depth u32) (u64, u32, bool) decreases(depth) {
+	if depth == 0 { return 0, 0, p.fail("a constant expression is nested too deep") }
+	a, ea, ok := p.constAtom(g, t, depth-1)
+	for round := 0; ok && round < 4096 && (p.isPunct('*') || p.isPunct('L') || p.isPunct('R')); round++ {
+		op := ExMul
+		if p.isPunct('L') { op = ExShl } else if p.isPunct('R') { op = ExShr }
+		p.next(t)
+		b, eb, okB := p.constAtom(g, t, depth-1)
+		if !okB { return 0, 0, false }
+		if op == ExMul {
+			if a != 0 && (a*b)/a != b { return 0, 0, p.fail("the constant expression is larger than 64 bits") }
+			a *= b
+		} else if b >= 64 || (op == ExShl && (a<<b)>>b != a) {
+			return 0, 0, p.fail("the constant expression is larger than 64 bits")
+		} else if op == ExShl { a <<= b } else { a >>= b }
+		ea = g.AddExpr(op, ea, eb)
+	}
+	return a, ea, ok
+}
+
+func (p *Parser) constAtom(g *Graph, t const []byte, depth u32) (u64, u32, bool) decreases(depth) {
+	if depth == 0 { return 0, 0, p.fail("a constant expression is nested too deep") }
+	if p.tok.kind == tkNum {
+		if p.tok.neg { return 0, 0, p.fail("a constant expression has no negative numbers") }
+		v := p.tok.wide
+		p.next(t)
+		return v, g.AddExpr(ExNum, u32(v), u32(v>>32)), true
+	}
+	if p.tok.kind == tkFunc {
+		k, found := g.FindNumber(t[p.tok.a:p.tok.b])
+		if !found { return 0, 0, p.fail("this name is not a number declared above") }
+		p.next(t)
+		return g.Numbers[k].Value, g.AddExpr(ExName, k, 0), true
+	}
+	if !p.want(t, '(', "expected a number, a named number or (") { return 0, 0, false }
+	v, e, ok := p.constExpr(g, t, depth-1)
+	if !ok || !p.want(t, ')', "expected ) after a constant expression") { return 0, 0, false }
+	return v, g.AddExpr(ExParen, e, 0), true
+}
+
+// numberDecl parses the part after `const @name: T` of a named number.
+func (p *Parser) numberDecl(g *Graph, t const []byte, name const []byte, ty u32) bool {
+	p.next(t)
+	if !IsInt(ty) { return p.fail("a named number has an integer type") }
+	if _, found := g.FindNumber(name); found { return p.fail("the number has two definitions") }
+	if _, found := g.FindStatic(name); found { return p.fail("the name is already a variable") }
+	v, e, ok := p.constExpr(g, t, 32)
+	if !ok { return false }
+	bits := Bits(ty, 64)
+	if IsSigned(ty) { bits-- }
+	if bits < 64 && (v>>bits) != 0 { return p.fail("the number does not fit its type") }
+	return g.AddNumber(name, ty, v, e) || p.fail("a graph table is full")
+}
+
+// number writes the spelling `e`.
+func (p *Printer) spelled(g const *Graph, out []byte, e u32, depth u32) decreases(depth) {
+	if depth == 0 || e == 0 || e >= g.ExprCount { p.full = true; return }
+	x := g.Exprs[e]
+	if x.Op == ExNum { p.number(out, TU64, u64(x.A)|(u64(x.B)<<32)); return }
+	if x.Op == ExName { p.str(out, "@"); p.name(out, g.NumberName(x.A)); return }
+	if x.Op == ExParen { p.str(out, "("); p.spelled(g, out, x.A, depth-1); p.str(out, ")"); return }
+	p.spelled(g, out, x.A, depth-1)
+	if x.Op == ExAdd { p.str(out, " + ") } else if x.Op == ExMul { p.str(out, " * ") } else if x.Op == ExShl { p.str(out, " << ") } else { p.str(out, " >> ") }
+	p.spelled(g, out, x.B, depth-1)
+}
+
+// spellings fills the tables of the printer from the spellings of the graph.
+func (p *Printer) spellings(g const *Graph) {
+	for t := u32(0); t < g.TypeCount; t++ { p.spellT[t] = 0 }
+	for i := u32(0); i < g.PredCount; i++ { p.spellP[i] = 0 }
+	for v := u32(0); v < g.ValueCount; v++ { p.spellV[v] = 0 }
+	for i := u32(0); i < g.SpellingCount; i++ {
+		s := g.Spellings[i]
+		if s.Kind == SpellType && s.Id < g.TypeCount { p.spellT[s.Id] = s.Expr }
+		if s.Kind == SpellPred && s.Id < g.PredCount { p.spellP[s.Id] = s.Expr }
+		if s.Kind == SpellValue && s.Id < g.ValueCount { p.spellV[s.Id] = s.Expr }
+	}
+}
+
+// numbers writes the named numbers.
+func (p *Printer) numbers(g const *Graph, out []byte) {
+	for k := u32(0); k < g.NumberCount; k++ {
+		p.str(out, "const @")
+		p.name(out, g.NumberName(k))
+		p.str(out, ": ")
+		p.str(out, IntName(g.Numbers[k].Type))
+		p.str(out, " = ")
+		p.spelled(g, out, g.Numbers[k].Expr, MaxDepth)
+		p.str(out, "\n")
+	}
+	if g.NumberCount > 0 { p.str(out, "\n") }
+}
+
+// namedValue: `v` is a constant written as one named number of its own type.
+func (p const *Printer) namedValue(g const *Graph, v u32) bool {
+	e := p.spellV[v]
+	return e != 0 && g.Exprs[e].Op == ExName && g.Numbers[g.Exprs[e].A].Type == g.TypeOf(v)
+}

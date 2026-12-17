@@ -349,6 +349,12 @@ type Graph struct {
 	FieldOf     [MaxTypes]u32 // the view (view.fc): named type -> 1 + its first field name, 0 = none
 	FieldNames  [MaxFieldNames]NameRange
 	FieldCount  u32
+	Numbers     [MaxNumbers]Number // the view: named numbers and how numbers were written
+	NumberCount u32
+	Exprs       [MaxExprs]Expr
+	ExprCount   u32
+	Spellings   [MaxSpellings]Spelling
+	SpellingCount u32
 	Full        bool // a table is full; the graph is not complete
 }
 
@@ -375,6 +381,9 @@ func (g *Graph) Reset() {
 	g.ParamCount = 0
 	g.NameLen = 0
 	g.FieldCount = 0
+	g.NumberCount = 0
+	g.ExprCount = 1
+	g.SpellingCount = 0
 	g.StaticCount = 0
 	g.ConstN = 0
 	g.TextLen = 0

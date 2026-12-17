@@ -164,7 +164,8 @@ func (p *Printer) foldRegion(g const *Graph, r u32, base u32, depth u32) decreas
 			v := vs[i-1]
 			if v != p.stack[top-1] { continue }
 			d := g.Nodes[g.Values[v].Def]
-			if d.Op == NConst {
+			if d.Op == NConst && p.spellV[v] != 0 && !p.namedValue(g, v) { continue }
+			if d.Op == NConst && p.spellV[v] == 0 {
 				ty := g.TypeOf(v)
 				if lit[i-1] == litB && ty != g.Erase(g.TypeOf(n.A)) { continue }
 				if lit[i-1] == litStep && ty != TUsize { continue }
@@ -196,6 +197,10 @@ func (p *Printer) foldRegion(g const *Graph, r u32, base u32, depth u32) decreas
 func (p *Printer) expr(g const *Graph, out []byte, v u32, depth u32) decreases(depth) {
 	n := g.Nodes[g.Values[v].Def]
 	ty := g.TypeOf(v)
+	if n.Op == NConst && p.spellV[v] != 0 {
+		p.spelled(g, out, p.spellV[v], depth)
+		return
+	}
 	if n.Op == NConst {
 		if ty == TBool {
 			if n.Imm != 0 { p.str(out, "true") } else { p.str(out, "false") }

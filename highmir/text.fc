@@ -217,6 +217,9 @@ type Printer struct {
 	fold  [MaxValues]bool
 	stack [maxFoldStack]u32
 	heights [maxFoldStack]u8
+	spellT [MaxTypes]u32 // the spellings of the view, see view.fc
+	spellP [MaxPreds]u32
+	spellV [MaxValues]u32
 }
 
 func (p *Printer) str(out []byte, s string) {
@@ -253,6 +256,7 @@ func (p *Printer) pred(g const *Graph, out []byte, id u32, depth u32) decreases(
 	n := g.Preds[id]
 	if n.Op == PSelf { p.str(out, "self"); return }
 	if n.Op == PValue { p.val(g, out, n.A); return }
+	if isNumber(n.Op) && p.View && p.spellP[id] != 0 { p.spelled(g, out, p.spellP[id], MaxDepth); return }
 	if isNumber(n.Op) { if n.Op == PNeg { p.number(out, TI64, n.Number()) } else { p.number(out, TU64, n.Number()) }; return }
 	if n.Op == PBool {
 		if n.A != 0 { p.str(out, "true") } else { p.str(out, "false") }
@@ -337,7 +341,7 @@ func (p *Printer) parts(g const *Graph, out []byte, t u32, depth u32) decreases(
 	if !g.IsAggregate(t) { p.base(out, t); return }
 	if q.Kind == TKVec {
 		p.str(out, "array(")
-		p.num(out, q.Len)
+		p.length(g, out, t)
 		p.str(out, ", ")
 		p.parts(g, out, q.Elem, depth-1)
 	} else {
@@ -367,7 +371,7 @@ func (p *Printer) ty(g const *Graph, out []byte, t u32) {
 	}
 	if IsInt(t) || IsFloat(t) { p.str(out, IntName(t)) } else if k == TKBool { p.str(out, "bool") } else if k == TKArray {
 		p.str(out, "[")
-		p.num(out, g.Types[t].Len)
+		p.length(g, out, t)
 		p.str(out, "]")
 		p.base(out, g.Types[t].Elem)
 	} else if k == TKRefined {
@@ -460,6 +464,12 @@ func (p *Printer) task(g const *Graph, out []byte, n const *Node, level u32, dep
 	}
 }
 
+// length writes the length of an array type, as the view spells it.
+func (p *Printer) length(g const *Graph, out []byte, t u32) {
+	if p.View && p.spellT[t] != 0 { p.spelled(g, out, p.spellT[t], MaxDepth); return }
+	p.num(out, g.Types[t].Len)
+}
+
 // field writes `, N`, or `.name` for a field of a named type in the readable text.
 func (p *Printer) field(g const *Graph, out []byte, a u32, k u32) {
 	if p.View && g.HasFieldNames(g.TypeOf(a)) {
@@ -493,7 +503,10 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			p.str(out, " = ")
 		}
 		p.str(out, OpName(op))
-		if op == NConst {
+		if op == NConst && p.View && p.spellV[n.Dst] != 0 {
+			p.str(out, " ")
+			p.spelled(g, out, p.spellV[n.Dst], MaxDepth)
+		} else if op == NConst {
 			p.str(out, " ")
 			if g.TypeOf(n.Dst) == TBool {
 				if n.Imm != 0 { p.str(out, "true") } else { p.str(out, "false") }
@@ -616,7 +629,11 @@ func nameLess(a const []byte, b const []byte) bool {
 func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	p.pos = 0
 	p.full = false
-	if p.View { p.countUses(g) }
+	if p.View {
+		p.countUses(g)
+		p.spellings(g)
+		p.numbers(g, out)
+	}
 	p.typeNames(g, out)
 	for v := u32(0); v < g.StaticCount; v++ {
 		if g.Statics[v].Const { p.str(out, "const @") } else { p.str(out, "var @") }
