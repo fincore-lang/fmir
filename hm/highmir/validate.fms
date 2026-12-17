@@ -241,11 +241,11 @@
         (call @highmir.chkOpenVal c dst)
         (next (load (addr nd .Next)) @highmir.endNone)))
 
-      ; Binary ops: check operand visibility & matching types for arith/cmp/logic
+      ; Binary ops: check operand visibility & matching types for arith/cmp/logic (except shl/shr)
       (if (call @highmir.isBinOp op) (do
         (let okA bool (call @highmir.chkUse c g a fn nid))
         (let okB bool (call @highmir.chkUse c g b fn nid))
-        (if (and okA okB (or (<= @highmir.NUlt op @highmir.NOr) (<= @highmir.NSlt op @highmir.NBxor))) (do
+        (if (and okA okB (!= op @highmir.NShl) (!= op @highmir.NShr) (or (<= @highmir.NUlt op @highmir.NOr) (<= @highmir.NSlt op @highmir.NBxor))) (do
           (let ta u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g a)))
           (let tb u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g b)))
           (if (!= ta tb) (do (call @highmir.chkFail c @highmir.EOperand fn nid b)))))

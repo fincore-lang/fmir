@@ -36,9 +36,7 @@
   ; Alloc effects
   (if (or (= op @highmir.NAlloc)
           (or (= op @highmir.NNew)
-              (or (= op @highmir.NNewSlice)
-                  (or (= op @highmir.NConcat)
-                      (or (= op @highmir.NStrOf) (= op @highmir.NBytesOf)))))) (do
+              (or (= op @highmir.NNewSlice) (= op @highmir.NConcat)))) (do
     (ret @highmir.EffAlloc)))
   ; State effects
   (if (or (= op @highmir.NLoad)

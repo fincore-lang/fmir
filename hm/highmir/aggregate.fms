@@ -15,7 +15,7 @@
   (ret yes))
 
 ; Graph.IsAggregate: the type is a structure, an array value, a slice or a text.
-(func @highmir.Graph.IsAggregate {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret bool}
+(func @highmir.Graph.IsAggregate {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret bool :effects [State]}
   (let k u8 (call @highmir.Graph.KindOf g ty))
   (let a bool (or (eq k @highmir.TKStruct) (eq k @highmir.TKVec)))
   (let b bool (or (eq k @highmir.TKSlice) (eq k @highmir.TKStr)))
@@ -23,7 +23,7 @@
 
 ; Graph.isBuilt: make and with can make such a value. Slices and texts have their own
 ; operations.
-(func @highmir.Graph.isBuilt {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret bool}
+(func @highmir.Graph.isBuilt {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret bool :effects [State]}
   (let k u8 (call @highmir.Graph.KindOf g ty))
   (ret (or (eq k @highmir.TKStruct) (eq k @highmir.TKVec))))
 
