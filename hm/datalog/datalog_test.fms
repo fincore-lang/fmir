@@ -1,0 +1,127 @@
+; End-to-end tests for Pillar #4: (datalog ...) with monotone lattices (Flix model)
+; Compiled and executed natively by self-hosted K1b (zero Zig / fms2zig).
+
+; 1. Transitive closure + stratified negation
+(datalog @fraud.detect
+  {:inputs  [(rel transfer    [from u64 to u64])
+             (rel sanctioned  [acc u64])
+             (rel whitelisted [acc u64])]
+   :outputs [(rel alert       [acc u64])]
+   :budget  {:max-tuples 256}}
+  (rule (tainted x) (sanctioned x))
+  (rule (tainted y) (tainted x) (transfer x y))
+  (rule (alert x)   (tainted x) (not (whitelisted x))))
+
+; 2. Shortest path with :min lattice on a cyclic graph
+(datalog @graph.shortest
+  {:inputs  [(rel edge [u u32 v u32 w u32])]
+   :outputs [(rel dist [u u32 v u32] {:lattice :min :type u32})]
+   :budget  {:max-tuples 512}}
+  (rule (dist x y w)       (edge x y w))
+  (rule (dist x z (+ d w)) (dist x y d) (edge y z w)))
+
+; 3. Memory-tier / escape analysis with :max lattice (Stack=0 < Region=1 < Pool=2 < Heap=3)
+(datalog @mem.escape
+  {:inputs  [(rel assign   [src u32 dst u32])
+             (rel seed     [v u32 tier u32])]
+   :outputs [(rel tier     [v u32] {:lattice :max :type u32})]
+   :budget  {:max-tuples 256}}
+  (rule (tier v t) (seed v t))
+  (rule (tier dst t) (tier src t) (assign src dst)))
+
+; 4. Call-graph effect bitmask propagation with :or lattice
+(datalog @eff.prop
+  {:inputs  [(rel calls  [caller u32 callee u32])
+             (rel direct [fn u32 mask u32])]
+   :outputs [(rel total  [fn u32] {:lattice :or :type u32})]
+   :budget  {:max-tuples 256}}
+  (rule (total f m) (direct f m))
+  (rule (total f m) (calls f g) (total g m)))
+
+(func @test.datalog.TransitiveAndNegation {:ret u8 :effects [Alloc State]}
+  (let db (ptr u8) (call @fraud.detect.init))
+  ; Sanctioned: 10; Transfers: 10->20, 20->30, 30->40, 40->20 (cycle!), 50->60 (clean)
+  (call @fraud.detect.add_sanctioned db 10)
+  (call @fraud.detect.add_transfer db 10 20)
+  (call @fraud.detect.add_transfer db 20 30)
+  (call @fraud.detect.add_transfer db 30 40)
+  (call @fraud.detect.add_transfer db 40 20)
+  (call @fraud.detect.add_transfer db 50 60)
+  ; Whitelisted: 20
+  (call @fraud.detect.add_whitelisted db 20)
+  (let _ u32 (call @fraud.detect.solve db))
+  ; Alerts should be {10, 30, 40}; NOT 20 (whitelisted), NOT 50, NOT 60
+  (if (not (call @fraud.detect.has_alert db 10)) (do (ret 1)))
+  (if (call @fraud.detect.has_alert db 20) (do (ret 2)))
+  (if (not (call @fraud.detect.has_alert db 30)) (do (ret 3)))
+  (if (not (call @fraud.detect.has_alert db 40)) (do (ret 4)))
+  (if (call @fraud.detect.has_alert db 50) (do (ret 5)))
+  (if (call @fraud.detect.has_alert db 60) (do (ret 6)))
+  (if (!= (call @fraud.detect.count_alert db) 3) (do (ret 7)))
+  (ret 0))
+
+(func @test.datalog.ShortestPathMinLattice {:ret u8 :effects [Alloc State]}
+  (let db (ptr u8) (call @graph.shortest.init))
+  ; Cyclic graph: 1->2 (5), 2->3 (3), 1->3 (10), 3->4 (2), 4->2 (1), 1->4 (50)
+  (call @graph.shortest.add_edge db 1 2 5)
+  (call @graph.shortest.add_edge db 2 3 3)
+  (call @graph.shortest.add_edge db 1 3 10)
+  (call @graph.shortest.add_edge db 3 4 2)
+  (call @graph.shortest.add_edge db 4 2 1)
+  (call @graph.shortest.add_edge db 1 4 50)
+  (let _ u32 (call @graph.shortest.solve db))
+  ; Shortest 1->3 = 1->2->3 = 8 (beats direct 10)
+  (if (!= (call @graph.shortest.get_dist db 1 3) 8) (do (ret 1)))
+  ; Shortest 1->4 = 1->2->3->4 = 10 (beats direct 50)
+  (if (!= (call @graph.shortest.get_dist db 1 4) 10) (do (ret 2)))
+  ; Shortest 2->2 around cycle 2->3->4->2 = 3+2+1 = 6
+  (if (!= (call @graph.shortest.get_dist db 2 2) 6) (do (ret 3)))
+  ; Unreachable 4->1
+  (if (call @graph.shortest.has_dist db 4 1) (do (ret 4)))
+  (ret 0))
+
+(func @test.datalog.MemoryTierMaxLattice {:ret u8 :effects [Alloc State]}
+  (let db (ptr u8) (call @mem.escape.init))
+  ; Tiers: Stack=0, Region=1, Pool=2, Heap=3
+  ; v1=Stack(0), v2=Region(1), v3=Heap(3), v4=Pool(2)
+  ; Flows: v1->v2, v2->v5, v3->v5, v4->v6, v6->v4 (cycle!)
+  (call @mem.escape.add_seed db 1 0)
+  (call @mem.escape.add_seed db 2 1)
+  (call @mem.escape.add_seed db 3 3)
+  (call @mem.escape.add_seed db 4 2)
+  (call @mem.escape.add_assign db 1 2)
+  (call @mem.escape.add_assign db 2 5)
+  (call @mem.escape.add_assign db 3 5)
+  (call @mem.escape.add_assign db 4 6)
+  (call @mem.escape.add_assign db 6 4)
+  (let _ u32 (call @mem.escape.solve db))
+  (if (!= (call @mem.escape.get_tier db 1) 0) (do (ret 1)))
+  (if (!= (call @mem.escape.get_tier db 2) 1) (do (ret 2)))
+  ; v5 gets max(Region=1, Heap=3) = Heap(3)
+  (if (!= (call @mem.escape.get_tier db 5) 3) (do (ret 3)))
+  ; v6 gets Pool(2) around cycle
+  (if (!= (call @mem.escape.get_tier db 6) 2) (do (ret 4)))
+  (ret 0))
+
+(func @test.datalog.EffectBitmaskOrLattice {:ret u8 :effects [Alloc State]}
+  (let db (ptr u8) (call @eff.prop.init))
+  ; Effects: State=1, Alloc=2, Unsafe=4
+  ; Call graph: f1 -> f2, f1 -> f3, f2 -> f3, f3 -> f2 (mutual recursion!)
+  (call @eff.prop.add_direct db 1 0)
+  (call @eff.prop.add_direct db 2 1)
+  (call @eff.prop.add_direct db 3 2)
+  (call @eff.prop.add_direct db 4 4)
+  (call @eff.prop.add_calls db 1 2)
+  (call @eff.prop.add_calls db 1 3)
+  (call @eff.prop.add_calls db 2 3)
+  (call @eff.prop.add_calls db 3 2)
+  (call @eff.prop.add_calls db 1 4)
+  (let _ u32 (call @eff.prop.solve db))
+  ; f2 and f3 mutually recurse -> both get 1|2 = 3
+  (if (!= (call @eff.prop.get_total db 2) 3) (do (ret 1)))
+  (if (!= (call @eff.prop.get_total db 3) 3) (do (ret 2)))
+  ; f1 calls f2, f3, f4 -> gets 1|2|4 = 7
+  (if (!= (call @eff.prop.get_total db 1) 7) (do (ret 3)))
+  ; f4 only has Unsafe=4
+  (if (!= (call @eff.prop.get_total db 4) 4) (do (ret 4)))
+  (ret 0))

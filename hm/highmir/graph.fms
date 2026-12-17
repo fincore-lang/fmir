@@ -58,6 +58,10 @@
   (store (addr g .EffectCount) 0)
   (store (addr g .EffectOpCount) 0)
   (store (addr g .HandlerClauseCount) 0)
+  (store (addr g .DLProgCount) 0)
+  (store (addr g .DLRelCount) 0)
+  (store (addr g .DLRuleCount) 0)
+  (store (addr g .DLAtomCount) 0)
   (store (addr g .Full) false)
   (ret))
 

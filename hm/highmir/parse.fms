@@ -1719,6 +1719,403 @@
   (let _ bool (call @highmir.spEat p 41))
   (ret))
 
+; ---- Datalog (Pillar #4) helpers & parser ----
+
+(func @highmir.spConcatName3 {:params [[a (slice u8)] [b str] [c (slice u8)]] :ret (slice u8) :effects [Alloc State]}
+  (let bs (slice u8) (bytes_of b))
+  (let na usize (len a))
+  (let nb usize (len bs))
+  (let nc usize (len c))
+  (let tot usize (add.wrap (add.wrap na nb) nc))
+  (let buf (slice u8) (new_slice tot tot))
+  (loop [[i usize 0]]
+    (if (>= i na) (do (break)))
+    (store (addr buf [i]) (load (addr a [i])))
+    (next (add.wrap i 1)))
+  (loop [[i usize 0]]
+    (if (>= i nb) (do (break)))
+    (store (addr buf [(add.wrap na i)]) (load (addr bs [i])))
+    (next (add.wrap i 1)))
+  (loop [[i usize 0]]
+    (if (>= i nc) (do (break)))
+    (store (addr buf [(add.wrap (add.wrap na nb) i)]) (load (addr c [i])))
+    (next (add.wrap i 1)))
+  (ret buf))
+
+(func @highmir.spFindDLRel {:params [[g (ptr @highmir.Graph)] [rStart u32] [rCnt u32] [want (slice u8)]] :ret @highmir.FoundU32 :effects [State]}
+  (let found @highmir.FoundU32
+    (loop [[i u32 0]]
+      (if (>= i rCnt) (do (break (make 0 false))))
+      (let rid u32 (add.wrap rStart i))
+      (let rel (ptr @highmir.DLRel) (addr g .DLRels [rid]))
+      (let no usize (convert.wrap (load (addr rel .NameOff))))
+      (let nl usize (convert.wrap (load (addr rel .NameLen))))
+      (let nsl (slice u8) (slice (addr g .Names) no (add.wrap no nl) (add.wrap no nl)))
+      (if (call @highmir.sameBytes want nsl) (do (break (make rid true))))
+      (next (add.wrap i 1))))
+  (ret found))
+
+(func @highmir.spParseDLRelSpec {:params [[p (ptr @highmir.SParser)] [g (ptr @highmir.Graph)] [pid u32] [rStart u32] [isIn bool] [isOut bool]] :effects [Alloc State]}
+  ; After '(' of (rel name [c0 T0 ...] [{:lattice ... :type ...}])
+  (let kw @highmir.Span (call @highmir.spReadAtom p))
+  (if (not (call @highmir.spAtomEq p kw (text "rel"))) (do (call @highmir.spFail p) (ret)))
+  (let rAtom @highmir.Span (call @highmir.spReadAtom p))
+  (let rSl (slice u8) (call @highmir.spSpanSlice p rAtom))
+  (if (not (call @highmir.spEat p 91)) (do (ret)))
+  (let colTys (slice u32) (new_slice 4 4))
+  (let kCnt u32
+    (loop [[k u32 0]]
+      (let nc u8 (call @highmir.spPeek p))
+      (if (= nc 93) (do (break k)))
+      (if (or (= nc 0) (>= k 4) (not (load (addr p .OK)))) (do (call @highmir.spFail p) (break k)))
+      (let _ @highmir.Span (call @highmir.spReadAtom p))
+      (let ct u32 (call @highmir.spParseType p g 2))
+      (store (addr colTys [(convert.wrap k)]) ct)
+      (next (add.wrap k 1))))
+  (let _ bool (call @highmir.spEat p 93))
+  ; Optional lattice map {:lattice :min|:max|:or :type Tv}
+  (let latPair @highmir.Pair
+    (if (= (call @highmir.spPeek p) 123)
+      (do
+        (let _ bool (call @highmir.spEat p 123))
+        (let lp @highmir.Pair
+          (loop [[lat u32 0] [vt u32 @highmir.TU64]]
+            (let mc u8 (call @highmir.spPeek p))
+            (if (or (= mc 125) (= mc 0) (not (load (addr p .OK)))) (do (break (make lat vt))))
+            (let mk @highmir.Span (call @highmir.spReadAtom p))
+            (if (call @highmir.spAtomEq p mk (text ":lattice")) (do
+              (let lv @highmir.Span (call @highmir.spReadAtom p))
+              (let lk u32
+                (if (call @highmir.spAtomEq p lv (text ":min")) (do (yield (convert.wrap @highmir.LatticeMin)))
+                  (do (if (call @highmir.spAtomEq p lv (text ":max")) (do (yield (convert.wrap @highmir.LatticeMax)))
+                    (do (if (call @highmir.spAtomEq p lv (text ":or")) (do (yield (convert.wrap @highmir.LatticeOr)))
+                      (do (call @highmir.spFail p) (yield 0))))))))
+              (next lk vt)))
+            (if (call @highmir.spAtomEq p mk (text ":type")) (do
+              (let nt u32 (call @highmir.spParseType p g 2))
+              (next lat nt)))
+            (call @highmir.spFail p)
+            (break (make lat vt))))
+        (let _ bool (call @highmir.spEat p 125))
+        (yield lp))
+      (do (yield (make 0 0)))))
+  (let _ bool (call @highmir.spEat p 41))
+  (let curCnt u32 (sub.wrap (load (addr g .DLRelCount)) rStart))
+  (let ex @highmir.FoundU32 (call @highmir.spFindDLRel g rStart curCnt rSl))
+  (if (field ex .Ok)
+    (do
+      (let rid u32 (field ex .Val))
+      (if isIn (do (store (addr g .DLRels [rid] .IsInput) true)))
+      (if isOut (do (store (addr g .DLRels [rid] .IsOutput) true)))
+      (ret)))
+  (let rid u32 (load (addr g .DLRelCount)))
+  (if (>= (convert.wrap rid) @highmir.MaxDLRels) (do (store (addr g .Full) true) (ret)))
+  (let rnPair @highmir.Pair (call @highmir.spInternName g rSl))
+  (let z @highmir.DLRel (zero))
+  (store (addr g .DLRels [rid]) z)
+  (let rp (ptr @highmir.DLRel) (addr g .DLRels [rid]))
+  (store (addr rp .ProgId) pid)
+  (store (addr rp .LocalId) curCnt)
+  (store (addr rp .NameOff) (field rnPair .A))
+  (store (addr rp .NameLen) (field rnPair .B))
+  (store (addr rp .KeyCount) kCnt)
+  (store (addr rp .Lattice) (convert.wrap (field latPair .A)))
+  (store (addr rp .ValType) (field latPair .B))
+  (store (addr rp .IsInput) isIn)
+  (store (addr rp .IsOutput) isOut)
+  (loop [[i u32 0]]
+    (if (>= i kCnt) (do (break)))
+    (store (addr rp .ColTypes [i]) (load (addr colTys [(convert.wrap i)])))
+    (next (add.wrap i 1)))
+  (if (and (!= (field latPair .A) 0) (< kCnt 4)) (do
+    (store (addr rp .ColTypes [kCnt]) (field latPair .B))))
+  (store (addr g .DLRelCount) (add.wrap rid 1))
+  (ret))
+
+(func @highmir.spDLBindVar {:params [[p (ptr @highmir.SParser)] [voffs (slice usize)] [vlens (slice usize)] [vcnt (ptr u32)] [atom @highmir.Span]] :ret u64 :effects [State]}
+  (let sl (slice u8) (call @highmir.spSpanSlice p atom))
+  (let n u32 (load vcnt))
+  (let found @highmir.FoundU32
+    (loop [[i u32 0]]
+      (if (>= i n) (do (break (make 0 false))))
+      (let esl (slice u8) (call @highmir.spSpanSlice p (make (load (addr voffs [(convert.wrap i)])) (load (addr vlens [(convert.wrap i)])))))
+      (if (call @highmir.sameBytes sl esl) (do (break (make i true))))
+      (next (add.wrap i 1))))
+  (if (field found .Ok) (do (ret (convert.wrap (field found .Val)))))
+  (if (< n 32) (do
+    (store (addr voffs [(convert.wrap n)]) (field atom .Off))
+    (store (addr vlens [(convert.wrap n)]) (field atom .Len))
+    (store vcnt (add.wrap n 1))))
+  (ret (convert.wrap n)))
+
+(func @highmir.spParseDLTerm {:params [[p (ptr @highmir.SParser)] [voffs (slice usize)] [vlens (slice usize)] [vcnt (ptr u32)]] :ret @highmir.FoundU64 :effects [State]}
+  ; Returns (Val, Ok): Ok=true means constant value, Ok=false means var index
+  (let atom @highmir.Span (call @highmir.spReadAtom p))
+  (let num @highmir.FoundU64 (call @highmir.spParseU64 p atom))
+  (if (field num .Ok) (do (ret (make (field num .Val) true))))
+  (let cst @highmir.FoundU32 (call @highmir.spLookupConst p atom))
+  (if (field cst .Ok) (do (ret (make (load (addr p .ConstVal [(field cst .Val)])) true))))
+  (let vi u64 (call @highmir.spDLBindVar p voffs vlens vcnt atom))
+  (ret (make vi false)))
+
+(func @highmir.spParseDLAtom {:params [[p (ptr @highmir.SParser)] [g (ptr @highmir.Graph)] [pid u32] [rStart u32] [neg bool] [voffs (slice usize)] [vlens (slice usize)] [vcnt (ptr u32)]] :ret u32 :effects [Alloc State]}
+  ; After '(' of (relName arg0 arg1 ...)
+  (let rAtom @highmir.Span (call @highmir.spReadAtom p))
+  (let rSl (slice u8) (call @highmir.spSpanSlice p rAtom))
+  (let aid u32 (load (addr g .DLAtomCount)))
+  (if (>= (convert.wrap aid) @highmir.MaxDLAtoms) (do (store (addr g .Full) true) (ret 0)))
+  (let z @highmir.DLAtom (zero))
+  (store (addr g .DLAtoms [aid]) z)
+  (let ap (ptr @highmir.DLAtom) (addr g .DLAtoms [aid]))
+  (store (addr ap .Negated) neg)
+  (let acnt u32
+    (loop [[k u32 0]]
+      (let nc u8 (call @highmir.spPeek p))
+      (if (= nc 41) (do (break k)))
+      (if (or (= nc 0) (>= k 4) (not (load (addr p .OK)))) (do (call @highmir.spFail p) (break k)))
+      (if (= nc 40)
+        (do
+          (let _ bool (call @highmir.spEat p 40))
+          (let opA @highmir.Span (call @highmir.spReadAtom p))
+          (let ek u8
+            (if (call @highmir.spAtomEq p opA (text "+")) (do (yield @highmir.DLExprAdd))
+              (do (if (call @highmir.spAtomEq p opA (text "max")) (do (yield @highmir.DLExprMax))
+                (do (if (call @highmir.spAtomEq p opA (text "min")) (do (yield @highmir.DLExprMin))
+                  (do (if (or (call @highmir.spAtomEq p opA (text "bit_or")) (call @highmir.spAtomEq p opA (text "or")))
+                    (do (yield @highmir.DLExprBitOr))
+                    (do (call @highmir.spFail p) (yield @highmir.DLExprAdd))))))))))
+          (let ta @highmir.FoundU64 (call @highmir.spParseDLTerm p voffs vlens vcnt))
+          (let tb @highmir.FoundU64 (call @highmir.spParseDLTerm p voffs vlens vcnt))
+          (let _ bool (call @highmir.spEat p 41))
+          (store (addr ap .ArgKind [k]) ek)
+          (store (addr ap .ArgA [k]) (field ta .Val))
+          (store (addr ap .ArgAConst [k]) (field ta .Ok))
+          (store (addr ap .ArgB [k]) (field tb .Val))
+          (store (addr ap .ArgBConst [k]) (field tb .Ok)))
+        (do
+          (let t @highmir.FoundU64 (call @highmir.spParseDLTerm p voffs vlens vcnt))
+          (store (addr ap .ArgKind [k]) (if (field t .Ok) (do (yield @highmir.DLExprConst)) (do (yield @highmir.DLExprVar))))
+          (store (addr ap .ArgA [k]) (field t .Val))
+          (store (addr ap .ArgAConst [k]) (field t .Ok))))
+      (next (add.wrap k 1))))
+  (let _ bool (call @highmir.spEat p 41))
+  (store (addr ap .ArgCount) acnt)
+  (let curCnt u32 (sub.wrap (load (addr g .DLRelCount)) rStart))
+  (let found @highmir.FoundU32 (call @highmir.spFindDLRel g rStart curCnt rSl))
+  (let rid u32
+    (if (field found .Ok)
+      (do (yield (field found .Val)))
+      (do
+        ; Implicit intermediate boolean relation
+        (let nrid u32 (load (addr g .DLRelCount)))
+        (if (< (convert.wrap nrid) @highmir.MaxDLRels) (do
+          (let rnPair @highmir.Pair (call @highmir.spInternName g rSl))
+          (let rz @highmir.DLRel (zero))
+          (store (addr g .DLRels [nrid]) rz)
+          (let rp (ptr @highmir.DLRel) (addr g .DLRels [nrid]))
+          (store (addr rp .ProgId) pid)
+          (store (addr rp .LocalId) curCnt)
+          (store (addr rp .NameOff) (field rnPair .A))
+          (store (addr rp .NameLen) (field rnPair .B))
+          (store (addr rp .KeyCount) acnt)
+          (loop [[ci u32 0]]
+            (if (>= ci acnt) (do (break)))
+            (store (addr rp .ColTypes [ci]) @highmir.TU64)
+            (next (add.wrap ci 1)))
+          (store (addr g .DLRelCount) (add.wrap nrid 1))))
+        (yield nrid))))
+  (store (addr ap .RelId) rid)
+  (store (addr g .DLAtomCount) (add.wrap aid 1))
+  (ret aid))
+
+(func @highmir.spParseDatalog {:params [[p (ptr @highmir.SParser)] [g (ptr @highmir.Graph)]] :effects [Alloc State]}
+  ; After "(datalog "
+  (let symAtom @highmir.Span (call @highmir.spReadAtom p))
+  (let symSl (slice u8) (call @highmir.spSpanSlice p symAtom))
+  (if (or (= (len symSl) 0) (!= (load (addr symSl [0])) 64)) (do (call @highmir.spFail p) (ret)))
+  (let progSl (slice u8) (slice symSl 1 (len symSl) (len symSl)))
+  (let pid u32 (load (addr g .DLProgCount)))
+  (if (>= (convert.wrap pid) @highmir.MaxDLProgs) (do (store (addr g .Full) true) (ret)))
+  (let pnPair @highmir.Pair (call @highmir.spInternName g progSl))
+  (let rStart u32 (load (addr g .DLRelCount)))
+  (let ruStart u32 (load (addr g .DLRuleCount)))
+
+  ; Parse header map {:inputs [...] :outputs [...] :budget {:max-tuples N}}
+  (if (not (call @highmir.spEat p 123)) (do (ret)))
+  (let maxTup u32
+    (loop [[mt u32 0]]
+      (let nc u8 (call @highmir.spPeek p))
+      (if (or (= nc 125) (= nc 0) (not (load (addr p .OK)))) (do (break mt)))
+      (let kw @highmir.Span (call @highmir.spReadAtom p))
+      (if (or (call @highmir.spAtomEq p kw (text ":inputs")) (call @highmir.spAtomEq p kw (text ":outputs"))) (do
+        (let isIn bool (call @highmir.spAtomEq p kw (text ":inputs")))
+        (if (not (call @highmir.spEat p 91)) (do (break mt)))
+        (loop [[k u32 0]]
+          (let rc u8 (call @highmir.spPeek p))
+          (if (or (= rc 93) (= rc 0) (not (load (addr p .OK)))) (do (break)))
+          (if (not (call @highmir.spEat p 40)) (do (break)))
+          (call @highmir.spParseDLRelSpec p g pid rStart isIn (not isIn))
+          (next (add.wrap k 1)))
+        (let _ bool (call @highmir.spEat p 93))
+        (next mt)))
+      (if (call @highmir.spAtomEq p kw (text ":budget")) (do
+        (if (not (call @highmir.spEat p 123)) (do (break mt)))
+        (let nmt u32
+          (loop [[cur u32 mt]]
+            (let bc u8 (call @highmir.spPeek p))
+            (if (or (= bc 125) (= bc 0) (not (load (addr p .OK)))) (do (break cur)))
+            (let bk @highmir.Span (call @highmir.spReadAtom p))
+            (if (call @highmir.spAtomEq p bk (text ":max-tuples")) (do
+              (let v u64 (call @highmir.spEvalConstU64 p 1))
+              (next (convert.wrap v))))
+            (call @highmir.spFail p)
+            (break cur)))
+        (let _ bool (call @highmir.spEat p 125))
+        (next nmt)))
+      (call @highmir.spFail p)
+      (break mt)))
+  (let _ bool (call @highmir.spEat p 125))
+
+  ; Parse (rule head body0 body1 ...) forms until ')'
+  (loop [[rc u32 0]]
+    (let nc u8 (call @highmir.spPeek p))
+    (if (or (= nc 41) (= nc 0) (not (load (addr p .OK)))) (do (break)))
+    (if (not (call @highmir.spEat p 40)) (do (break)))
+    (let rkw @highmir.Span (call @highmir.spReadAtom p))
+    (if (not (call @highmir.spAtomEq p rkw (text "rule"))) (do (call @highmir.spFail p) (break)))
+    (let voffs (slice usize) (new_slice 32 32))
+    (let vlens (slice usize) (new_slice 32 32))
+    (let vcnt (ptr u32) (new))
+    (if (not (call @highmir.spEat p 40)) (do (break)))
+    (let headId u32 (call @highmir.spParseDLAtom p g pid rStart false voffs vlens vcnt))
+    (let bStart u32 (load (addr g .DLAtomCount)))
+    (loop [[bk u32 0]]
+      (let bc u8 (call @highmir.spPeek p))
+      (if (or (= bc 41) (= bc 0) (not (load (addr p .OK)))) (do (break)))
+      (if (not (call @highmir.spEat p 40)) (do (break)))
+      (let saveP usize (load (addr p .Pos)))
+      (let saveL u32 (load (addr p .Line)))
+      (let firstA @highmir.Span (call @highmir.spReadAtom p))
+      (if (call @highmir.spAtomEq p firstA (text "not"))
+        (do
+          (if (not (call @highmir.spEat p 40)) (do (break)))
+          (let _ u32 (call @highmir.spParseDLAtom p g pid rStart true voffs vlens vcnt))
+          (let _ bool (call @highmir.spEat p 41)))
+        (do
+          (store (addr p .Pos) saveP)
+          (store (addr p .Line) saveL)
+          (let _ u32 (call @highmir.spParseDLAtom p g pid rStart false voffs vlens vcnt))))
+      (next (add.wrap bk 1)))
+    (let _ bool (call @highmir.spEat p 41))
+    (let bCnt u32 (sub.wrap (load (addr g .DLAtomCount)) bStart))
+    (let ruid u32 (load (addr g .DLRuleCount)))
+    (if (< (convert.wrap ruid) @highmir.MaxDLRules) (do
+      (store (addr g .DLRules [ruid]) (make pid headId bStart bCnt (load vcnt)))
+      (store (addr g .DLRuleCount) (add.wrap ruid 1))))
+    (next (add.wrap rc 1)))
+  (let _ bool (call @highmir.spEat p 41))
+
+  (let rCnt u32 (sub.wrap (load (addr g .DLRelCount)) rStart))
+  (let ruCnt u32 (sub.wrap (load (addr g .DLRuleCount)) ruStart))
+  (let emptySl (slice u8) (new_slice 0 0))
+  (let ptrU8Ty u32 (call @highmir.spMakePtrType g @highmir.TU8))
+
+  ; Register prog.init() -> (ptr u8)
+  (let initFn u32 (call @highmir.Graph.NewFunc g (call @highmir.spConcatName3 progSl (text ".init") emptySl)))
+  (call @highmir.Graph.SetResult g initFn ptrU8Ty)
+  (store (addr g .Funcs [initFn] .Effects) (bit_or @highmir.EffAlloc @highmir.EffState))
+  (store (addr g .Funcs [initFn] .Stated) true)
+  (store (addr g .Funcs [initFn] .DLKind) @highmir.DLFnInit)
+  (store (addr g .Funcs [initFn] .DLRef) pid)
+
+  ; Register prog.solve(st) -> u32
+  (let solveFn u32 (call @highmir.Graph.NewFunc g (call @highmir.spConcatName3 progSl (text ".solve") emptySl)))
+  (let _ u32 (call @highmir.Graph.AddParam g solveFn ptrU8Ty))
+  (call @highmir.Graph.SetResult g solveFn @highmir.TU32)
+  (store (addr g .Funcs [solveFn] .Effects) @highmir.EffState)
+  (store (addr g .Funcs [solveFn] .Stated) true)
+  (store (addr g .Funcs [solveFn] .DLKind) @highmir.DLFnSolve)
+  (store (addr g .Funcs [solveFn] .DLRef) pid)
+
+  ; Register per-relation functions: __ins_<r>, has_<r>, add_<r>, get_<r>, count_<r>
+  (loop [[i u32 0]]
+    (if (>= i rCnt) (do (break)))
+    (let rid u32 (add.wrap rStart i))
+    (let rp (ptr @highmir.DLRel) (addr g .DLRels [rid]))
+    (let no usize (convert.wrap (load (addr rp .NameOff))))
+    (let nl usize (convert.wrap (load (addr rp .NameLen))))
+    (let rSl (slice u8) (slice (addr g .Names) no (add.wrap no nl) (add.wrap no nl)))
+    (let kCnt u32 (load (addr rp .KeyCount)))
+    (let lat u8 (load (addr rp .Lattice)))
+    (let totCols u32 (if (!= lat @highmir.LatticeNone) (do (yield (add.wrap kCnt 1))) (do (yield kCnt))))
+    ; Internal insert helper: __ins_<r>(st, a0...) -> u32 (1 if changed, 0 otherwise)
+    (let insFn u32 (call @highmir.Graph.NewFunc g (call @highmir.spConcatName3 progSl (text ".__ins_") rSl)))
+    (let _ u32 (call @highmir.Graph.AddParam g insFn ptrU8Ty))
+    (loop [[c u32 0]]
+      (if (>= c totCols) (do (break)))
+      (let _ u32 (call @highmir.Graph.AddParam g insFn @highmir.TU64))
+      (next (add.wrap c 1)))
+    (call @highmir.Graph.SetResult g insFn @highmir.TU32)
+    (store (addr g .Funcs [insFn] .Effects) @highmir.EffState)
+    (store (addr g .Funcs [insFn] .Stated) true)
+    (store (addr g .Funcs [insFn] .DLKind) @highmir.DLFnIns)
+    (store (addr g .Funcs [insFn] .DLRef) rid)
+    (store (addr rp .InsFn) insFn)
+    ; has_<r>(st, k0...) -> bool
+    (let hasFn u32 (call @highmir.Graph.NewFunc g (call @highmir.spConcatName3 progSl (text ".has_") rSl)))
+    (let _ u32 (call @highmir.Graph.AddParam g hasFn ptrU8Ty))
+    (loop [[c u32 0]]
+      (if (>= c kCnt) (do (break)))
+      (let _ u32 (call @highmir.Graph.AddParam g hasFn (load (addr rp .ColTypes [c]))))
+      (next (add.wrap c 1)))
+    (call @highmir.Graph.SetResult g hasFn @highmir.TBool)
+    (store (addr g .Funcs [hasFn] .Effects) @highmir.EffState)
+    (store (addr g .Funcs [hasFn] .Stated) true)
+    (store (addr g .Funcs [hasFn] .DLKind) @highmir.DLFnHas)
+    (store (addr g .Funcs [hasFn] .DLRef) rid)
+    (store (addr rp .HasFn) hasFn)
+    ; add_<r>(st, a0...) -> void (for inputs)
+    (if (load (addr rp .IsInput)) (do
+      (let addFn u32 (call @highmir.Graph.NewFunc g (call @highmir.spConcatName3 progSl (text ".add_") rSl)))
+      (let _ u32 (call @highmir.Graph.AddParam g addFn ptrU8Ty))
+      (loop [[c u32 0]]
+        (if (>= c totCols) (do (break)))
+        (let _ u32 (call @highmir.Graph.AddParam g addFn (load (addr rp .ColTypes [c]))))
+        (next (add.wrap c 1)))
+      (store (addr g .Funcs [addFn] .Effects) @highmir.EffState)
+      (store (addr g .Funcs [addFn] .Stated) true)
+      (store (addr g .Funcs [addFn] .DLKind) @highmir.DLFnAdd)
+      (store (addr g .Funcs [addFn] .DLRef) rid)
+      (store (addr rp .AddFn) addFn)))
+    ; count_<r>(st) -> u32 and get_<r>(st, k0...) -> ValType (for outputs)
+    (if (load (addr rp .IsOutput)) (do
+      (let cntFn u32 (call @highmir.Graph.NewFunc g (call @highmir.spConcatName3 progSl (text ".count_") rSl)))
+      (let _ u32 (call @highmir.Graph.AddParam g cntFn ptrU8Ty))
+      (call @highmir.Graph.SetResult g cntFn @highmir.TU32)
+      (store (addr g .Funcs [cntFn] .Effects) @highmir.EffState)
+      (store (addr g .Funcs [cntFn] .Stated) true)
+      (store (addr g .Funcs [cntFn] .DLKind) @highmir.DLFnCount)
+      (store (addr g .Funcs [cntFn] .DLRef) rid)
+      (store (addr rp .CountFn) cntFn)
+      (if (!= lat @highmir.LatticeNone) (do
+        (let getFn u32 (call @highmir.Graph.NewFunc g (call @highmir.spConcatName3 progSl (text ".get_") rSl)))
+        (let _ u32 (call @highmir.Graph.AddParam g getFn ptrU8Ty))
+        (loop [[c u32 0]]
+          (if (>= c kCnt) (do (break)))
+          (let _ u32 (call @highmir.Graph.AddParam g getFn (load (addr rp .ColTypes [c]))))
+          (next (add.wrap c 1)))
+        (call @highmir.Graph.SetResult g getFn (load (addr rp .ValType)))
+        (store (addr g .Funcs [getFn] .Effects) @highmir.EffState)
+        (store (addr g .Funcs [getFn] .Stated) true)
+        (store (addr g .Funcs [getFn] .DLKind) @highmir.DLFnGet)
+        (store (addr g .Funcs [getFn] .DLRef) rid)
+        (store (addr rp .GetFn) getFn)))))
+    (next (add.wrap i 1)))
+
+  (store (addr g .DLProgs [pid]) (make (field pnPair .A) (field pnPair .B) rStart rCnt ruStart ruCnt maxTup 0 initFn solveFn))
+  (store (addr g .DLProgCount) (add.wrap pid 1))
+  (ret))
+
 ; ParseGraph parses a .fms source buffer into g (which is Reset first).
 ; Uses 2 passes: Pass 1 registers all consts, types, effects, and func headers;
 ; Pass 2 parses all function bodies (enabling forward and mutually recursive calls).
@@ -1930,14 +2327,19 @@
         (store (addr g .Effects [effId]) (make (field enPair .A) (field enPair .B) opStart opCnt))
         (store (addr g .EffectCount) (add.wrap effId 1))))
       (next (add.wrap step 1))))
+    (if (call @highmir.spAtomEq p tag (text "datalog")) (do
+      (call @highmir.spParseDatalog p g)
+      (next (add.wrap step 1))))
     ; Unknown top-level form
     (call @highmir.spFail p)
     (break))
 
-  ; Pass 2: parse all function bodies
+  ; Pass 2: parse all function bodies (skip synthesized Datalog functions)
   (let fcnt u32 (load (addr g .FuncCount)))
   (loop [[fn u32 0]]
     (if (or (>= fn fcnt) (not (load (addr p .OK)))) (do (break)))
+    (if (!= (load (addr g .Funcs [fn] .DLKind)) @highmir.DLFnNone) (do
+      (next (add.wrap fn 1))))
     (store (addr p .CurFunc) fn)
     (store (addr p .CurRegion) (call @highmir.Graph.Body g fn))
     (store (addr p .LocalCount) 0)

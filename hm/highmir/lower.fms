@@ -982,6 +982,420 @@
       (next (load (addr nd .Next)))))
   (ret term))
 
+; ---- Datalog (Pillar #4) lowering to flat bounded Low-MIR loops ----
+
+(func @highmir.lwDLEvalTerm {:params [[m (ptr @ir.Module)] [bid u32] [val u64] [isConst bool] [varSlots (slice u32)]] :ret u32 :effects [State]}
+  (if isConst (do
+    (ret (call @ir.Module.EmitConstInt m bid @ir.TyU64 (convert.wrap val)))))
+  (ret (call @highmir.lwEmitLoad m bid @ir.TyU64 (load (addr varSlots [(convert.wrap val)])) 0)))
+
+(func @highmir.lwDLRuleBody {:params [[st (ptr @highmir.LowerState)] [g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [fid u32] [stP u32] [pid u32] [ruId u32] [bodyIdx u32] [boundMask u64] [varSlots (slice u32)] [changedSlot u32] [curBlk u32] [contBlk u32]] :effects [Alloc State]}
+  (let pr (ptr @highmir.DLProg) (addr g .DLProgs [pid]))
+  (let rCnt u32 (load (addr pr .RelCount)))
+  (let cap u32 (load (addr pr .MaxTuples)))
+  (let ru (ptr @highmir.DLRule) (addr g .DLRules [ruId]))
+  (let bStart u32 (load (addr ru .BodyStart)))
+  (let bCnt u32 (load (addr ru .BodyCount)))
+
+  ; Base case: all positive atoms matched; check negated atoms, then evaluate head & insert!
+  (if (>= bodyIdx bCnt) (do
+    (let blkAfterNeg u32
+      (loop [[bi u32 0] [cb u32 curBlk]]
+        (if (>= bi bCnt) (do (break cb)))
+        (let ba (ptr @highmir.DLAtom) (addr g .DLAtoms [(add.wrap bStart bi)]))
+        (if (not (load (addr ba .Negated))) (do (next (add.wrap bi 1) cb)))
+        (let brel (ptr @highmir.DLRel) (addr g .DLRels [(load (addr ba .RelId))]))
+        (let kCnt u32 (load (addr brel .KeyCount)))
+        (let np usize (add.wrap 1 (convert.wrap kCnt)))
+        (let cargs (slice u32) (new_slice np np))
+        (store (addr cargs [0]) stP)
+        (loop [[c u32 0]]
+          (if (>= c kCnt) (do (break)))
+          (let tv u32 (call @highmir.lwDLEvalTerm m cb (load (addr ba .ArgA [c])) (load (addr ba .ArgAConst [c])) varSlots))
+          (let colLow u32 (call @highmir.lwType g (load (addr brel .ColTypes [c]))))
+          (let argV u32
+            (if (!= colLow @ir.TyU64)
+              (do
+                (let cv u32 (call @ir.Module.NewVal m colLow))
+                (let _ u32 (call @ir.Module.Emit m cb (make @ir.OpCast @ir.CastTrunc 0 cv colLow tv 0 0 0 0)))
+                (yield cv))
+              (do (yield tv))))
+          (store (addr cargs [(add.wrap 1 (convert.wrap c))]) argV)
+          (next (add.wrap c 1)))
+        (let hasF u32 (load (addr st .FuncMap [(load (addr brel .HasFn))])))
+        (let hv u32 (call @ir.Module.EmitCall m cb hasF cargs @ir.TyBool))
+        (let bPass u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+        (let _ u32 (call @ir.Module.Emit m cb (make @ir.OpCondBr 0 0 0 0 hv contBlk bPass 0 0)))
+        (next (add.wrap bi 1) bPass)))
+    ; Evaluate head atom arguments and call __ins_<headRel>
+    (let ha (ptr @highmir.DLAtom) (addr g .DLAtoms [(load (addr ru .HeadAtom))]))
+    (let hrel (ptr @highmir.DLRel) (addr g .DLRels [(load (addr ha .RelId))]))
+    (let hac u32 (load (addr ha .ArgCount)))
+    (let hnp usize (add.wrap 1 (convert.wrap hac)))
+    (let hargs (slice u32) (new_slice hnp hnp))
+    (store (addr hargs [0]) stP)
+    (let endBlk u32
+      (loop [[c u32 0] [cb u32 blkAfterNeg]]
+        (if (>= c hac) (do (break cb)))
+        (let ek u8 (load (addr ha .ArgKind [c])))
+        (let va u32 (call @highmir.lwDLEvalTerm m cb (load (addr ha .ArgA [c])) (load (addr ha .ArgAConst [c])) varSlots))
+        (if (or (= ek @highmir.DLExprVar) (= ek @highmir.DLExprConst)) (do
+          (store (addr hargs [(add.wrap 1 (convert.wrap c))]) va)
+          (next (add.wrap c 1) cb)))
+        (let vb u32 (call @highmir.lwDLEvalTerm m cb (load (addr ha .ArgB [c])) (load (addr ha .ArgBConst [c])) varSlots))
+        (if (= ek @highmir.DLExprAdd) (do
+          (let sv u32 (call @ir.Module.EmitBin m cb @ir.BinAdd @ir.TyU64 va vb))
+          (store (addr hargs [(add.wrap 1 (convert.wrap c))]) sv)
+          (next (add.wrap c 1) cb)))
+        (if (= ek @highmir.DLExprBitOr) (do
+          (let ov u32 (call @ir.Module.EmitBin m cb @ir.BinOr @ir.TyU64 va vb))
+          (store (addr hargs [(add.wrap 1 (convert.wrap c))]) ov)
+          (next (add.wrap c 1) cb)))
+        ; DLExprMax / DLExprMin via branch + slot
+        (let mSlot u32 (call @highmir.lwAllocSlot m cb @ir.TyU64))
+        (let cmpOp u8 (if (= ek @highmir.DLExprMax) (do (yield @ir.CmpUGt)) (do (yield @ir.CmpULt))))
+        (let cc u32 (call @ir.Module.EmitCmp m cb cmpOp va vb))
+        (let bA u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+        (let bB u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+        (let bM u32 (call @ir.Module.AddBlock m fid @ir.HintIfMerge))
+        (let _ u32 (call @ir.Module.Emit m cb (make @ir.OpCondBr 0 0 0 0 cc bA bB 0 0)))
+        (call @highmir.lwEmitStore m bA @ir.TyU64 mSlot va 0)
+        (call @highmir.lwEmitBr m bA bM)
+        (call @highmir.lwEmitStore m bB @ir.TyU64 mSlot vb 0)
+        (call @highmir.lwEmitBr m bB bM)
+        (let mv u32 (call @highmir.lwEmitLoad m bM @ir.TyU64 mSlot 0))
+        (store (addr hargs [(add.wrap 1 (convert.wrap c))]) mv)
+        (next (add.wrap c 1) bM)))
+    (let insF u32 (load (addr st .FuncMap [(load (addr hrel .InsFn))])))
+    (let chRes u32 (call @ir.Module.EmitCall m endBlk insF hargs @ir.TyU32))
+    (let oldCh u32 (call @highmir.lwEmitLoad m endBlk @ir.TyU32 changedSlot 0))
+    (let newCh u32 (call @ir.Module.EmitBin m endBlk @ir.BinOr @ir.TyU32 oldCh chRes))
+    (call @highmir.lwEmitStore m endBlk @ir.TyU32 changedSlot newCh 0)
+    (call @highmir.lwEmitBr m endBlk contBlk)
+    (ret)))
+
+  ; Skip negated atoms during positive loop nesting (handled in base case)
+  (let ba (ptr @highmir.DLAtom) (addr g .DLAtoms [(add.wrap bStart bodyIdx)]))
+  (if (load (addr ba .Negated)) (do
+    (call @highmir.lwDLRuleBody st g m fid stP pid ruId (add.wrap bodyIdx 1) boundMask varSlots changedSlot curBlk contBlk)
+    (ret)))
+
+  ; Positive body atom: iterate over tuples of brel
+  (let brel (ptr @highmir.DLRel) (addr g .DLRels [(load (addr ba .RelId))]))
+  (let lid u32 (load (addr brel .LocalId)))
+  (let tupOff u32 (add.wrap (mul.wrap rCnt 8) (mul.wrap lid (mul.wrap cap 32))))
+  (let tSlot u32 (call @highmir.lwAllocSlot m curBlk @ir.TyU64))
+  (let z0 u32 (call @ir.Module.EmitConstInt m curBlk @ir.TyU64 0))
+  (call @highmir.lwEmitStore m curBlk @ir.TyU64 tSlot z0 0)
+  (let cntV u32 (call @highmir.lwEmitLoad m curBlk @ir.TyU64 stP (mul.wrap lid 8)))
+  (let baseP u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+  (let _ u32 (call @ir.Module.Emit m curBlk (make @ir.OpFieldAddr 0 0 baseP @ir.TyRawPtr stP tupOff 0 0 0)))
+  (let bLoop u32 (call @ir.Module.AddBlock m fid @ir.HintLoopHeader))
+  (let bMatch u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+  (let bStep u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+  (call @highmir.lwEmitBr m curBlk bLoop)
+  (let tv u32 (call @highmir.lwEmitLoad m bLoop @ir.TyU64 tSlot 0))
+  (let cLt u32 (call @ir.Module.EmitCmp m bLoop @ir.CmpULt tv cntV))
+  (let _ u32 (call @ir.Module.Emit m bLoop (make @ir.OpCondBr 0 0 0 0 cLt bMatch contBlk 0 0)))
+  (let rowP u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+  (let _ u32 (call @ir.Module.Emit m bMatch (make @ir.OpIndexAddr 0 0 rowP @ir.TyRawPtr baseP tv 32 0 0)))
+
+  ; Match/bind each column of positive atom ba
+  (let ac u32 (load (addr ba .ArgCount)))
+  (let matchRes @highmir.EffMaskPair
+    (loop [[c u32 0] [cb u32 bMatch] [bm u64 boundMask]]
+      (if (>= c ac) (do (break (make cb bm))))
+      (let colV u32 (call @highmir.lwEmitLoad m cb @ir.TyU64 rowP (mul.wrap c 8)))
+      (if (load (addr ba .ArgAConst [c]))
+        (do
+          (let wantC u32 (call @ir.Module.EmitConstInt m cb @ir.TyU64 (convert.wrap (load (addr ba .ArgA [c])))))
+          (let eqC u32 (call @ir.Module.EmitCmp m cb @ir.CmpEq colV wantC))
+          (let bOk u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+          (let _ u32 (call @ir.Module.Emit m cb (make @ir.OpCondBr 0 0 0 0 eqC bOk bStep 0 0)))
+          (next (add.wrap c 1) bOk bm))
+        (do
+          (let vi u32 (convert.wrap (load (addr ba .ArgA [c]))))
+          (let vbit u64 (shl (const 1) vi))
+          (if (!= (bit_and bm vbit) 0)
+            (do
+              (let curV u32 (call @highmir.lwEmitLoad m cb @ir.TyU64 (load (addr varSlots [(convert.wrap vi)])) 0))
+              (let eqV u32 (call @ir.Module.EmitCmp m cb @ir.CmpEq colV curV))
+              (let bOk u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+              (let _ u32 (call @ir.Module.Emit m cb (make @ir.OpCondBr 0 0 0 0 eqV bOk bStep 0 0)))
+              (next (add.wrap c 1) bOk bm))
+            (do
+              (call @highmir.lwEmitStore m cb @ir.TyU64 (load (addr varSlots [(convert.wrap vi)])) colV 0)
+              (next (add.wrap c 1) cb (bit_or bm vbit))))))))
+  (call @highmir.lwDLRuleBody st g m fid stP pid ruId (add.wrap bodyIdx 1) (field matchRes .User) varSlots changedSlot (field matchRes .Core) bStep)
+  ; bStep: t = t + 1; br bLoop
+  (let tNow u32 (call @highmir.lwEmitLoad m bStep @ir.TyU64 tSlot 0))
+  (let one u32 (call @ir.Module.EmitConstInt m bStep @ir.TyU64 1))
+  (let tNxt u32 (call @ir.Module.EmitBin m bStep @ir.BinAdd @ir.TyU64 tNow one))
+  (call @highmir.lwEmitStore m bStep @ir.TyU64 tSlot tNxt 0)
+  (call @highmir.lwEmitBr m bStep bLoop)
+  (ret))
+
+(func @highmir.lwDLFunc {:params [[st (ptr @highmir.LowerState)] [g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [f u32] [fid u32]] :effects [Alloc State]}
+  (let fn (ptr @highmir.Func) (addr g .Funcs [f]))
+  (let kind u8 (load (addr fn .DLKind)))
+  (let ref u32 (load (addr fn .DLRef)))
+  (let b0 u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+
+  ; DLFnInit: allocate zeroed state buffer for DLProg ref
+  (if (= kind @highmir.DLFnInit) (do
+    (let pr (ptr @highmir.DLProg) (addr g .DLProgs [ref]))
+    (let rCnt u32 (load (addr pr .RelCount)))
+    (let cap u32 (load (addr pr .MaxTuples)))
+    (let tot u32 (add.wrap (mul.wrap rCnt 8) (mul.wrap rCnt (mul.wrap cap 32))))
+    (let p u32 (call @highmir.lwAllocBytes m b0 tot true))
+    (call @ir.Module.EmitRet m b0 p)
+    (ret)))
+
+  ; DLFnCount: return count of DLRel ref as u32
+  (if (= kind @highmir.DLFnCount) (do
+    (let rel (ptr @highmir.DLRel) (addr g .DLRels [ref]))
+    (let lid u32 (load (addr rel .LocalId)))
+    (let stP u32 (call @ir.Module.FuncParamVal m fid 0))
+    (let c64 u32 (call @highmir.lwEmitLoad m b0 @ir.TyU64 stP (mul.wrap lid 8)))
+    (let c32 u32 (call @ir.Module.NewVal m @ir.TyU32))
+    (let _ u32 (call @ir.Module.Emit m b0 (make @ir.OpCast @ir.CastTrunc 0 c32 @ir.TyU32 c64 0 0 0 0)))
+    (call @ir.Module.EmitRet m b0 c32)
+    (ret)))
+
+  ; DLFnAdd: zero-extend args to u64 and forward to __ins_<rel>
+  (if (= kind @highmir.DLFnAdd) (do
+    (let rel (ptr @highmir.DLRel) (addr g .DLRels [ref]))
+    (let kCnt u32 (load (addr rel .KeyCount)))
+    (let lat u8 (load (addr rel .Lattice)))
+    (let totCols u32 (if (!= lat @highmir.LatticeNone) (do (yield (add.wrap kCnt 1))) (do (yield kCnt))))
+    (let np usize (add.wrap 1 (convert.wrap totCols)))
+    (let cargs (slice u32) (new_slice np np))
+    (store (addr cargs [0]) (call @ir.Module.FuncParamVal m fid 0))
+    (loop [[c u32 0]]
+      (if (>= c totCols) (do (break)))
+      (let pv u32 (call @ir.Module.FuncParamVal m fid (add.wrap 1 c)))
+      (let colLow u32 (call @highmir.lwType g (load (addr rel .ColTypes [c]))))
+      (let v64 u32
+        (if (!= colLow @ir.TyU64)
+          (do
+            (let z u32 (call @ir.Module.NewVal m @ir.TyU64))
+            (let _ u32 (call @ir.Module.Emit m b0 (make @ir.OpCast @ir.CastZExt 0 z @ir.TyU64 pv 0 0 0 0)))
+            (yield z))
+          (do (yield pv))))
+      (store (addr cargs [(add.wrap 1 (convert.wrap c))]) v64)
+      (next (add.wrap c 1)))
+    (let insF u32 (load (addr st .FuncMap [(load (addr rel .InsFn))])))
+    (let _ u32 (call @ir.Module.EmitCall m b0 insF cargs @ir.TyU32))
+    (let _ u32 (call @ir.Module.Emit m b0 (make @ir.OpReturn 0 0 0 0 0 0 0 0 0)))
+    (ret)))
+
+  ; DLFnHas / DLFnGet: scan tuples of DLRel ref matching keys 0..kCnt-1
+  (if (or (= kind @highmir.DLFnHas) (= kind @highmir.DLFnGet)) (do
+    (let rel (ptr @highmir.DLRel) (addr g .DLRels [ref]))
+    (let pr (ptr @highmir.DLProg) (addr g .DLProgs [(load (addr rel .ProgId))]))
+    (let rCnt u32 (load (addr pr .RelCount)))
+    (let cap u32 (load (addr pr .MaxTuples)))
+    (let lid u32 (load (addr rel .LocalId)))
+    (let kCnt u32 (load (addr rel .KeyCount)))
+    (let tupOff u32 (add.wrap (mul.wrap rCnt 8) (mul.wrap lid (mul.wrap cap 32))))
+    (let stP u32 (call @ir.Module.FuncParamVal m fid 0))
+    (let cntV u32 (call @highmir.lwEmitLoad m b0 @ir.TyU64 stP (mul.wrap lid 8)))
+    (let baseP u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+    (let _ u32 (call @ir.Module.Emit m b0 (make @ir.OpFieldAddr 0 0 baseP @ir.TyRawPtr stP tupOff 0 0 0)))
+    (let iSlot u32 (call @highmir.lwAllocSlot m b0 @ir.TyU64))
+    (let z0 u32 (call @ir.Module.EmitConstInt m b0 @ir.TyU64 0))
+    (call @highmir.lwEmitStore m b0 @ir.TyU64 iSlot z0 0)
+    (let bHdr u32 (call @ir.Module.AddBlock m fid @ir.HintLoopHeader))
+    (let bChk u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+    (let bNxt u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+    (let bMiss u32 (call @ir.Module.AddBlock m fid @ir.HintLoopExit))
+    (call @highmir.lwEmitBr m b0 bHdr)
+    (let iv u32 (call @highmir.lwEmitLoad m bHdr @ir.TyU64 iSlot 0))
+    (let cLt u32 (call @ir.Module.EmitCmp m bHdr @ir.CmpULt iv cntV))
+    (let _ u32 (call @ir.Module.Emit m bHdr (make @ir.OpCondBr 0 0 0 0 cLt bChk bMiss 0 0)))
+    (let rowP u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+    (let _ u32 (call @ir.Module.Emit m bChk (make @ir.OpIndexAddr 0 0 rowP @ir.TyRawPtr baseP iv 32 0 0)))
+    (let bHit u32
+      (loop [[c u32 0] [cb u32 bChk]]
+        (if (>= c kCnt) (do (break cb)))
+        (let colV u32 (call @highmir.lwEmitLoad m cb @ir.TyU64 rowP (mul.wrap c 8)))
+        (let pv u32 (call @ir.Module.FuncParamVal m fid (add.wrap 1 c)))
+        (let colLow u32 (call @highmir.lwType g (load (addr rel .ColTypes [c]))))
+        (let pv64 u32
+          (if (!= colLow @ir.TyU64)
+            (do
+              (let z u32 (call @ir.Module.NewVal m @ir.TyU64))
+              (let _ u32 (call @ir.Module.Emit m cb (make @ir.OpCast @ir.CastZExt 0 z @ir.TyU64 pv 0 0 0 0)))
+              (yield z))
+            (do (yield pv))))
+        (let eqK u32 (call @ir.Module.EmitCmp m cb @ir.CmpEq colV pv64))
+        (let bOk u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+        (let _ u32 (call @ir.Module.Emit m cb (make @ir.OpCondBr 0 0 0 0 eqK bOk bNxt 0 0)))
+        (next (add.wrap c 1) bOk)))
+    (if (= kind @highmir.DLFnHas)
+      (do
+        (let t1 u32 (call @ir.Module.EmitConstInt m bHit @ir.TyBool 1))
+        (call @ir.Module.EmitRet m bHit t1)
+        (let f0 u32 (call @ir.Module.EmitConstInt m bMiss @ir.TyBool 0))
+        (call @ir.Module.EmitRet m bMiss f0))
+      (do
+        (let v64 u32 (call @highmir.lwEmitLoad m bHit @ir.TyU64 rowP (mul.wrap kCnt 8)))
+        (let rLow u32 (call @highmir.lwType g (load (addr rel .ValType))))
+        (let rv u32
+          (if (!= rLow @ir.TyU64)
+            (do
+              (let tr u32 (call @ir.Module.NewVal m rLow))
+              (let _ u32 (call @ir.Module.Emit m bHit (make @ir.OpCast @ir.CastTrunc 0 tr rLow v64 0 0 0 0)))
+              (yield tr))
+            (do (yield v64))))
+        (call @ir.Module.EmitRet m bHit rv)
+        (let zv u32 (call @ir.Module.EmitConstInt m bMiss rLow 0))
+        (call @ir.Module.EmitRet m bMiss zv)))
+    (let iNow u32 (call @highmir.lwEmitLoad m bNxt @ir.TyU64 iSlot 0))
+    (let one u32 (call @ir.Module.EmitConstInt m bNxt @ir.TyU64 1))
+    (let iNxt u32 (call @ir.Module.EmitBin m bNxt @ir.BinAdd @ir.TyU64 iNow one))
+    (call @highmir.lwEmitStore m bNxt @ir.TyU64 iSlot iNxt 0)
+    (call @highmir.lwEmitBr m bNxt bHdr)
+    (ret)))
+
+  ; DLFnIns: insert or lub-merge into DLRel ref, returning 1 if changed else 0
+  (if (= kind @highmir.DLFnIns) (do
+    (let rel (ptr @highmir.DLRel) (addr g .DLRels [ref]))
+    (let pr (ptr @highmir.DLProg) (addr g .DLProgs [(load (addr rel .ProgId))]))
+    (let rCnt u32 (load (addr pr .RelCount)))
+    (let cap u32 (load (addr pr .MaxTuples)))
+    (let lid u32 (load (addr rel .LocalId)))
+    (let kCnt u32 (load (addr rel .KeyCount)))
+    (let lat u8 (load (addr rel .Lattice)))
+    (let totCols u32 (if (!= lat @highmir.LatticeNone) (do (yield (add.wrap kCnt 1))) (do (yield kCnt))))
+    (let tupOff u32 (add.wrap (mul.wrap rCnt 8) (mul.wrap lid (mul.wrap cap 32))))
+    (let stP u32 (call @ir.Module.FuncParamVal m fid 0))
+    (let cntV u32 (call @highmir.lwEmitLoad m b0 @ir.TyU64 stP (mul.wrap lid 8)))
+    (let baseP u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+    (let _ u32 (call @ir.Module.Emit m b0 (make @ir.OpFieldAddr 0 0 baseP @ir.TyRawPtr stP tupOff 0 0 0)))
+    (let iSlot u32 (call @highmir.lwAllocSlot m b0 @ir.TyU64))
+    (let z0 u32 (call @ir.Module.EmitConstInt m b0 @ir.TyU64 0))
+    (call @highmir.lwEmitStore m b0 @ir.TyU64 iSlot z0 0)
+    (let bHdr u32 (call @ir.Module.AddBlock m fid @ir.HintLoopHeader))
+    (let bChk u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+    (let bNxt u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+    (let bInsert u32 (call @ir.Module.AddBlock m fid @ir.HintLoopExit))
+    (call @highmir.lwEmitBr m b0 bHdr)
+    (let iv u32 (call @highmir.lwEmitLoad m bHdr @ir.TyU64 iSlot 0))
+    (let cLt u32 (call @ir.Module.EmitCmp m bHdr @ir.CmpULt iv cntV))
+    (let _ u32 (call @ir.Module.Emit m bHdr (make @ir.OpCondBr 0 0 0 0 cLt bChk bInsert 0 0)))
+    (let rowP u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+    (let _ u32 (call @ir.Module.Emit m bChk (make @ir.OpIndexAddr 0 0 rowP @ir.TyRawPtr baseP iv 32 0 0)))
+    (let bHit u32
+      (loop [[c u32 0] [cb u32 bChk]]
+        (if (>= c kCnt) (do (break cb)))
+        (let colV u32 (call @highmir.lwEmitLoad m cb @ir.TyU64 rowP (mul.wrap c 8)))
+        (let pv u32 (call @ir.Module.FuncParamVal m fid (add.wrap 1 c)))
+        (let eqK u32 (call @ir.Module.EmitCmp m cb @ir.CmpEq colV pv))
+        (let bOk u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+        (let _ u32 (call @ir.Module.Emit m cb (make @ir.OpCondBr 0 0 0 0 eqK bOk bNxt 0 0)))
+        (next (add.wrap c 1) bOk)))
+    ; On key hit: boolean -> ret 0; lattice -> lub merge!
+    (if (= lat @highmir.LatticeNone)
+      (do
+        (let r0 u32 (call @ir.Module.EmitConstInt m bHit @ir.TyU32 0))
+        (call @ir.Module.EmitRet m bHit r0))
+      (do
+        (let oldV u32 (call @highmir.lwEmitLoad m bHit @ir.TyU64 rowP (mul.wrap kCnt 8)))
+        (let newV u32 (call @ir.Module.FuncParamVal m fid (add.wrap 1 kCnt)))
+        (let bUpd u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+        (let bNoCh u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+        (if (= lat @highmir.LatticeOr)
+          (do
+            (let mrg u32 (call @ir.Module.EmitBin m bHit @ir.BinOr @ir.TyU64 oldV newV))
+            (let chg u32 (call @ir.Module.EmitCmp m bHit @ir.CmpNe mrg oldV))
+            (let _ u32 (call @ir.Module.Emit m bHit (make @ir.OpCondBr 0 0 0 0 chg bUpd bNoCh 0 0)))
+            (call @highmir.lwEmitStore m bUpd @ir.TyU64 rowP mrg (mul.wrap kCnt 8)))
+          (do
+            (let cmpOp u8 (if (= lat @highmir.LatticeMin) (do (yield @ir.CmpULt)) (do (yield @ir.CmpUGt))))
+            (let better u32 (call @ir.Module.EmitCmp m bHit cmpOp newV oldV))
+            (let _ u32 (call @ir.Module.Emit m bHit (make @ir.OpCondBr 0 0 0 0 better bUpd bNoCh 0 0)))
+            (call @highmir.lwEmitStore m bUpd @ir.TyU64 rowP newV (mul.wrap kCnt 8))))
+        (let r1 u32 (call @ir.Module.EmitConstInt m bUpd @ir.TyU32 1))
+        (call @ir.Module.EmitRet m bUpd r1)
+        (let r0 u32 (call @ir.Module.EmitConstInt m bNoCh @ir.TyU32 0))
+        (call @ir.Module.EmitRet m bNoCh r0)))
+    ; bNxt: i = i + 1; br bHdr
+    (let iNow u32 (call @highmir.lwEmitLoad m bNxt @ir.TyU64 iSlot 0))
+    (let one u32 (call @ir.Module.EmitConstInt m bNxt @ir.TyU64 1))
+    (let iNxt u32 (call @ir.Module.EmitBin m bNxt @ir.BinAdd @ir.TyU64 iNow one))
+    (call @highmir.lwEmitStore m bNxt @ir.TyU64 iSlot iNxt 0)
+    (call @highmir.lwEmitBr m bNxt bHdr)
+    ; bInsert: check budget cnt < cap, append tuple, increment count, ret 1
+    (let capV u32 (call @ir.Module.EmitConstInt m bInsert @ir.TyU64 (convert.wrap cap)))
+    (let hasRoom u32 (call @ir.Module.EmitCmp m bInsert @ir.CmpULt cntV capV))
+    (let bApp u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+    (let bFull u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+    (let _ u32 (call @ir.Module.Emit m bInsert (make @ir.OpCondBr 0 0 0 0 hasRoom bApp bFull 0 0)))
+    (let dstP u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+    (let _ u32 (call @ir.Module.Emit m bApp (make @ir.OpIndexAddr 0 0 dstP @ir.TyRawPtr baseP cntV 32 0 0)))
+    (loop [[c u32 0]]
+      (if (>= c totCols) (do (break)))
+      (call @highmir.lwEmitStore m bApp @ir.TyU64 dstP (call @ir.Module.FuncParamVal m fid (add.wrap 1 c)) (mul.wrap c 8))
+      (next (add.wrap c 1)))
+    (let one2 u32 (call @ir.Module.EmitConstInt m bApp @ir.TyU64 1))
+    (let newCnt u32 (call @ir.Module.EmitBin m bApp @ir.BinAdd @ir.TyU64 cntV one2))
+    (call @highmir.lwEmitStore m bApp @ir.TyU64 stP newCnt (mul.wrap lid 8))
+    (let a1 u32 (call @ir.Module.EmitConstInt m bApp @ir.TyU32 1))
+    (call @ir.Module.EmitRet m bApp a1)
+    (let a0 u32 (call @ir.Module.EmitConstInt m bFull @ir.TyU32 0))
+    (call @ir.Module.EmitRet m bFull a0)
+    (ret)))
+
+  ; DLFnSolve: stratified fixed-point evaluation for DLProg ref
+  (if (= kind @highmir.DLFnSolve) (do
+    (let pr (ptr @highmir.DLProg) (addr g .DLProgs [ref]))
+    (let ruStart u32 (load (addr pr .RuleStart)))
+    (let ruCnt u32 (load (addr pr .RuleCount)))
+    (let maxS u32 (load (addr pr .MaxStratum)))
+    (let stP u32 (call @ir.Module.FuncParamVal m fid 0))
+    (let varSlots (slice u32) (new_slice 32 32))
+    (loop [[vi usize 0]]
+      (if (>= vi 32) (do (break)))
+      (store (addr varSlots [vi]) (call @highmir.lwAllocSlot m b0 @ir.TyU64))
+      (next (add.wrap vi 1)))
+    (let changedSlot u32 (call @highmir.lwAllocSlot m b0 @ir.TyU32))
+    (let iterSlot u32 (call @highmir.lwAllocSlot m b0 @ir.TyU32))
+    (let z32 u32 (call @ir.Module.EmitConstInt m b0 @ir.TyU32 0))
+    (call @highmir.lwEmitStore m b0 @ir.TyU32 iterSlot z32 0)
+    (let endBlk u32
+      (loop [[s u32 0] [cb u32 b0]]
+        (if (> s maxS) (do (break cb)))
+        (let bSHdr u32 (call @ir.Module.AddBlock m fid @ir.HintLoopHeader))
+        (let bSExit u32 (call @ir.Module.AddBlock m fid @ir.HintLoopExit))
+        (call @highmir.lwEmitBr m cb bSHdr)
+        (let cz u32 (call @ir.Module.EmitConstInt m bSHdr @ir.TyU32 0))
+        (call @highmir.lwEmitStore m bSHdr @ir.TyU32 changedSlot cz 0)
+        (let afterRules u32
+          (loop [[ri u32 0] [rb u32 bSHdr]]
+            (if (>= ri ruCnt) (do (break rb)))
+            (let ruid u32 (add.wrap ruStart ri))
+            (let hRid u32 (load (addr g .DLAtoms [(load (addr g .DLRules [ruid] .HeadAtom))] .RelId)))
+            (if (!= (load (addr g .DLRels [hRid] .Stratum)) s) (do (next (add.wrap ri 1) rb)))
+            (let bAfterRule u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+            (call @highmir.lwDLRuleBody st g m fid stP ref ruid 0 0 varSlots changedSlot rb bAfterRule)
+            (next (add.wrap ri 1) bAfterRule)))
+        (let itNow u32 (call @highmir.lwEmitLoad m afterRules @ir.TyU32 iterSlot 0))
+        (let one32 u32 (call @ir.Module.EmitConstInt m afterRules @ir.TyU32 1))
+        (let itNxt u32 (call @ir.Module.EmitBin m afterRules @ir.BinAdd @ir.TyU32 itNow one32))
+        (call @highmir.lwEmitStore m afterRules @ir.TyU32 iterSlot itNxt 0)
+        (let chV u32 (call @highmir.lwEmitLoad m afterRules @ir.TyU32 changedSlot 0))
+        (let zChk u32 (call @ir.Module.EmitConstInt m afterRules @ir.TyU32 0))
+        (let keepGoing u32 (call @ir.Module.EmitCmp m afterRules @ir.CmpNe chV zChk))
+        (let _ u32 (call @ir.Module.Emit m afterRules (make @ir.OpCondBr 0 0 0 0 keepGoing bSHdr bSExit 0 0)))
+        (next (add.wrap s 1) bSExit)))
+    (let resIt u32 (call @highmir.lwEmitLoad m endBlk @ir.TyU32 iterSlot 0))
+    (call @ir.Module.EmitRet m endBlk resIt)
+    (ret)))
+
+  (let _ u32 (call @ir.Module.Emit m b0 (make @ir.OpReturn 0 0 0 0 0 0 0 0 0)))
+  (ret))
+
 ; Lower validates g and lowers all functions to Low-MIR ir.Module m (Linux x64).
 (func @highmir.Lower {:params [[g (ptr @highmir.Graph)] [m (ptr @ir.Module)]] :ret bool :effects [Alloc State]}
   (let chk (ptr @highmir.Check) (new))
@@ -1067,11 +1481,14 @@
       (store (addr st .HandlerFuncMap [ci]) hfid)))
     (next (add.wrap ci 1)))
 
-  ; Pass 2: lower each function body
+  ; Pass 2: lower each function body (dispatch synthesized Datalog functions to lwDLFunc)
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
     (let fn (ptr @highmir.Func) (addr g .Funcs [f]))
     (let fid u32 (load (addr st .FuncMap [f])))
+    (if (!= (load (addr fn .DLKind)) @highmir.DLFnNone) (do
+      (call @highmir.lwDLFunc st g m f fid)
+      (next (add.wrap f 1))))
     (let b0 u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
     (let pcnt u32 (load (addr fn .ParamCount)))
     (loop [[i u32 0]]

@@ -443,6 +443,84 @@
   (call @highmir.chkCloseTo c mark)
   (ret endKind))
 
+; Validate all (datalog ...) programs: mandatory finite budget, arities, and stratification.
+(func @highmir.chkDatalog {:params [[c (ptr @highmir.Check)] [g (ptr @highmir.Graph)]] :effects [State]}
+  (let pcnt u32 (load (addr g .DLProgCount)))
+  (loop [[pid u32 0]]
+    (if (>= pid pcnt) (do (break)))
+    (let pr (ptr @highmir.DLProg) (addr g .DLProgs [pid]))
+    (if (= (load (addr pr .MaxTuples)) 0) (do
+      (call @highmir.chkFail c @highmir.ERule 0 0 0)))
+    (let rStart u32 (load (addr pr .RelStart)))
+    (let rCnt u32 (load (addr pr .RelCount)))
+    (let ruStart u32 (load (addr pr .RuleStart)))
+    (let ruCnt u32 (load (addr pr .RuleCount)))
+    ; Check arities for all rules
+    (loop [[ri u32 0]]
+      (if (>= ri ruCnt) (do (break)))
+      (let ru (ptr @highmir.DLRule) (addr g .DLRules [(add.wrap ruStart ri)]))
+      (let ha (ptr @highmir.DLAtom) (addr g .DLAtoms [(load (addr ru .HeadAtom))]))
+      (let hrel (ptr @highmir.DLRel) (addr g .DLRels [(load (addr ha .RelId))]))
+      (let hTot u32 (add.wrap (load (addr hrel .KeyCount)) (if (!= (load (addr hrel .Lattice)) @highmir.LatticeNone) (do (yield 1)) (do (yield 0)))))
+      (if (or (load (addr ha .Negated)) (!= (load (addr ha .ArgCount)) hTot)) (do
+        (call @highmir.chkFail c @highmir.ERule 0 0 0)))
+      (let bStart u32 (load (addr ru .BodyStart)))
+      (let bCnt u32 (load (addr ru .BodyCount)))
+      (loop [[bi u32 0]]
+        (if (>= bi bCnt) (do (break)))
+        (let ba (ptr @highmir.DLAtom) (addr g .DLAtoms [(add.wrap bStart bi)]))
+        (let brel (ptr @highmir.DLRel) (addr g .DLRels [(load (addr ba .RelId))]))
+        (let bKey u32 (load (addr brel .KeyCount)))
+        (let bTot u32 (add.wrap bKey (if (!= (load (addr brel .Lattice)) @highmir.LatticeNone) (do (yield 1)) (do (yield 0)))))
+        (let bAc u32 (load (addr ba .ArgCount)))
+        (if (load (addr ba .Negated))
+          (do (if (and (!= bAc bKey) (!= bAc bTot)) (do (call @highmir.chkFail c @highmir.ERule 0 0 0))))
+          (do (if (!= bAc bTot) (do (call @highmir.chkFail c @highmir.ERule 0 0 0)))))
+        (next (add.wrap bi 1)))
+      (next (add.wrap ri 1)))
+    ; Reset strata to 0
+    (loop [[i u32 0]]
+      (if (>= i rCnt) (do (break)))
+      (store (addr g .DLRels [(add.wrap rStart i)] .Stratum) 0)
+      (next (add.wrap i 1)))
+    ; Stratification relaxation: stratum(H) >= stratum(B) + (neg ? 1 : 0); if >= rCnt -> negative cycle!
+    (loop [[iter u32 0]]
+      (if (> iter rCnt) (do (break)))
+      (let changed bool
+        (loop [[ri u32 0] [ch bool false]]
+          (if (>= ri ruCnt) (do (break ch)))
+          (let ru (ptr @highmir.DLRule) (addr g .DLRules [(add.wrap ruStart ri)]))
+          (let hRid u32 (load (addr g .DLAtoms [(load (addr ru .HeadAtom))] .RelId)))
+          (let bStart u32 (load (addr ru .BodyStart)))
+          (let bCnt u32 (load (addr ru .BodyCount)))
+          (let ch2 bool
+            (loop [[bi u32 0] [c2 bool ch]]
+              (if (>= bi bCnt) (do (break c2)))
+              (let ba (ptr @highmir.DLAtom) (addr g .DLAtoms [(add.wrap bStart bi)]))
+              (let bRid u32 (load (addr ba .RelId)))
+              (let bs u32 (load (addr g .DLRels [bRid] .Stratum)))
+              (let need u32 (if (load (addr ba .Negated)) (do (yield (add.wrap bs 1))) (do (yield bs))))
+              (let hs u32 (load (addr g .DLRels [hRid] .Stratum)))
+              (if (> need hs) (do
+                (if (>= need rCnt) (do
+                  (call @highmir.chkFail c @highmir.ERule 0 0 0)
+                  (break true)))
+                (store (addr g .DLRels [hRid] .Stratum) need)
+                (next (add.wrap bi 1) true)))
+              (next (add.wrap bi 1) c2)))
+          (next (add.wrap ri 1) ch2)))
+      (if (or (not changed) (not (load (addr c .OK)))) (do (break)))
+      (next (add.wrap iter 1)))
+    ; Record MaxStratum
+    (let maxS u32
+      (loop [[i u32 0] [mx u32 0]]
+        (if (>= i rCnt) (do (break mx)))
+        (let s u32 (load (addr g .DLRels [(add.wrap rStart i)] .Stratum)))
+        (next (add.wrap i 1) (if (> s mx) (do (yield s)) (do (yield mx))))))
+    (store (addr pr .MaxStratum) maxS)
+    (next (add.wrap pid 1)))
+  (ret))
+
 ; Validate checks the entire High-MIR graph g and populates c (c.OK == true iff valid).
 (func @highmir.Validate {:params [[c (ptr @highmir.Check)] [g (ptr @highmir.Graph)]] :ret bool :effects [State]}
   (store (addr c .OK) true)
@@ -469,6 +547,8 @@
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
     (let fn (ptr @highmir.Func) (addr g .Funcs [f]))
+    (if (!= (load (addr fn .DLKind)) @highmir.DLFnNone) (do
+      (next (add.wrap f 1))))
     (let mark u32 (load (addr c .openTop)))
     (let pcnt u32 (load (addr fn .ParamCount)))
     (loop [[i u32 0]]
@@ -496,4 +576,5 @@
     (call @highmir.chkCloseTo c mark)
     (next (add.wrap f 1)))
 
+  (call @highmir.chkDatalog c g)
   (ret (load (addr c .OK))))
