@@ -238,7 +238,10 @@ func EncodeBinary(m const *Module, out []byte) (usize, bool) {
 		r := m.GlobalRelocs[i]
 		putU32(out, &pos, r.GlobalID)
 		putU32(out, &pos, r.Offset)
-		putU8(out, &pos, r.Kind)
+		// The top two bits of the kind give an address of 4 (0x40) or 2 (0x80) bytes; older files never set them.
+		kb := r.Kind
+		if r.Bytes == 4 { kb = kb | 0x40 } else if r.Bytes == 2 { kb = kb | 0x80 }
+		putU8(out, &pos, kb)
 		putU32(out, &pos, r.Target)
 		putU64(out, &pos, u64(r.Addend))
 	}
@@ -467,7 +470,9 @@ func DecodeBinary(data const []byte, m *Module) bool {
 			knd, _ := getU8(data, &pos)
 			tgt, _ := getU32(data, &pos)
 			add, _ := getU64(data, &pos)
-			m.GlobalRelocs[i] = GlobalReloc{GlobalID: gid, Offset: off, Kind: knd, Target: tgt, Addend: i64(add)}
+			var nb u8 = 0
+			if knd & 0xc0 == 0x40 { nb = 4 } else if knd & 0xc0 == 0x80 { nb = 2 }
+			m.GlobalRelocs[i] = GlobalReloc{GlobalID: gid, Offset: off, Kind: knd & 0x3f, Target: tgt, Addend: i64(add), Bytes: nb}
 		}
 	}
 

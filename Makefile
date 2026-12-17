@@ -19,6 +19,7 @@ test:
 	$(FINC) test -v ./highmir/statics
 	$(FINC) test -v ./highmir/objects
 	$(FINC) test -v ./highmir/samples
+	$(FINC) test -v ./highmir/methods
 	$(FINC) test -v ./blake3
 	$(FINC) test -v ./store
 

@@ -121,3 +121,57 @@ func TestEvalVMRecursionKeepsCallerValues(t *testing.T) {
 	res := vm.Run(&m, f, in[:], 1000)
 	if !res.OK || res.IntVal != 4+3+2+1+1 { t.Error("recursion must keep the values of the caller") }
 }
+
+// A global without room in the memory of EvalVM gives no answer (fuel), not a trap of the program.
+func TestEvalVMGlobalWithoutRoomSaysNothing(t *testing.T) {
+	m.Reset("room", ir.LayoutX64())
+	big := m.AddGlobal("big", m.Types.InternArray(ir.TyU64, 120000), 0, true, false)
+	more := m.AddGlobal("more", m.Types.InternArray(ir.TyU64, 90000), 0, true, false)
+	none := [0]u32{}
+	f := m.AddFunc("f", none[:], ir.TyI64)
+	b := m.AddBlock(f, ir.HintNone)
+	for k := 0; k < 2; k++ {
+		g := big
+		if k == 1 { g = more }
+		p := m.NewVal(ir.TyRawPtr)
+		m.Emit(b, ir.Inst{Op: ir.OpAddrGlobal, Dst: p, A: g})
+		v := m.NewVal(ir.TyI64)
+		m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ir.TyI64, A: p})
+		if k == 1 { m.EmitRet(b, v) }
+	}
+	var args [1]i64
+	r := vm.Run(&m, f, args[:0], 1000)
+	if !r.Trap || r.TrapCode != 5 {
+		var s [64]byte
+		n := usize(0)
+		ir.BufAppendStr(s[:], &n, "trap code ")
+		ir.BufAppendU64(s[:], &n, u64(r.TrapCode))
+		t.Error(string(s[:n]))
+	}
+}
+
+// A cut global leaves room for the constant texts before it, also when it is not the last global.
+func TestEvalVMTextsBeforeACutGlobal(t *testing.T) {
+	m.Reset("cut", ir.LayoutX64())
+	_ = m.AddGlobal("arena", m.Types.InternArray(ir.TyU8, 3000000), 0, true, false)
+	_ = m.AddGlobal("small", ir.TyU64, 0, true, false)
+	none := [0]u32{}
+	f := m.AddFunc("f", none[:], ir.TyI64)
+	b := m.AddBlock(f, ir.HintNone)
+	p := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpConstBytes, Dst: p, A: m.Strings.InternStr("xyz")})
+	v := m.NewVal(ir.TyU8)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ir.TyU8, A: p, B: 1})
+	w := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: w, TypeID: ir.TyI64, A: v})
+	m.EmitRet(b, w)
+	var args [1]i64
+	r := vm.Run(&m, f, args[:0], 1000)
+	if !r.OK || r.IntVal != 121 {
+		var s [64]byte
+		n := usize(0)
+		ir.BufAppendStr(s[:], &n, "trap code ")
+		ir.BufAppendU64(s[:], &n, u64(r.TrapCode))
+		t.Error(string(s[:n]))
+	}
+}

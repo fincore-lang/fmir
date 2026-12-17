@@ -46,6 +46,11 @@ type Parser struct {
 	callA    [4096]usize
 	callB    [4096]usize
 	callN    u32
+	// So do the names in constants.
+	waitAt   [65536]u32
+	waitA    [65536]usize
+	waitB    [65536]usize
+	waitN    u32
 }
 
 func (p *Parser) fail(why string) bool {
@@ -113,7 +118,7 @@ func (p *Parser) next(t const []byte) {
 	}
 	if ch == ':' && p.pos < len(t) && t[p.pos] == '-' { p.pos++; p.tok = token{kind: tkPunct, ch: '~'}; return }
 	if ch == '-' && p.pos < len(t) && t[p.pos] == '>' { p.pos++; p.tok = token{kind: tkPunct, ch: '>'}; return }
-	if ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == ',' || ch == ':' || ch == '=' || ch == '|' {
+	if ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == ',' || ch == ':' || ch == '=' || ch == '|' || ch == '&' {
 		p.tok = token{kind: tkPunct, ch: ch}
 		return
 	}
@@ -206,6 +211,36 @@ func (p *Parser) part(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 		if !okE || !p.want(t, ')', "expected ) after the element type") { return 0, false }
 		return g.Vec(n, e), true
 	}
+	if p.isWord(t, "fn") {
+		p.next(t)
+		if !p.want(t, '(', "expected ( after fn") { return 0, false }
+		var ps [64]u32
+		n := usize(0)
+		for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
+			if n > 0 && !p.want(t, ',', "expected , between parameter types") { return 0, false }
+			x, ok := p.part(g, t, depth-1)
+			if !ok { return 0, false }
+			if n >= 64 { return 0, p.fail("more than 64 parameters") }
+			ps[n] = x
+			n++
+		}
+		p.next(t)
+		var r u32 = TNone
+		if p.isPunct('>') {
+			p.next(t)
+			x, okR := p.part(g, t, depth-1)
+			if !okR { return 0, false }
+			r = x
+		}
+		var excl u32 = 0
+		if p.isWord(t, "without") {
+			p.next(t)
+			e, okE := p.effects(t)
+			if !okE { return 0, false }
+			excl = e
+		}
+		return g.FnWithout(ps[:n], r, excl), true
+	}
 	if p.isWord(t, "str") { p.next(t); return TStr, true }
 	if p.isWord(t, "ptr") || p.isWord(t, "slice") {
 		isPtr := p.isWord(t, "ptr")
@@ -240,7 +275,7 @@ func (p *Parser) part(g *Graph, t const []byte, depth u32) (u32, bool) decreases
 }
 
 func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
-	if p.isWord(t, "struct") || p.isWord(t, "array") || p.isWord(t, "ptr") || p.isWord(t, "slice") || p.isWord(t, "str") { return p.part(g, t, maxNest*2) }
+	if p.isWord(t, "struct") || p.isWord(t, "array") || p.isWord(t, "ptr") || p.isWord(t, "slice") || p.isWord(t, "str") || p.tok.kind == tkFunc { return p.part(g, t, maxNest*2) }
 	if p.isPunct('[') {
 		p.next(t)
 		n, okN := p.number(t)
@@ -266,32 +301,7 @@ func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
 		if !ok || !p.want(t, ')', "expected ) after the number of columns") { return 0, false }
 		return g.Rel(n), true
 	}
-	if p.isWord(t, "fn") {
-		p.next(t)
-		if !p.want(t, '(', "expected ( after fn") { return 0, false }
-		var ps [64]u32
-		n := usize(0)
-		for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
-			if n > 0 && !p.want(t, ',', "expected , between parameter types") { return 0, false }
-			x, ok := p.part(g, t, maxNest*2)
-			if !ok { return 0, false }
-			if n >= 64 { return 0, p.fail("more than 64 parameters") }
-			ps[n] = x
-			n++
-		}
-		p.next(t)
-		if !p.want(t, '>', "expected -> before the result type") { return 0, false }
-		r, okR := p.part(g, t, maxNest*2)
-		if !okR { return 0, false }
-		var excl u32 = 0
-		if p.isWord(t, "without") {
-			p.next(t)
-			e, okE := p.effects(t)
-			if !okE { return 0, false }
-			excl = e
-		}
-		return g.FnWithout(ps[:n], r, excl), true
-	}
+	if p.isWord(t, "fn") { return p.part(g, t, maxNest*2) }
 	if p.isWord(t, "region") { p.next(t); return g.Of(TKRegion, 0, 0), true }
 	for k := TKBuf; k <= TKQueue; k++ {
 		for flag := u32(0); flag < 2; flag++ {
@@ -677,7 +687,7 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 	}
 	if p.isWord(t, "call") || p.isWord(t, "call_indirect") || (ty != TNone && p.isWord(t, "func_ref")) { return p.call(g, t, r, ty) }
 	if (ty != TNone && p.isWord(t, "var_get")) || (ty == TNone && p.isWord(t, "var_set")) { return p.static(g, t, r, ty) }
-	for op := NNil; op <= NStrData; op++ { if isMemory(op) && p.isWord(t, OpName(op)) { return p.memory(g, t, r, op, ty) } }
+	for op := NNil; op <= NAs; op++ { if isMemory(op) && p.isWord(t, OpName(op)) { return p.memory(g, t, r, op, ty) } }
 	if ty == TNone {
 		if p.isWord(t, "next") {
 			p.next(t)
@@ -877,10 +887,11 @@ func Parse(text const []byte, g *Graph, p *Parser) bool {
 	p.Line = 1
 	p.pos = 0
 	p.callN = 0
+	p.waitN = 0
 	p.next(text)
 	for at := usize(0); at <= len(text) && p.tok.kind != tkEnd; at++ {
 		if p.isWord(text, "type") { if !p.typeName(g, text) { return false }; continue }
-		if p.isWord(text, "var") { if !p.variable(g, text) { return false }; continue }
+		if p.isWord(text, "var") || p.isWord(text, "const") { if !p.variable(g, text, p.isWord(text, "const")) { return false }; continue }
 		if !p.function(g, text) { return false }
 	}
 	for i := u32(0); i < p.callN; i++ {
@@ -888,6 +899,7 @@ func Parse(text const []byte, g *Graph, p *Parser) bool {
 		if !ok { return p.fail("call of a function that is not in the text") }
 		g.Nodes[p.callNode[i]].Callee = f
 	}
+	if !p.waiting(g, text) { return false }
 	if g.Full { return p.fail("a graph table is full") }
 	g.InferEffects()
 	return true

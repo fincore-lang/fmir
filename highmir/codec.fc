@@ -36,6 +36,7 @@ const (
 
 	clauseEffects u8 = 1
 	maxTypeNames  usize = 1024
+	constMark     u8 = 254 // before the type of a constant; its content follows. Not read back yet
 	externBody    u8 = 255 // in the place of the first operation; then the name of the primitive
 )
 
@@ -115,11 +116,7 @@ func (e *Encoder) ty(g const *Graph, b *Blob, t u32) {
 		e.pred(g, b, g.Types[t].Pred, MaxDepth)
 	} else if k == TKRel {
 		b.u32(g.Types[t].Len)
-	} else if k == TKFn {
-		e.inner(g, b, g.Types[t].Elem, maxNest*2)
-		b.u32(g.Types[t].Len)
-		for i := u32(0); i < g.Types[t].Len; i++ { e.inner(g, b, g.Args[g.Types[t].Pred+i], maxNest*2) }
-	}
+	} else if k == TKFn { e.signature(g, b, t, maxNest*2) }
 }
 
 // inner writes a type that can be a part of another one.
@@ -137,9 +134,17 @@ func (e *Encoder) inner(g const *Graph, b *Blob, t u32, depth u32) decreases(dep
 		b.bytes(g.TypeName(t))
 		e.inner(g, b, g.Types[t].Elem, depth-1)
 	}
+	if k == TKFn { b.u32(g.Types[t].Excl); e.signature(g, b, t, depth-1); return }
 	if k != TKStruct && k != TKVec { return }
 	b.u32(g.Types[t].Len)
 	if k == TKVec { e.inner(g, b, g.Types[t].Elem, depth-1); return }
+	for i := u32(0); i < g.Types[t].Len; i++ { e.inner(g, b, g.Args[g.Types[t].Pred+i], depth-1) }
+}
+
+func (e *Encoder) signature(g const *Graph, b *Blob, t u32, depth u32) decreases(depth) {
+	if depth == 0 { b.Full = true; return }
+	if g.Types[t].Elem == TNone { b.u8(TKNone) } else { e.inner(g, b, g.Types[t].Elem, depth-1) }
+	b.u32(g.Types[t].Len)
 	for i := u32(0); i < g.Types[t].Len; i++ { e.inner(g, b, g.Args[g.Types[t].Pred+i], depth-1) }
 }
 
@@ -231,7 +236,9 @@ func (e *Encoder) region(g const *Graph, b *Blob, r u32, depth u32) decreases(de
 		} else if isStatic(n.Op) || n.Op == NVarAddr {
 			b.u32(0)
 			b.bytes(g.StaticName(n.Imm))
+			if g.Statics[n.Imm].Const { b.u8(constMark) }
 			e.ty(g, b, g.Statics[n.Imm].Type)
+			if g.Statics[n.Imm].Const { e.constant(g, b, n.Imm) }
 		} else { b.u32(n.Imm) }
 		if n.Op == NConst && Bits(g.TypeOf(n.Dst), MaxWord) > 32 { b.u32(n.High) }
 		if hasCallee(n.Op) {
@@ -450,12 +457,7 @@ func (d *Decoder) ty(g *Graph, b const []byte) u32 {
 			excl = d.u32(b)
 			if excl == 0 || d.u8(b) != TKNone { d.ok = false }
 		}
-		r := d.inner(g, b, d.u8(b), maxNest*2)
-		n := d.u32(b)
-		var ps [64]u32
-		if n > 64 { d.ok = false; return TNone }
-		for i := u32(0); i < n; i++ { ps[i] = d.inner(g, b, d.u8(b), maxNest*2) }
-		return g.FnWithout(ps[:n], r, excl)
+		return d.signature(g, b, excl, maxNest*2)
 	}
 	d.ok = false
 	return TNone
@@ -486,6 +488,7 @@ func (d *Decoder) inner(g *Graph, b const []byte, k u8, depth u32) u32 decreases
 		if g.Types[ty].Elem == TNone { g.SetNamed(ty, is) } else if g.Types[ty].Elem != is { d.ok = false } // two types with one name
 		return ty
 	}
+	if k == TKFn { excl := d.u32(b); return d.signature(g, b, excl, depth-1) }
 	if k != TKStruct && k != TKVec { d.ok = false; return TNone }
 	n := d.u32(b)
 	if k == TKVec { return g.Vec(n, d.inner(g, b, d.u8(b), depth-1)) }
@@ -493,6 +496,17 @@ func (d *Decoder) inner(g *Graph, b const []byte, k u8, depth u32) u32 decreases
 	var ps [MaxParts]u32
 	for i := u32(0); i < n && i < MaxParts && d.ok; i++ { ps[i] = d.inner(g, b, d.u8(b), depth-1) }
 	return g.Struct(ps[:n])
+}
+
+func (d *Decoder) signature(g *Graph, b const []byte, excl u32, depth u32) u32 decreases(depth) {
+	if depth == 0 { d.ok = false; return TNone }
+	var r u32 = TNone
+	if k := d.u8(b); k != TKNone { r = d.inner(g, b, k, depth-1) }
+	n := d.u32(b)
+	var ps [64]u32
+	if n > 64 { d.ok = false; return TNone }
+	for i := u32(0); i < n; i++ { ps[i] = d.inner(g, b, d.u8(b), depth-1) }
+	return g.FnWithout(ps[:n], r, excl)
 }
 
 func (d *Decoder) rules(g *Graph, b const []byte, n *Node) {

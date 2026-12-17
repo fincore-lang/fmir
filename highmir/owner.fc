@@ -58,6 +58,8 @@ type Owner struct {
 	Before  [MaxNodes]u32 // events before a loop starts
 	After   [MaxNodes]u32
 	Start   [MaxRegions]u32
+	mine    [MaxValues]u32 // the values of the function
+	mineN   u32
 	clock   u32
 	Full    bool
 }
@@ -79,6 +81,8 @@ func (w *Owner) define(v u32, r u32) {
 	w.borrow[v] = 0
 	w.nextOf[v] = 0
 	w.owned[v] = false
+	w.index[v] = 0
+	if usize(w.mineN) < MaxValues { w.mine[w.mineN] = v; w.mineN++ }
 }
 
 func isRef(g const *Graph, v u32) bool { return v != 0 && g.HasPointer(g.TypeOf(v)) }
@@ -283,6 +287,7 @@ func (w *Owner) walk(g const *Graph, r u32, inLoop u32, depth u32) decreases(dep
 func (w *Owner) Function(g const *Graph, f u32) bool {
 	w.clock = 0
 	w.useCnt = 1
+	w.mineN = 0
 	w.listN = 0
 	w.trailN = 0
 	w.EventN = 1
@@ -292,14 +297,14 @@ func (w *Owner) Function(g const *Graph, f u32) bool {
 	for k := u32(0); k < g.Funcs[f].ParamCount; k++ { w.define(g.Param(f, k), body) }
 	w.scan(g, body, 0, MaxDepth)
 	// A derived value borrows if nothing needs it as an owner.
-	for v := u32(1); v < g.ValueCount; v++ { if g.Values[v].Func == f { w.index[v] = 0 } }
-	for id := u32(1); id < g.NodeCount; id++ {
-		n := g.Nodes[id]
-		if n.Dst == 0 || g.Values[n.Dst].Func != f || w.consumed[n.Dst] || !g.Derives(&n) { continue }
+	for k := u32(0); k < w.mineN; k++ {
+		n := g.Nodes[g.Values[w.mine[k]].Def]
+		if n.Dst != w.mine[k] || w.consumed[n.Dst] || !g.Derives(&n) { continue }
 		w.borrow[n.Dst] = n.A
 	}
-	for v := u32(1); v < g.ValueCount; v++ {
-		if g.Values[v].Func != f || w.borrow[v] == 0 { continue }
+	for k := u32(0); k < w.mineN; k++ {
+		v := w.mine[k]
+		if w.borrow[v] == 0 { continue }
 		root := w.borrow[v]
 		for step := usize(0); step < MaxValues && w.borrow[root] != 0; step++ { root = w.borrow[root] }
 		w.nextOf[v] = w.nextOf[root]

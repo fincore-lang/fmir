@@ -135,6 +135,20 @@ func (g const *Graph) hasPointer(ty u32, depth u32) bool decreases(depth) {
 	return false
 }
 
+// HasRef: a value has an address or a function.
+func (g const *Graph) HasRef(ty u32) bool { return g.HasPointer(ty) || g.hasFn(ty, maxNest*2) }
+
+func (g const *Graph) hasFn(ty u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return true }
+	ty = g.Unfold(ty)
+	k := g.KindOf(ty)
+	if k == TKFn { return true }
+	if k == TKVec { return g.Types[ty].Len > 0 && g.hasFn(g.Types[ty].Elem, depth-1) }
+	if k != TKStruct { return false }
+	for i := u32(0); i < g.Types[ty].Len; i++ { if g.hasFn(g.PartType(ty, i), depth-1) { return true } }
+	return false
+}
+
 // Pointers is the number of addresses in a value.
 func (g const *Graph) Pointers(ty u32) u32 {
 	if g.isPtr(ty) { return 1 }
@@ -177,12 +191,13 @@ func (g const *Graph) sameMemory(a u32, b u32, open *samePairs, depth u32) bool 
 	x := g.Types[a]
 	y := g.Types[b]
 	if depth == 0 || x.Kind != y.Kind || x.Len != y.Len { return false }
-	if x.Kind != TKPtr && x.Kind != TKSlice && x.Kind != TKVec && x.Kind != TKStruct { return false }
+	if x.Kind != TKPtr && x.Kind != TKSlice && x.Kind != TKVec && x.Kind != TKStruct && x.Kind != TKFn { return false }
 	for i := usize(0); i < open.n; i++ { if open.p[i].a == a && open.p[i].b == b { return true } }
 	if open.n >= 128 { return false }
 	open.p[open.n] = samePair{a: a, b: b}
 	open.n++
-	if x.Kind != TKStruct { return g.sameMemory(x.Elem, y.Elem, open, depth-1) }
+	if x.Kind != TKStruct && !g.sameMemory(x.Elem, y.Elem, open, depth-1) { return false }
+	if x.Kind != TKStruct && x.Kind != TKFn { return true }
 	for i := u32(0); i < x.Len; i++ { if !g.sameMemory(g.Args[x.Pred+i], g.Args[y.Pred+i], open, depth-1) { return false } }
 	return true
 }

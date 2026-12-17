@@ -214,12 +214,12 @@ func (c *Check) scalarType(g const *Graph, ty u32) bool {
 	}
 	if k == TKFn {
 		t := g.Types[ty]
-		ok := isPlain(t.Elem) || g.isPtr(t.Elem)
-		for i := u32(0); i < t.Len; i++ {
-			p := g.Args[t.Pred+i]
-			if !isPlain(p) && !g.isPtr(p) { ok = false }
+		for i := u32(0); i <= t.Len; i++ {
+			p := t.Elem
+			if i < t.Len { p = g.Args[t.Pred+i] } else if p == TNone { continue }
+			if g.KindOf(p) == TKRefined || isToken(g.KindOf(p)) || g.KindOf(p) == TKArray || g.KindOf(p) == TKRel || g.KindOf(p) == TKBytes || g.KindOf(p) == TKNone { return c.fail(g, EType, 0, "a function value can use numbers, bool, addresses, functions, texts, slices, structures and array values") }
+			if g.IsAggregate(p) && !c.wholeType(g, p, maxNest) { return false }
 		}
-		if !ok { return c.fail(g, EType, 0, "a function value can use only integers, bool and addresses") }
 		return true
 	}
 	if k == TKArray { return c.fail(g, EEscape, 0, "an array type is not allowed here; a local array cannot leave its function or branch") }
@@ -709,10 +709,10 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 		if op == NCall { return c.args(g, n, n.Callee, TNone) && c.dstIs(g, g.Erase(g.Funcs[n.Callee].Result)) }
 		ty := g.TypeOf(n.Dst)
 		fn := g.Funcs[n.Callee]
-		if fn.Result == TNone || fn.Extern { return c.fail(g, EType, 0, "a function without a result and a primitive of the target are no values") }
+		if fn.Extern { return c.fail(g, EType, 0, "a primitive of the target is no value") }
 		if g.KindOf(ty) != TKFn || !c.scalarType(g, ty) { return c.fail(g, EType, 0, "`func_ref` needs a function type") }
-		ok := g.Types[ty].Len == fn.ParamCount && g.Types[ty].Elem == g.Erase(fn.Result)
-		for k := u32(0); k < fn.ParamCount && ok; k++ { ok = g.Args[g.Types[ty].Pred+k] == g.Erase(g.TypeOf(g.Param(n.Callee, k))) }
+		ok := g.Types[ty].Len == fn.ParamCount && sameOrNone(g, g.Types[ty].Elem, g.Erase(fn.Result))
+		for k := u32(0); k < fn.ParamCount && ok; k++ { ok = g.SameRep(g.Args[g.Types[ty].Pred+k], g.TypeOf(g.Param(n.Callee, k))) }
 		if !ok { return c.fail(g, EType, 0, "the function has another type") }
 		if (fn.Effects & g.Types[ty].Excl) != 0 { return c.fail(g, EEffect, 0, "the function has an effect that the type excludes") }
 		return true

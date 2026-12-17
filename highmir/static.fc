@@ -29,6 +29,9 @@ type Static struct {
 	NameOff u32
 	NameLen u32
 	Type    u32
+	Const   bool // the content never changes, see constant.fc
+	First   u32
+	Count   u32
 }
 
 func isStatic(op u8) bool { return op == NVarGet || op == NVarSet }
@@ -46,7 +49,8 @@ func (g const *Graph) FindStatic(name const []byte) (u32, bool) {
 // NewStatic adds a variable. Validate asks for different names.
 func (g *Graph) NewStatic(name const []byte, ty u32) u32 {
 	if usize(g.StaticCount) >= MaxStatics || usize(g.NameLen)+len(name) > MaxNameBuf { g.Full = true; return 0 }
-	g.Statics[g.StaticCount] = Static{NameOff: g.NameLen, NameLen: u32(len(name)), Type: ty}
+	// A name stands for its type: the variable has the type itself.
+	g.Statics[g.StaticCount] = Static{NameOff: g.NameLen, NameLen: u32(len(name)), Type: g.Unfold(ty)}
 	for i := usize(0); i < len(name); i++ { g.Names[usize(g.NameLen)+i] = name[i] }
 	g.NameLen += u32(len(name))
 	g.StaticCount++
@@ -89,10 +93,11 @@ func (g *Graph) VarSet(r u32, v u32, path const []u32, x u32) {
 func (c *Check) statics(g const *Graph) {
 	for v := u32(0); v < g.StaticCount; v++ {
 		ty := g.Statics[v].Type
-		if !isPlain(ty) && !g.isPtr(ty) && !(g.IsAggregate(ty) && c.typeIn(g, ty, MaxObjectLeaves, maxNest)) { _ = c.fail(g, EType, 0, "a variable has a number type, bool, an address, a slice, a text, a structure or an array value") }
+		if !isPlain(ty) && !g.isPtr(ty) && g.KindOf(ty) != TKFn && !(g.IsAggregate(ty) && c.typeIn(g, ty, MaxObjectLeaves, maxNest)) { _ = c.fail(g, EType, 0, "a variable has a number type, bool, an address, a slice, a text, a structure or an array value") }
 		name := g.StaticName(v)
 		if len(name) == 0 { _ = c.fail(g, EName, 0, "the name of a variable is empty") }
 		for i := usize(0); i < len(name); i++ { if !isNameByte(name[i], i == 0) { _ = c.fail(g, EName, 0, "the name of a variable has a character other than letters, digits, `_` and `.`"); break } }
+		if g.Statics[v].Const && !c.constant(g, v) { return }
 		if first, _ := g.FindStatic(name); first != v { _ = c.fail(g, EName, 0, "the name of a variable is not unique") }
 	}
 }
@@ -110,6 +115,7 @@ func (c *Check) static(g const *Graph, n const *Node) bool {
 	}
 	if g.IsAggregate(ty) && !c.wholeType(g, ty, maxNest) { return false }
 	if n.Op == NVarGet { return c.dstIs(g, ty) }
+	if g.Statics[n.Imm].Const { return c.fail(g, EOperand, 0, "a constant cannot change") }
 	return c.useAs(g, n.A, ty)
 }
 
@@ -133,7 +139,7 @@ func (p *Printer) static(g const *Graph, out []byte, n const *Node) {
 
 func (p *Printer) name(out []byte, s const []byte) { if p.pos+len(s) <= len(out) { ir.BufAppendBytes(out, &p.pos, s) } else { p.full = true } }
 
-func (p *Parser) variable(g *Graph, t const []byte) bool {
+func (p *Parser) variable(g *Graph, t const []byte, fixed bool) bool {
 	p.next(t)
 	if p.tok.kind != tkFunc || p.tok.a == p.tok.b { return p.fail("expected the name of a variable, for example @x") }
 	a := p.tok.a
@@ -142,7 +148,8 @@ func (p *Parser) variable(g *Graph, t const []byte) bool {
 	if !p.want(t, ':', "expected : after the name of a variable") { return false }
 	ty, ok := p.ty(g, t)
 	if !ok { return false }
-	_ = g.NewStatic(t[a:b], ty)
+	v := g.NewStatic(t[a:b], ty)
+	if fixed && !g.Full { return p.constant(g, t, v) }
 	return !g.Full || p.fail("a graph table is full")
 }
 
@@ -188,5 +195,5 @@ func (d *Decoder) static(g *Graph, b const []byte, n *Node) {
 
 // sameStatic: both nodes use a variable with one name and one type.
 func sameStatic(a const *Graph, b const *Graph, n const *Node, o const *Node) bool {
-	return sameBytes(a.StaticName(n.Imm), b.StaticName(o.Imm)) && samePartsOf(a, b, a.Statics[n.Imm].Type, b.Statics[o.Imm].Type, maxNest*2)
+	return sameBytes(a.StaticName(n.Imm), b.StaticName(o.Imm)) && samePartsOf(a, b, a.Statics[n.Imm].Type, b.Statics[o.Imm].Type, maxNest*2) && sameConst(a, b, n.Imm, o.Imm)
 }

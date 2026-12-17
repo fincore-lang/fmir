@@ -36,6 +36,8 @@ const (
 	BufHeader  u32 = 8 // in front of a buffer of a region: its length
 	MaxPayload u32 = 65535 // of a buffer of a region
 	MaxPlanned usize = 8192
+	maxTargets usize = 65536
+	MaxDirect  usize = 4 // more targets of a call through a value go through the address
 
 	uniqueMark i64 = 4294967296
 )
@@ -61,6 +63,10 @@ type Plan struct {
 	ArenaBytes u32 // of the objects in the arena
 	PoolBytes  u32 // size of the global of all pools
 	SlotBytes  u32 // of all slots of PlaceStatic, with a counter for each site
+	Targets    [maxTargets]u32 // functions of calls through a value, see TargetsOf
+	TargetAt   [MaxNodes]u32 // first +1
+	TargetN    [MaxNodes]u8
+	TargetCnt  u32
 	CopiesFree bool // no copy of elements has an address of a pool object
 	CountMax   u32 // largest number of owners; one more stops the program
 }
@@ -72,10 +78,25 @@ func (p *Plan) Reset() {
 	p.PoolBytes = 0
 	p.SlotBytes = 0
 	p.CopiesFree = false
+	p.TargetCnt = 0
+	for i := usize(0); i < MaxNodes; i++ { p.TargetAt[i] = 0; p.TargetN[i] = 0 }
 	p.CountMax = 65535
 	for i := usize(0); i < MaxNodes; i++ { p.OfNode[i] = 0 }
 	for i := usize(0); i < MaxValues; i++ { p.Managed[i] = false }
 	for i := usize(0); i < MaxFuncs; i++ { p.Opens[i] = false; p.Skip[i] = false }
+}
+
+// TargetsOf gives the functions that a call through a value can reach, or none when there are
+// too many or some are not known.
+func (p const *Plan) TargetsOf(node u32) (u32, u32) { if p.TargetAt[node] == 0 { return 0, 0 }; return p.TargetAt[node] - 1, u32(p.TargetN[node]) }
+
+// AddTargets is for the planner.
+func (p *Plan) AddTargets(node u32, fs const []u32) bool {
+	if usize(p.TargetCnt)+len(fs) > maxTargets || len(fs) > 255 { return false }
+	p.TargetAt[node] = p.TargetCnt + 1
+	p.TargetN[node] = u8(len(fs))
+	for i := usize(0); i < len(fs); i++ { p.Targets[p.TargetCnt] = fs[i]; p.TargetCnt++ }
+	return true
 }
 
 func (p *Plan) Put(s Placed) bool {

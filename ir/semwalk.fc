@@ -376,6 +376,7 @@ func semReloc(m const *Module, ri u32) u64 {
 	r := m.GlobalRelocs[ri]
 	h := semMix(semHashSeed, u64(r.GlobalID)|u64(r.Offset)<<32)
 	h = semMix(h, u64(r.Addend))
+	h = semMix(h, u64(r.Bytes))
 	if r.Kind == GRelocFunc && r.Target < m.FuncCount {
 		return semMix(semMix(h, u64(r.Kind)), semBytes(m.Strings.Slice(m.Funcs[r.Target].NameStr)))
 	}

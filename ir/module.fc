@@ -39,9 +39,9 @@ type Global struct {
 
 const (
 	MaxGlobalRelocs usize = 32768
-	GRelocGlobal    u8    = 1 // 64-bit address of Globals[Target] + Addend
-	GRelocFunc      u8    = 2 // 64-bit address of Funcs[Target] + Addend
-	GRelocStr       u8    = 3 // 64-bit address of Strings[Target] + Addend
+	GRelocGlobal    u8    = 1 // address (Bytes wide, 8 when 0) of Globals[Target] + Addend
+	GRelocFunc      u8    = 2 // address of Funcs[Target] + Addend
+	GRelocStr       u8    = 3 // address of Strings[Target] + Addend
 )
 
 // GlobalReloc records a 64-bit static pointer fixup inside a read-only global's InitConst bytes.
@@ -51,6 +51,7 @@ type GlobalReloc struct {
 	Kind     u8
 	Target   u32
 	Addend   i64
+	Bytes    u8 // size of the address: 2 or 4, or 8 when 0
 }
 
 type AllocSite struct {

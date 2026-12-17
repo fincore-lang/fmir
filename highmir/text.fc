@@ -88,6 +88,7 @@ func OpName(op u8) string {
 	if op == NRawSlice { return "unsafe_slice" }
 	if op == NRawStr { return "unsafe_str" }
 	if op == NStrData { return "unsafe_data" }
+	if op == NAs { return "as" }
 	if op == NFuncRef { return "func_ref" }
 	if op == NCallInd { return "call_indirect" }
 	if op == NRem { return "rem" }
@@ -304,6 +305,17 @@ func (p *Printer) parts(g const *Graph, out []byte, t u32, depth u32) decreases(
 		p.str(out, ")")
 		return
 	}
+	if q.Kind == TKFn {
+		p.str(out, "fn(")
+		for i := u32(0); i < q.Len; i++ {
+			if i > 0 { p.str(out, ", ") }
+			p.parts(g, out, g.Args[q.Pred+i], depth-1)
+		}
+		p.str(out, ")")
+		if q.Elem != TNone { p.str(out, " -> "); p.parts(g, out, q.Elem, depth-1) }
+		if q.Excl != 0 { p.str(out, " without "); p.effects(out, q.Excl) }
+		return
+	}
 	if !g.IsAggregate(t) { p.base(out, t); return }
 	if q.Kind == TKVec {
 		p.str(out, "array(")
@@ -325,17 +337,7 @@ func (p *Printer) ty(g const *Graph, out []byte, t u32) {
 	k := g.KindOf(t)
 	if k == TKBytes { p.str(out, "bytes"); return }
 	if k == TKRel { p.str(out, "rel("); p.num(out, g.Types[t].Len); p.str(out, ")"); return }
-	if k == TKFn {
-		p.str(out, "fn(")
-		for i := u32(0); i < g.Types[t].Len; i++ {
-			if i > 0 { p.str(out, ", ") }
-			p.parts(g, out, g.Args[g.Types[t].Pred+i], maxNest*2)
-		}
-		p.str(out, ") -> ")
-		p.parts(g, out, g.Types[t].Elem, maxNest*2)
-		if g.Types[t].Excl != 0 { p.str(out, " without "); p.effects(out, g.Types[t].Excl) }
-		return
-	}
+	if k == TKFn { p.parts(g, out, t, maxNest*2); return }
 	if k == TKRegion { p.str(out, "region"); return }
 	if isToken(k) {
 		p.str(out, tokenTypeName(k, g.Types[t].Len))
@@ -574,10 +576,11 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	p.full = false
 	p.typeNames(g, out)
 	for v := u32(0); v < g.StaticCount; v++ {
-		p.str(out, "var @")
+		if g.Statics[v].Const { p.str(out, "const @") } else { p.str(out, "var @") }
 		p.name(out, g.StaticName(v))
 		p.str(out, ": ")
 		p.ty(g, out, g.Statics[v].Type)
+		if g.Statics[v].Const { p.constant(g, out, v) }
 		p.str(out, "\n")
 	}
 	if g.StaticCount > 0 && g.FuncCount > 0 { p.str(out, "\n") }
@@ -635,13 +638,7 @@ func (c *Comparer) sameType(a const *Graph, b const *Graph, x u32, y u32) bool {
 	if k != b.KindOf(y) { return false }
 	if k == TKArray { return a.Types[x].Len == b.Types[y].Len && a.Types[x].Elem == b.Types[y].Elem }
 	if k == TKRel { return a.Types[x].Len == b.Types[y].Len }
-	if k == TKFn {
-		if a.Types[x].Len != b.Types[y].Len || !samePartsOf(a, b, a.Types[x].Elem, b.Types[y].Elem, maxNest*2) || a.Types[x].Excl != b.Types[y].Excl { return false }
-		for i := u32(0); i < a.Types[x].Len; i++ {
-			if !samePartsOf(a, b, a.Args[a.Types[x].Pred+i], b.Args[b.Types[y].Pred+i], maxNest*2) { return false }
-		}
-		return true
-	}
+	if k == TKFn { return samePartsOf(a, b, x, y, maxNest*2) }
 	if isToken(k) && k != TKRegion { return a.Types[x].Len == b.Types[y].Len && a.Types[x].Elem == b.Types[y].Elem && a.Types[x].Excl == b.Types[y].Excl && c.sameVal(a.Types[x].Pred, b.Types[y].Pred) }
 	if a.IsAggregate(x) || a.isPtr(x) { return samePartsOf(a, b, x, y, maxNest*2) }
 	if k == TKRefined { return a.Types[x].Elem == b.Types[y].Elem && c.samePred(a, b, a.Types[x].Pred, b.Types[y].Pred, MaxDepth) }
@@ -653,8 +650,9 @@ func samePartsOf(a const *Graph, b const *Graph, x u32, y u32, depth u32) bool d
 	k := a.KindOf(x)
 	if k == TKNamed { return sameBytes(a.TypeName(x), b.TypeName(y)) } // Equal compares what they stand for
 	if k == TKPtr || k == TKSlice { return samePartsOf(a, b, a.Types[x].Elem, b.Types[y].Elem, depth-1) }
-	if !a.isBuilt(x) { return x == y } // the scalar types have fixed numbers
+	if !a.isBuilt(x) && k != TKFn { return x == y } // the scalar types have fixed numbers
 	if a.Types[x].Len != b.Types[y].Len { return false }
+	if k == TKFn && (a.Types[x].Excl != b.Types[y].Excl || (a.Types[x].Elem == TNone) != (b.Types[y].Elem == TNone) || (a.Types[x].Elem != TNone && !samePartsOf(a, b, a.Types[x].Elem, b.Types[y].Elem, depth-1))) { return false }
 	if a.KindOf(x) == TKVec { return samePartsOf(a, b, a.Types[x].Elem, b.Types[y].Elem, depth-1) }
 	for i := u32(0); i < a.Types[x].Len; i++ { if !samePartsOf(a, b, a.Args[a.Types[x].Pred+i], b.Args[b.Types[y].Pred+i], depth-1) { return false } }
 	return true

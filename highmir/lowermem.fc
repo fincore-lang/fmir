@@ -98,7 +98,7 @@ func (g const *Graph) placeIn(ty u32, k u32, lay Layout) u32 { if g.IsAggregate(
 // StaticBytes is the size of the area.
 func (g const *Graph) StaticBytes(lay Layout) u64 {
 	var n u64 = 0
-	for v := u32(0); v < g.StaticCount; v++ { n = roundUp(n+g.SizeIn(g.Statics[v].Type, lay), 8) }
+	for v := u32(0); v < g.StaticCount; v++ { if !g.Statics[v].Const { n = roundUp(n+g.SizeIn(g.Statics[v].Type, lay), 8) } }
 	return n
 }
 
@@ -106,10 +106,10 @@ func (lw *Lowering) placeStatics(g const *Graph, m *ir.Module) bool {
 	n := g.StaticBytes(lw.lay)
 	if n > 0x7FFFFFFF { lw.Error = "the variables of the program are too large"; return false }
 	var at u64 = 0
-	for v := u32(0); v < g.StaticCount; v++ { lw.staticAt[v] = u32(at); at = roundUp(at+g.SizeIn(g.Statics[v].Type, lw.lay), 8) }
-	if g.StaticCount == 0 { return true }
-	lw.statics = lw.global(m, "fmir.statics", n)
-	return len(lw.Error) == 0
+	for v := u32(0); v < g.StaticCount; v++ { if !g.Statics[v].Const { lw.staticAt[v] = u32(at); at = roundUp(at+g.SizeIn(g.Statics[v].Type, lw.lay), 8) } }
+	lw.statics = 0
+	if n > 0 { lw.statics = lw.global(m, "fmir.statics", n) }
+	return len(lw.Error) == 0 && lw.declareConstants(g, m) && lw.fillConstants(g, m)
 }
 
 // global adds a global of zeros with `bytes` bytes.
@@ -122,6 +122,10 @@ func (lw *Lowering) global(m *ir.Module, name string, bytes u64) u32 {
 }
 
 func (lw *Lowering) staticFar(g const *Graph, m *ir.Module, n const *Node) far {
+	if g.Statics[n.Imm].Const {
+		p := lw.emit(m, ir.Inst{Op: ir.OpAddrGlobal, A: lw.constAt[n.Imm]}, ir.TyRawPtr)
+		return lw.walk(g, m, n, 0, far{p: p, ty: g.Statics[n.Imm].Type})
+	}
 	p := lw.emit(m, ir.Inst{Op: ir.OpAddrGlobal, A: lw.statics}, ir.TyRawPtr)
 	return lw.walk(g, m, n, 0, far{p: p, off: lw.staticAt[n.Imm], ty: g.Statics[n.Imm].Type})
 }
@@ -355,6 +359,7 @@ func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const
 		return lw.narrow(m, lw.number(m, at.p), TUsize), true
 	}
 	if op == NSlice { return lw.cut(g, m, n) }
+	if op == NAs { return a, true }
 	if op == NText {
 		if n.High == 0 { return lw.pack(m, lw.num(m, 0), lw.num(m, 0), 0, 2) }
 		// The result is only the address, so the check of the translation has a term for it.

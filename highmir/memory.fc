@@ -18,6 +18,7 @@
 //   %9: str = text "ab\n"                  constant bytes
 //   %10: u8 = elem %9[%i]                  a byte of a text
 //   %11: usize = copy %2, %6               as if through a second buffer; gives the smaller length
+//   %13: ptr(T) = as %1                    an address with its own type again, after ptr()
 //   %12: str = concat (%9, %9)             also str_of %s and bytes_of %t: always new memory
 //
 // Nothing says where an object lives, and nothing frees it: a plan does both. The sizes come
@@ -40,7 +41,7 @@ const (
 	firstBase  u64 = 65536 // of the addresses that unsafe_addr shows
 )
 
-func isMemory(op u8) bool { return (op >= NNil && op <= NVarAddr) || (op >= NText && op <= NStrData) }
+func isMemory(op u8) bool { return (op >= NNil && op <= NVarAddr) || (op >= NText && op <= NAs) }
 func isUnsafe(op u8) bool { return op >= NCast && op <= NStrData }
 
 // IsMemory and IsUnsafe are for other packages.
@@ -128,6 +129,9 @@ func (g *Graph) Concat(r u32, list const []u32) u32 { start := g.withArgs(list);
 func (g *Graph) StrOf(r u32, s u32) u32 { return g.value(g.add(r, Node{Op: NStrOf, A: s}, TStr)) }
 func (g *Graph) BytesOf(r u32, s u32) u32 { ty := g.SliceOf(TU8); return g.value(g.add(r, Node{Op: NBytesOf, A: s}, ty)) }
 
+// As gives an address its type back: the object at `p` must have an `elem`. TNone makes ptr().
+func (g *Graph) As(r u32, p u32, elem u32) u32 { ty := g.Ptr(elem); return g.value(g.add(r, Node{Op: NAs, A: p}, ty)) }
+
 // Unsafe adds one of the operations NCast to NStrData.
 func (g *Graph) Unsafe(r u32, op u8, a u32, b u32, ty u32) u32 { return g.value(g.add(r, Node{Op: op, A: a, B: b}, ty)) }
 
@@ -171,7 +175,7 @@ func (c *Check) storable(g const *Graph, ty u32) bool {
 		k = g.KindOf(ty)
 		if k == TKNone || k == TKNamed { return c.fail(g, EType, 0, "a type has a name but no definition") }
 	}
-	if isPlain(ty) || k == TKPtr { return true }
+	if isPlain(ty) || k == TKPtr || k == TKFn { return true }
 	if g.IsAggregate(ty) { return c.typeIn(g, ty, MaxObjectLeaves+1, maxNest) }
 	return c.fail(g, EType, 0, "an object has numbers, bool, addresses, slices, texts, structures and array values")
 }
@@ -272,7 +276,7 @@ func (c *Check) memory(g const *Graph, n const *Node) bool {
 	if op == NStrData { return c.useIs(g, n.A, TStr) && c.dstIs(g, TPtrU8) }
 	if !c.useMem(g, n.A, TKPtr, "must be an address") { return false }
 	if op == NPtrInt { return c.dstIs(g, TUsize) }
-	if op == NCast { return dk == TKPtr || c.fail(g, EType, 0, "the result is an address") }
+	if op == NCast || op == NAs { return dk == TKPtr || c.fail(g, EType, 0, "the result is an address") }
 	if op == NPtrAdd { return c.useIs(g, n.B, TUsize) && c.dstIs(g, g.TypeOf(n.A)) }
 	if !c.useIs(g, n.B, TUsize) { return false }
 	elem := g.Types[g.TypeOf(n.A)].Elem
@@ -303,6 +307,7 @@ type object struct {
 	node  u32
 	raw   bool // reached through package unsafe: also readable as bytes
 	text  bool // the constant texts of the graph
+	fixed bool // a constant
 }
 
 // SliceMax is the largest capacity of a slice whose elements have `each` bytes. So the length of
@@ -345,6 +350,7 @@ func (in *Interp) prepare(g const *Graph) bool {
 	in.objs[in.objTop] = object{ty: TU8, count: g.TextLen, size: g.TextLen, base: in.baseTop, text: true, raw: true}
 	in.baseTop = roundUp(in.baseTop+u64(g.TextLen)+16, 16)
 	in.objTop++
+	in.constants(g)
 	in.objFirst = in.objTop
 	in.effects = 0
 	return true
@@ -418,7 +424,7 @@ func (in *Interp) loadLeaf(g const *Graph, o u32, off u32, ty u32, f u32, id u32
 	if !in.objs[o].text {
 		c, cty, inner, ok := in.cellOf(g, o, off)
 		if ok && inner == 0 && in.leafSize(g, cty) == n && g.isPtr(cty) == g.isPtr(ty) {
-			if cty == ty || g.isPtr(ty) { return in.cells[c], true }
+			if cty == ty || g.isPtr(ty) || g.SameRep(cty, ty) { return in.cells[c], true }
 			if in.objs[o].raw { return Extend(ty, in.cells[c], in.lay.Word), true }
 		}
 		if !in.objs[o].raw { return 0, in.stop(RunInvalid, TrapNone, f, id) }
@@ -431,9 +437,9 @@ func (in *Interp) loadLeaf(g const *Graph, o u32, off u32, ty u32, f u32, id u32
 
 func (in *Interp) storeLeaf(g const *Graph, o u32, off u32, ty u32, v u64, f u32, id u32) bool {
 	n := in.leafSize(g, ty)
-	if in.objs[o].text || u64(off)+u64(n) > u64(in.objs[o].size) { return in.stop(RunInvalid, TrapNone, f, id) }
+	if in.objs[o].text || in.objs[o].fixed || u64(off)+u64(n) > u64(in.objs[o].size) { return in.stop(RunInvalid, TrapNone, f, id) }
 	c, cty, inner, ok := in.cellOf(g, o, off)
-	if ok && inner == 0 && in.leafSize(g, cty) == n && g.isPtr(cty) == g.isPtr(ty) && (cty == ty || g.isPtr(ty) || in.objs[o].raw) {
+	if ok && inner == 0 && in.leafSize(g, cty) == n && g.isPtr(cty) == g.isPtr(ty) && (cty == ty || g.isPtr(ty) || g.SameRep(cty, ty) || in.objs[o].raw) {
 		in.cells[c] = v
 		if cty != ty && !g.isPtr(ty) { in.cells[c] = Extend(cty, v, in.lay.Word) }
 		return true
@@ -561,6 +567,7 @@ func (in *Interp) memory(g const *Graph, base u32, n const *Node, a u64, b u64, 
 		if !ok || !in.moveBytes(g, p, in.parts[u32(a)], size, f, id) { return 0, false }
 		return in.pack(p, size, size, g.Leaves(dst), f, id)
 	}
+	if op == NAs { in.used(a); return a, true }
 	return in.unsafe_(g, n, a, b, f, id)
 }
 
@@ -689,13 +696,7 @@ func (p *Parser) memory(g *Graph, t const []byte, r u32, op u8, ty u32) bool {
 	if op == NText {
 		if p.tok.kind != tkText { return p.fail("expected a text in quotes") }
 		n.Imm = g.TextLen
-		for i := p.tok.a; i < p.tok.b; i++ {
-			b := t[i]
-			if b == '\\' && i+2 < p.tok.b+1 { b = digitOf(t[i+1])*16 + digitOf(t[i+2]); i += 2 }
-			if usize(g.TextLen) >= MaxTextBuf { g.Full = true; break }
-			g.Texts[g.TextLen] = b
-			g.TextLen++
-		}
+		if !p.keepQuoted(g, t) { return false }
 		n.High = g.TextLen - n.Imm
 		p.next(t)
 	} else if op == NVarAddr {

@@ -217,6 +217,8 @@ const (
 	NRawStr  u8 = 87 // Dst = text of B bytes at address A
 	NStrData u8 = 88 // Dst = address of the bytes of text A
 
+	NAs      u8 = 89 // Dst = address A as the address of another type; the object must have it
+
 	MaxTasks     u32   = 255
 	MaxRules     usize = 1024
 	MaxAtoms     usize = 4096
@@ -338,6 +340,8 @@ type Graph struct {
 	AtomCount   u32
 	Statics     [MaxStatics]Static
 	StaticCount u32
+	Consts      [MaxConsts]Cell // the content of constants, see constant.fc
+	ConstN      u32
 	Texts       [MaxTextBuf]byte // the bytes of all NText
 	TextLen     u32
 	Names       [MaxNameBuf]byte
@@ -368,6 +372,7 @@ func (g *Graph) Reset() {
 	g.ParamCount = 0
 	g.NameLen = 0
 	g.StaticCount = 0
+	g.ConstN = 0
 	g.TextLen = 0
 	g.Full = false
 }
@@ -416,6 +421,13 @@ func (g *Graph) Fn(params const []u32, result u32) u32 { return g.FnWithout(para
 
 // FnWithout is a function type that excludes effects.
 func (g *Graph) FnWithout(params const []u32, result u32, excl u32) u32 {
+	for i := firstType; i < g.TypeCount; i++ {
+		t := g.Types[i]
+		if t.Kind != TKFn || t.Elem != g.Erase(result) || t.Len != u32(len(params)) || t.Excl != excl { continue }
+		same := true
+		for k := u32(0); k < t.Len && same; k++ { same = g.Args[t.Pred+k] == g.Erase(params[k]) }
+		if same { return i }
+	}
 	start := g.ArgCount
 	if usize(start)+len(params) > MaxArgs { g.Full = true; return TNone }
 	for i := usize(0); i < len(params); i++ { g.Args[start+u32(i)] = g.Erase(params[i]) }
@@ -437,11 +449,9 @@ func (g const *Graph) SameRep(a u32, b u32) bool {
 		var open samePairs
 		return g.sameMemory(a, b, &open, 64)
 	}
-	if x.Kind != TKFn || x.Elem != y.Elem { return false }
-	for i := u32(0); i < x.Len; i++ {
-		if g.Args[x.Pred+i] != g.Args[y.Pred+i] { return false }
-	}
-	return true
+	if x.Kind != TKFn { return false }
+	var open samePairs
+	return g.sameMemory(a, b, &open, 64)
 }
 
 // Refine builds {v: base | pred(v)}.

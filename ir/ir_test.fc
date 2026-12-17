@@ -379,6 +379,22 @@ func TestStaticGlobalInitAndRelocs(t *testing.T) {
 	}
 	modB.GlobalRelocs[2].Offset = 16
 
+	// An address of 4 bytes keeps its size in the binary form, and it may end at the last byte.
+	modA.GlobalRelocs[2].Bytes = 4
+	modA.GlobalRelocs[2].Offset = 20
+	nBin, okEnc = ir.EncodeBinary(&modA, binBuf[:])
+	if !okEnc || !ir.DecodeBinary(binBuf[:nBin], &modB) || modB.GlobalRelocs[2].Bytes != 4 || modB.GlobalRelocs[2].Kind != ir.GRelocFunc || modB.GlobalRelocs[1].Bytes != 0 {
+		t.Error("the size of an address of 4 bytes does not survive the binary form")
+	}
+	vr4 := ir.ValidateModule(&modB)
+	if !vr4.OK { t.Error("an address of 4 bytes at offset 20 of 24 must validate") }
+	modB.GlobalRelocs[2].Bytes = 3
+	vr3 := ir.ValidateModule(&modB)
+	if vr3.OK { t.Error("an address of 3 bytes must not validate") }
+	modA.GlobalRelocs[2].Bytes = 0
+	modA.GlobalRelocs[2].Offset = 16
+	modB.GlobalRelocs[2].Bytes = 0
+
 	// Negative 3: invalid function target must fail validation
 	modB.GlobalRelocs[2].Target = 999
 	vrBadFn := ir.ValidateModule(&modB)

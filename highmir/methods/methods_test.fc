@@ -1,0 +1,155 @@
+package methods_test with Globals
+
+// Tables of methods as constants: a call through an address that a load gives, `as` for the
+// receiver, texts and other variables in the content, and an interface value in an object. The
+// interpreter, the machine of tasks and EvalVM must agree, for words of 32 and 64 bits.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+var g highmir.Graph
+var g2 highmir.Graph
+var chk highmir.Check
+var lw highmir.Lowering
+var pa highmir.Parser
+var pr highmir.Printer
+var cmp highmir.Comparer
+var it highmir.Interp
+var mc highmir.Machine
+var m ir.Module
+var ssa ir.SSAWork
+var vm eval.VM
+var ids highmir.Identity
+var out [65536]byte
+var again [65536]byte
+
+const program = "type @t = struct(usize, usize, u32, u8, u8, u8, u8, ptr(), ptr(u8), i32, i32)\n" +
+	"type @tab = struct(ptr(@t), ptr(@t), u32, fn(ptr()) -> i64, fn(ptr(), i64) -> str)\n" +
+	"\n" +
+	"const @type.a: struct(usize, usize, u32, u8, u8, u8, u8, ptr(), ptr(u8), i32, i32) = (8, 0, 1, 0, 8, 8, 2, 0, 0, 0, 0)\n" +
+	"const @type.b: struct(usize, usize, u32, u8, u8, u8, u8, ptr(), ptr(u8), i32, i32) = (16, 0, 2, 0, 8, 8, 25, 0, 0, 0, 0)\n" +
+	"const @iface: struct(usize, usize, u32, u8, u8, u8, u8, ptr(), ptr(u8), i32, i32) = (16, 16, 3, 0, 8, 8, 20, 0, 0, 0, 0)\n" +
+	"const @tab.a: struct(ptr(@t), ptr(@t), u32, fn(ptr()) -> i64, fn(ptr(), i64) -> str) = (@iface, @type.a, 1, &@a.get, &@a.name)\n" +
+	"const @tab.b: struct(ptr(@t), ptr(@t), u32, fn(ptr()) -> i64, fn(ptr(), i64) -> str) = (@iface, @type.b, 2, &@b.get, &@b.name)\n" +
+	"const @names: array(2, str) = (\"one\", \"three\")\n" +
+	"var @kept: struct(ptr(@tab), ptr())\n" +
+	"\n" +
+	"func @a.get(%0: ptr()) -> i64 {\n  %1: ptr(i64) = as %0\n  %2: i64 = load %1\n  ret %2\n}\n" +
+	"\n" +
+	"func @a.name(%0: ptr(), %1: i64) -> str {\n  %2: usize = const 0\n  %3: str = var_get @names[%2]\n  ret %3\n}\n" +
+	"\n" +
+	"func @b.get(%0: ptr()) -> i64 {\n  %1: ptr(struct(i64, i64)) = as %0\n  %2: struct(i64, i64) = load %1\n  %3: i64 = field %2, 0\n  %4: i64 = field %2, 1\n  %5: i64 = mul.wrap %3, %4\n  ret %5\n}\n" +
+	"\n" +
+	"func @b.name(%0: ptr(), %1: i64) -> str {\n  %2: usize = const 1\n  %3: str = var_get @names[%2]\n  %4: str = text \"!\"\n  %5: str = concat (%3, %4)\n  ret %5\n}\n" +
+	"\n" +
+	"func @f(%0: u8) -> i64 {\n" +
+	"  %1: u8 = const 3\n" +
+	"  %2: bool = ult %0, %1\n" +
+	"  %3: i64 = convert.wrap %0\n" +
+	"  %4: struct(ptr(@tab), ptr()) = if %2 {\n" +
+	"    %5: ptr(i64) = new\n" +
+	"    store %5, %3\n" +
+	"    %6: ptr(@tab) = var_addr @tab.a\n" +
+	"    %7: ptr() = as %5\n" +
+	"    %8: struct(ptr(@tab), ptr()) = make (%6, %7)\n" +
+	"    yield %8\n" +
+	"  } else {\n" +
+	"    %9: ptr(struct(i64, i64)) = new\n" +
+	"    %10: i64 = const 7\n" +
+	"    %11: struct(i64, i64) = make (%3, %10)\n" +
+	"    store %9, %11\n" +
+	"    %12: ptr(@tab) = var_addr @tab.b\n" +
+	"    %13: ptr() = as %9\n" +
+	"    %14: struct(ptr(@tab), ptr()) = make (%12, %13)\n" +
+	"    yield %14\n" +
+	"  }\n" +
+	"  var_set @kept, %4\n" +
+	"  %15: struct(ptr(@tab), ptr()) = var_get @kept\n" +
+	"  %16: ptr(@tab) = field %15, 0\n" +
+	"  %17: ptr() = field %15, 1\n" +
+	"  %18: usize = const 3\n" +
+	"  %19: ptr(fn(ptr()) -> i64) = addr %16[%18]\n" +
+	"  %20: fn(ptr()) -> i64 = load %19\n" +
+	"  %21: i64 = call_indirect %20(%17)\n" +
+	"  %22: usize = const 4\n" +
+	"  %23: ptr(fn(ptr(), i64) -> str) = addr %16[%22]\n" +
+	"  %24: fn(ptr(), i64) -> str = load %23\n" +
+	"  %25: str = call_indirect %24(%17, %21)\n" +
+	"  %26: usize = field %25, 1\n" +
+	"  %27: i64 = convert.wrap %26\n" +
+	"  %28: i64 = const 1000\n" +
+	"  %29: i64 = mul.wrap %21, %28\n" +
+	"  %30: i64 = add.wrap %29, %27\n" +
+	"  %31: usize = const 1\n" +
+	"  %32: ptr(ptr(@t)) = addr %16[%31]\n" +
+	"  %33: ptr(@t) = load %32\n" +
+	"  %34: ptr(@t) = var_addr @type.b\n" +
+	"  %35: bool = eq %33, %34\n" +
+	"  %36: i64 = if %35 {\n" +
+	"    %37: i64 = const 100000\n" +
+	"    %38: i64 = add.wrap %30, %37\n" +
+	"    yield %38\n" +
+	"  } else {\n" +
+	"    yield %30\n" +
+	"  }\n" +
+	"  ret %36\n" +
+	"}\n"
+
+func TestMethodTablesAreConstants(t *testing.T) {
+	if !highmir.Parse(const []byte(program), &g, &pa) { t.Error(string(pa.Message())); return }
+	if !highmir.Validate(&g, &chk) { t.Error(string(chk.Message(0))); return }
+	n, ok := highmir.Print(&g, &pr, out[:])
+	// The printed text has the effects; printed again, it does not change.
+	if !ok || !highmir.Parse(out[:n], &g2, &pa) || !highmir.Validate(&g2, &chk) { t.Error("print"); return }
+	k, _ := highmir.Print(&g2, &pr, again[:])
+	if k != n || !ir.BytesEq(again[:k], out[:n]) { t.Error("the text changes") }
+	if !highmir.Parse(out[:n], &g2, &pa) || !highmir.Equal(&g, &g2, &cmp) { t.Error("equal") }
+	if !ids.Compute(&g) { t.Error("identity") }
+	f, _ := g.FindFunc(const []byte("f"))
+	lw.HeapBytes = 65536
+	for w := u32(32); w <= 64; w = w * 2 {
+		lay := highmir.Words(w)
+		if !highmir.Lower(&g, lay, &m, &lw, "methods") { t.Error(lw.Error); return }
+		vr, sr := ir.ValidateModuleStrict(&m, &ssa)
+		if !vr.OK || !sr.OK { t.Error("strict"); return }
+		for a := u64(0); a < 8; a++ {
+			args := [1]u64{a}
+			low := [1]i64{i64(a)}
+			want := i64(a*1000 + 3)
+			if a >= 3 { want = i64(a*7*1000 + 6 + 100000) }
+			r := it.Run(&g, lay, f, args[:], 100000)
+			q := mc.Run(&g, lay, f, args[:], 100000)
+			l := vm.Run(&m, f, low[:], 1000000)
+			if r.Status != highmir.RunOk || i64(r.Value) != want || q.Status != highmir.RunOk || i64(q.Value) != want || !l.OK || l.IntVal != want {
+				var b [128]byte
+				k := usize(0)
+				vals := [4]u64{a, r.Value, u64(l.TrapCode), u64(l.IntVal)}
+				for i := usize(0); i < 4; i++ { ir.BufAppendU64(b[:], &k, vals[i]); ir.BufAppendStr(b[:], &k, " ") }
+				t.Error(string(b[:k]))
+				return
+			}
+		}
+	}
+}
+
+func refuses(t *testing.T, text string, why string) {
+	if !highmir.Parse(const []byte(text), &g, &pa) { t.Error(string(pa.Message())); return }
+	if highmir.Validate(&g, &chk) { t.Error(why); return }
+	var b [256]byte
+	n := usize(0)
+	msg := chk.Message(0)
+	found := false
+	for i := usize(0); i+len(why) <= len(msg) && !found; i++ { found = ir.BytesEqStr(msg[i:i+len(why)], why) }
+	if !found { ir.BufAppendBytes(b[:], &n, msg); t.Error(string(b[:n])) }
+}
+
+func TestConstantsAreChecked(t *testing.T) {
+	refuses(t, "const @x: u8 = (300)\n", "does not fit its type")
+	refuses(t, "const @x: struct(u8, u8) = (1)\n", "one item for each scalar part")
+	refuses(t, "const @x: fn(u8) -> u8 = (&@f)\n\nfunc @f(%0: u16) -> u8 {\n  %1: u8 = const 0\n  ret %1\n}\n", "does not fit its type")
+	refuses(t, "const @x: u8 = (1)\n\nfunc @f() {\n  %0: u8 = const 2\n  var_set @x, %0\n  ret\n}\n", "a constant cannot change")
+}

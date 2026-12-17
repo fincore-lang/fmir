@@ -156,7 +156,7 @@ func (c *Check) typeIn(g const *Graph, ty u32, limit u32, depth u32) bool decrea
 	if t.Kind == TKStruct && (t.Len > MaxParts || u64(t.Pred)+u64(t.Len) > u64(g.ArgCount)) { return c.fail(g, EType, 0, "a structure has up to 4096 fields") }
 	for k := u32(0); k < t.Len; k++ {
 		p := g.PartType(ty, k)
-		if g.IsAggregate(p) { if !c.typeIn(g, p, limit, depth-1) { return false } } else if !isPlain(p) && !g.isPtr(p) { return c.fail(g, EType, 0, "the parts of a structure are bool, numbers, addresses, slices, texts, structures and arrays") }
+		if g.IsAggregate(p) { if !c.typeIn(g, p, limit, depth-1) { return false } } else if !isPlain(p) && !g.isPtr(p) && g.KindOf(p) != TKFn { return c.fail(g, EType, 0, "the parts of a structure are bool, numbers, addresses, slices, texts, structures and arrays") }
 		if t.Kind == TKVec { break }
 	}
 	return true
@@ -332,6 +332,13 @@ func (lw *Lowering) fill(g const *Graph, m *ir.Module, ty u32, p u32) (u32, bool
 // the function would have too many parameters, every structure goes through memory.
 func (g const *Graph) limitOf(f u32) u32 {
 	var n u32 = 0
+	// Values from MaxFuncs on stand for a function type: a call through a value has no function.
+	if usize(f) >= MaxFuncs {
+		t := g.Types[f-u32(MaxFuncs)]
+		for k := u32(0); k < t.Len; k++ { if ty := g.Args[t.Pred+k]; !g.IsAggregate(ty) || g.Leaves(ty) > byAddress { n++ } else { n += g.Leaves(ty) } }
+		if n >= maxWords { return 1 }
+		return byAddress
+	}
 	for k := u32(0); k < g.Funcs[f].ParamCount; k++ { if ty := g.TypeOf(g.Param(f, k)); !g.IsAggregate(ty) || g.Leaves(ty) > byAddress { n++ } else { n += g.Leaves(ty) } }
 	if n >= maxWords { return 1 }
 	return byAddress

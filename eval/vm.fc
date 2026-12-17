@@ -115,6 +115,8 @@ type VM struct {
 	cur         u32
 	bigTop      u32
 	cut         bool // the last global has only its start here
+	lost        bool // a global has no room at all; it starts at VMMaxMem
+	cutAt       u32 // start of the global that is cut; the texts end before it
 	Far         bool // an access behind that: the run says nothing
 	strTop      u32
 	strAt       [ir.MaxStrs]u32 // place of a constant text, 0 = not used yet
@@ -139,6 +141,7 @@ func (vm *VM) Reset(m const *ir.Module) {
 	vm.cur = 0
 	var gcur u32 = VMGlobBase
 	vm.cut = false
+	vm.lost = false
 	vm.Far = false
 	vm.strTop = 0
 	for gi := u32(0); gi < m.GlobalCount; gi++ {
@@ -146,25 +149,58 @@ func (vm *VM) Reset(m const *ir.Module) {
 		if sz < 8 { sz = 8 }
 		gcur = (gcur + 7) & ^u32(7)
 		if gcur+sz > VMStackBase {
-			// A global beyond the memory gives a trap at its first use.
+			// A global beyond the memory starts at VMMaxMem: its first use says nothing (Far).
 			vm.GlobAddrs[gi] = u32(VMMaxMem)
 			if usize(vm.bigTop)+usize(sz) <= VMMaxMem { vm.GlobAddrs[gi] = vm.bigTop; vm.bigTop = (vm.bigTop + sz + 7) & ^u32(7) } else if !vm.cut && usize(vm.bigTop)+2*VMText <= VMMaxMem {
 				// First room for the constant texts, then what is left for the global.
 				vm.cut = true
 				vm.strTop = vm.bigTop
 				vm.GlobAddrs[gi] = vm.bigTop + u32(VMText)
+				vm.cutAt = vm.GlobAddrs[gi]
 				vm.bigTop = u32(VMMaxMem)
 			}
+			if vm.GlobAddrs[gi] == u32(VMMaxMem) { vm.lost = true }
 			continue
 		}
 		vm.GlobAddrs[gi] = gcur
 		gcur += sz
 	}
+	// Initial bytes, then the addresses in them.
+	for gi := u32(0); gi < m.GlobalCount; gi++ {
+		g := m.Globals[gi]
+		at := vm.GlobAddrs[gi]
+		if g.InitConst == 0 || g.InitConst-1 >= m.Strings.StrCount || usize(at) >= VMMaxMem { continue }
+		b := m.Strings.Slice(g.InitConst - 1)
+		for k := usize(0); k < len(b) && usize(at)+k < VMMaxMem; k++ { vm.Mem[usize(at)+k] = b[k] }
+	}
+	for ri := u32(0); ri < m.GlobalRelocCount; ri++ {
+		r := m.GlobalRelocs[ri]
+		if r.GlobalID >= m.GlobalCount { continue }
+		var v i64 = 0
+		if r.Kind == ir.GRelocGlobal && r.Target < m.GlobalCount { v = i64(vm.GlobAddrs[r.Target]) + r.Addend } else if r.Kind == ir.GRelocFunc { v = vmFuncBase + i64(r.Target) + r.Addend } else if r.Kind == ir.GRelocStr && r.Target < m.Strings.StrCount { v = i64(vm.textAt(m, r.Target)) + r.Addend }
+		var nb u32 = 8
+		if r.Bytes != 0 { nb = u32(r.Bytes) }
+		_ = vm.writeU64(vm.GlobAddrs[r.GlobalID]+r.Offset, nb, u64(v))
+	}
+}
+
+// textAt places a constant text in memory once, and gives its address; 0 when there is no room.
+func (vm *VM) textAt(m const *ir.Module, id u32) u32 {
+	if vm.strAt[id] != 0 { return vm.strAt[id] }
+	text := m.Strings.Slice(id)
+	at := vm.bigTop
+	if vm.cut { at = vm.strTop }
+	end := (at + u32(len(text)) + 7) & ^u32(7)
+	if usize(end) > VMMaxMem || (vm.cut && end > vm.cutAt) { return 0 }
+	vm.strAt[id] = at
+	for k := usize(0); k < len(text); k++ { vm.Mem[usize(at)+k] = text[k] }
+	if vm.cut { vm.strTop = end } else { vm.bigTop = end }
+	return at
 }
 
 func (vm *VM) readU64(addr u32, sz u32) (u64, bool) {
 	if addr < VMGlobBase || usize(addr)+usize(sz) > VMMaxMem {
-		if vm.cut && usize(addr)+usize(sz) > VMMaxMem { vm.Far = true }
+		if (vm.cut || vm.lost) && usize(addr)+usize(sz) > VMMaxMem { vm.Far = true }
 		return 0, false
 	}
 	// Check linear/RC heap UAF
@@ -193,7 +229,7 @@ func (vm *VM) readU64(addr u32, sz u32) (u64, bool) {
 
 func (vm *VM) writeU64(addr u32, sz u32, v u64) bool {
 	if addr < VMGlobBase || usize(addr)+usize(sz) > VMMaxMem {
-		if vm.cut && usize(addr)+usize(sz) > VMMaxMem { vm.Far = true }
+		if (vm.cut || vm.lost) && usize(addr)+usize(sz) > VMMaxMem { vm.Far = true }
 		return false
 	}
 	if addr >= VMHeapBase && addr < VMHeapEnd {
@@ -740,15 +776,7 @@ func (vm *VM) run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 			vm.Vals[ins.Dst] = fr.Env
 		} else if op == ir.OpConstBytes && ins.Aux == 0 && ins.A < m.Strings.StrCount {
 			text := m.Strings.Slice(ins.A)
-			if vm.strAt[ins.A] == 0 {
-				at := vm.bigTop
-				if vm.cut { at = vm.strTop }
-				end := (at + u32(len(text)) + 7) & ^u32(7)
-				if usize(end) > VMMaxMem || (vm.cut && end > vm.GlobAddrs[m.GlobalCount-1]) { return Result{Trap: true, TrapCode: 5, Steps: step} }
-				vm.strAt[ins.A] = at
-				for k := usize(0); k < len(text); k++ { vm.Mem[usize(at)+k] = text[k] }
-				if vm.cut { vm.strTop = end } else { vm.bigTop = end }
-			}
+			if vm.textAt(m, ins.A) == 0 { return Result{Trap: true, TrapCode: 5, Steps: step} }
 			vm.Vals[ins.Dst] = i64(vm.strAt[ins.A])
 			vm.Meta[ins.Dst] = i64(len(text))
 		} else if op == ir.OpFatMake {

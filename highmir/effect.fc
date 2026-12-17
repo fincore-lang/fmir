@@ -96,10 +96,19 @@ func (g const *Graph) onlyLocal(n const *Node, f u32) bool {
 
 // effectsOf adds the effects of all nodes of `f`.
 func (g const *Graph) effectsOf(f u32) u32 {
+	return g.effectsIn(g.Funcs[f].Body, f, MaxDepth+1)
+}
+
+func (g const *Graph) effectsIn(r u32, f u32, depth u32) u32 decreases(depth) {
+	if depth == 0 { return EffAll }
 	var e u32 = 0
-	for id := u32(1); id < g.NodeCount; id++ {
-		n := g.Nodes[id]
-		if g.Regions[n.In].Func == f { e |= g.effectOf(&n, f) }
+	id := g.Regions[r].First
+	for at := u32(0); at < g.NodeCount && id != 0; at++ {
+		n := &g.Nodes[id]
+		e |= g.effectOf(n, f)
+		if n.Then != 0 { e |= g.effectsIn(n.Then, f, depth-1) }
+		if n.Else != 0 { e |= g.effectsIn(n.Else, f, depth-1) }
+		id = n.Next
 	}
 	return e
 }
@@ -113,9 +122,11 @@ func (g *Graph) InferEffects() {
 	for f := u32(0); f < g.FuncCount; f++ { if !g.Funcs[f].Stated { g.Funcs[f].Effects = 0 } }
 	for round := u32(0); round <= g.FuncCount*EffCount; round++ {
 		changed := false
-		for f := u32(0); f < g.FuncCount; f++ {
+		for id := u32(1); id < g.NodeCount; id++ {
+			n := g.Nodes[id]
+			f := g.Regions[n.In].Func
 			if g.Funcs[f].Stated { continue }
-			e := g.Funcs[f].Effects | g.effectsOf(f)
+			e := g.Funcs[f].Effects | g.effectOf(&n, f)
 			if e != g.Funcs[f].Effects { g.Funcs[f].Effects = e; changed = true }
 		}
 		if !changed { break }

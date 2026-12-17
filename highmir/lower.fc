@@ -67,6 +67,8 @@ type Lowering struct {
 	kept  u32 // global with the slots of PlaceStatic
 	statics u32 // global with the variables of the program, see static.fc
 	staticAt [MaxStatics]u32 // first byte of each
+	constAt  [MaxStatics]u32 // global of a constant
+	bytes    [65536]byte // content of a constant
 	// Bytes of OpAlloca for each function: objects and local arrays, and other slots.
 	FrameObjects [MaxFuncs]u32
 	FrameSlots   [MaxFuncs]u32
@@ -84,8 +86,9 @@ type frameSlot struct {
 func lowType(g const *Graph, ty u32, word u32) u32 {
 	if g.Erase(ty) == TBool { return ir.TyBool }
 	if ty == TBytes { return ir.TyRawPtr }
-	if g.isPtr(ty) { return lowInt(TUsize, word) }
-	if g.KindOf(ty) == TKFn || isToken(g.KindOf(ty)) { return ir.TyI64 }
+	// A function value is an address: one word, as a pointer, in a register and in memory.
+	if g.isPtr(ty) || g.KindOf(ty) == TKFn { return lowInt(TUsize, word) }
+	if isToken(g.KindOf(ty)) { return ir.TyI64 }
 	return lowInt(g.Erase(ty), word)
 }
 
@@ -353,7 +356,10 @@ func (lw *Lowering) slots(g const *Graph, m *ir.Module, pl const *Plan, r u32, d
 			if hasBody(n.Op) && !lw.slots(g, m, pl, n.Then, depth-1) { return false }
 			if n.Op == NCase && !lw.slots(g, m, pl, n.Else, depth-1) { return false }
 		} else if n.Op == NCallInd {
-			if pl.Active { lw.newSlot(g, m, n.Dst) }
+			if n.Dst != 0 { lw.newSlot(g, m, n.Dst) }
+			for k := u32(0); k < n.ArgCount; k++ {
+				if ty := g.TypeOf(g.Args[n.ArgStart+k]); g.inMemory(u32(MaxFuncs)+g.TypeOf(n.A), ty) { lw.argAt[n.ArgStart+k] = lw.area(g, m, ty) }
+			}
 		} else if g.needsArea(&n) {
 			lw.slot[n.Dst] = lw.area(g, m, g.TypeOf(n.A))
 		} else if n.Op == NAlloc {
@@ -403,9 +409,16 @@ func (lw *Lowering) num(m *ir.Module, k i64) u32 { return m.EmitConstInt(lw.bloc
 
 func (lw *Lowering) at(m *ir.Module) build { return build{fid: lw.fid, block: lw.block, bits: lw.lay.Word} }
 
-func (lw *Lowering) call(g const *Graph, m *ir.Module, pl const *Plan, n const *Node, id u32, callee u32) u32 {
+// paramType is the type of parameter `k` of a function, or of a function type for a callee from MaxFuncs on.
+func (g const *Graph) paramType(callee u32, k u32) u32 {
+	if usize(callee) >= MaxFuncs { t := g.Types[callee-u32(MaxFuncs)]; if k < t.Len { return g.Args[t.Pred+k] }; return TNone }
+	return g.TypeOf(g.Param(callee, k))
+}
+
+// call calls `callee`, or the address `code` when it is not 0; then `callee` is MaxFuncs plus the function type.
+func (lw *Lowering) call(g const *Graph, m *ir.Module, pl const *Plan, n const *Node, id u32, callee u32, code u32) u32 {
 	for k := u32(0); k+1 < n.ArgCount; k++ {
-		if g.TypeOf(g.Param(callee, k)) != TBytes { continue }
+		if g.paramType(callee, k) != TBytes { continue }
 		from := g.TypeOf(g.Args[n.ArgStart+k])
 		var size u32 = 0
 		if g.IsAggregate(from) { size = lw.address(m, lw.leaf[lw.low[g.Args[n.ArgStart+k]]+1]) } else { size = lw.num(m, i64(g.Types[from].Len)) }
@@ -418,14 +431,14 @@ func (lw *Lowering) call(g const *Graph, m *ir.Module, pl const *Plan, n const *
 	var addr [64]u32
 	for k := u32(0); k < n.ArgCount && k < 64; k++ {
 		ty := g.TypeOf(g.Args[n.ArgStart+k])
-		if g.TypeOf(g.Param(callee, k)) == TBytes && g.IsAggregate(ty) { addr[k] = lw.pointer(m, lw.leaf[lw.low[g.Args[n.ArgStart+k]]]) } else if g.inMemory(callee, ty) { addr[k] = lw.place(m, lw.argAt[n.ArgStart+k]) }
+		if g.paramType(callee, k) == TBytes && g.IsAggregate(ty) { addr[k] = lw.pointer(m, lw.leaf[lw.low[g.Args[n.ArgStart+k]]]) } else if g.inMemory(callee, ty) { addr[k] = lw.place(m, lw.argAt[n.ArgStart+k]) }
 	}
 	start := m.ArgCount
 	var more u32 = 0
 	var result u32 = 0
 	if g.IsAggregate(g.TypeOf(n.Dst)) { result = lw.place(m, lw.slot[n.Dst]); start = m.ArgCount }
 	for k := u32(0); k < n.ArgCount && k < 64; k++ {
-		if g.TypeOf(g.Param(callee, k)) == TBytes && addr[k] != 0 { _ = m.AddArg(addr[k]); continue }
+		if g.paramType(callee, k) == TBytes && addr[k] != 0 { _ = m.AddArg(addr[k]); continue }
 		more += lw.argument(g, m, callee, g.Args[n.ArgStart+k], addr[k]) - 1
 	}
 	if result != 0 { _ = m.AddArg(result); more++ }
@@ -434,37 +447,42 @@ func (lw *Lowering) call(g const *Graph, m *ir.Module, pl const *Plan, n const *
 			if lw.extra[i].node == id { _ = m.AddArg(lw.extra[i].low); more++ }
 		}
 	}
+	op := ir.OpCall
+	a := callee
+	if code != 0 { op = ir.OpCallIndirect; a = lw.pointer(m, code) }
 	if result != 0 {
-		_ = lw.emit(m, ir.Inst{Op: ir.OpCall, A: callee, B: start, C: n.ArgCount + more}, ir.TyVoid)
+		_ = lw.emit(m, ir.Inst{Op: op, A: a, B: start, C: n.ArgCount + more}, ir.TyVoid)
 		return lw.restore(g, m, n.Dst)
 	}
-	if n.Dst == 0 { return lw.emit(m, ir.Inst{Op: ir.OpCall, A: callee, B: start, C: n.ArgCount + more}, ir.TyVoid) }
-	return lw.emit(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: callee, B: start, C: n.ArgCount + more}, lowType(g, g.TypeOf(n.Dst), lw.lay.Word))
+	if n.Dst == 0 { return lw.emit(m, ir.Inst{Op: op, A: a, B: start, C: n.ArgCount + more}, ir.TyVoid) }
+	return lw.emit(m, ir.Inst{Op: op, Aux: 1, A: a, B: start, C: n.ArgCount + more}, lowType(g, g.TypeOf(n.Dst), lw.lay.Word))
 }
 
-// indirect compares the number of the function with each function of this type.
+// indirect calls a function value. With a short list of targets from the plan it compares the
+// address with each and calls directly; else it calls the address.
 func (lw *Lowering) indirect(g const *Graph, m *ir.Module, pl const *Plan, f u32, n const *Node, id u32) (u32, bool) {
-	t := g.Types[g.TypeOf(n.A)]
-	ty := lowType(g, g.TypeOf(n.Dst), lw.lay.Word)
+	pseudo := u32(MaxFuncs) + g.TypeOf(n.A)
+	first, count := pl.TargetsOf(id)
+	if count == 0 || n.Dst != 0 && lw.slot[n.Dst] == 0 { return lw.call(g, m, pl, n, id, pseudo, lw.low[n.A]), true }
 	join := m.AddBlock(f, ir.HintNone)
-	res := lw.slot[n.Dst]
-	for h := u32(0); h < g.FuncCount; h++ {
-		same := g.Funcs[h].ParamCount == t.Len && g.Funcs[h].Result != TNone && !g.Funcs[h].Extern && g.SameRep(g.Erase(g.Funcs[h].Result), t.Elem)
-		for k := u32(0); k < t.Len && same; k++ { same = g.SameRep(g.Erase(g.TypeOf(g.Param(h, k))), g.Args[t.Pred+k]) }
-		if !same || pl.Hidden(h) > 0 { continue }
+	for k := u32(0); k < count; k++ {
+		h := pl.Targets[first+k]
 		yes := m.AddBlock(f, ir.HintNone)
 		no := m.AddBlock(f, ir.HintNone)
 		if no == 0 { lw.Error = "Low-MIR block table is full"; return 0, false }
-		c := m.EmitCmp(lw.block, ir.CmpEq, lw.low[n.A], lw.num(m, i64(h)+1))
+		code := lw.narrow(m, lw.number(m, lw.emit(m, ir.Inst{Op: ir.OpFuncAddr, A: h}, ir.TyRawPtr)), TUsize)
+		c := m.EmitCmp(lw.block, ir.CmpEq, lw.low[n.A], code)
 		_ = lw.emit(m, ir.Inst{Op: ir.OpCondBr, A: c, B: yes, C: no}, ir.TyVoid)
 		lw.block = yes
-		v := lw.call(g, m, pl, n, id, h)
-		_ = lw.emit(m, ir.Inst{Op: ir.OpStore, TypeID: ty, A: res, B: v}, ir.TyVoid)
+		v := lw.call(g, m, pl, n, id, h, 0)
+		if n.Dst != 0 { lw.save(g, m, n.Dst, v) }
 		lw.jump(m, join)
 		lw.block = no
 	}
+	// The plan names every target that the analysis allows.
 	_ = lw.emit(m, ir.Inst{Op: ir.OpUnreachable}, ir.TyVoid)
 	lw.block = join
+	if n.Dst == 0 { return 0, true }
 	return lw.restore(g, m, n.Dst), true
 }
 
@@ -546,7 +564,7 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			lw.enter(g, m, g.TypeOf(n.Dst), a, "refined value")
 			v = a
 		} else if op == NCall {
-			v = lw.call(g, m, pl, &n, id, n.Callee)
+			v = lw.call(g, m, pl, &n, id, n.Callee, 0)
 			if canSuspend(g, n.Callee) { lw.cancelled(g, m, f) }
 		} else if op == NAlloc {
 			v = lw.slot[n.Dst]
@@ -620,11 +638,11 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 			x, ok := lw.taskNode(g, m, f, &n, id)
 			if !ok { return false }
 			v = x
-		} else if op == NCallInd && pl.Active {
+		} else if op == NCallInd {
 			x, ok := lw.indirect(g, m, pl, f, &n, id)
 			if !ok { return false }
 			v = x
-		} else if op == NFuncRef && pl.Active { v = lw.num(m, i64(n.Callee)+1) } else if op == NRead || op == NWrite { v = lw.regionBuf(g, m, &n) } else if isMemory(op) {
+		} else if op == NFuncRef { v = lw.narrow(m, lw.number(m, lw.emit(m, ir.Inst{Op: ir.OpFuncAddr, A: n.Callee}, ir.TyRawPtr)), TUsize) } else if op == NRead || op == NWrite { v = lw.regionBuf(g, m, &n) } else if isMemory(op) {
 			x, ok := lw.memory(g, m, pl, &n, id)
 			if !ok { return false }
 			v = x
@@ -680,7 +698,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 			}
 			if k < fn.ParamCount { words++ }
 			simple := ty == TNone || ty == TBytes || isPlain(g.Erase(ty)) || g.isPtr(ty) || isToken(g.KindOf(ty))
-			if !simple && (!pl.Active || g.KindOf(ty) != TKFn) { lw.Error = "function values and relations as parameters and results have no translation without a plan"; return false }
+			if !simple && g.KindOf(ty) != TKFn { lw.Error = "relations as parameters and results have no translation"; return false }
 		}
 		if words > 64 { lw.Error = "the parameters of a function have more than 64 parts"; return false }
 		n := u32(0)

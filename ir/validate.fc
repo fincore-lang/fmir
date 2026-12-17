@@ -61,7 +61,12 @@ func ValidateModule(m *Module) ValidateResult {
 			valErr(m, &res, 0, 0, "fmir-validate: GlobalReloc requires read-only global with InitConst")
 		}
 		gsz := m.Types.SizeOf(g.TypeID)
-		if u64(r.Offset)+8 > u64(gsz) {
+		var rb u64 = 8
+		if r.Bytes != 0 { rb = u64(r.Bytes) }
+		if r.Bytes != 0 && r.Bytes != 2 && r.Bytes != 4 {
+			valErr(m, &res, 0, 0, "fmir-validate: GlobalReloc address size is not 2, 4 or 8")
+		}
+		if u64(r.Offset)+rb > u64(gsz) {
 			valErr(m, &res, 0, 0, "fmir-validate: GlobalReloc offset out of bounds")
 		}
 		if r.Kind == GRelocGlobal {
