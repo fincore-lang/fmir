@@ -1,0 +1,127 @@
+; End-to-end tests for suspending one-shot delimited continuations
+; (non-tail-resumptive handle, generators with early stop, cooperative fibers, nested handlers),
+; compiled and executed natively via K1b.
+
+(effect @cont.Step
+  (op emit {:params [[x u64]] :ret u64}))
+
+(effect @gen.Yield
+  (op put {:params [[x u64]] :ret u64}))
+
+(effect @nest.Outer
+  (op ask {:params [[x u64]] :ret u64}))
+
+(effect @nest.Inner
+  (op tag {:params [[y u64]] :ret u64}))
+
+; 1) Non-tail-resumptive handler (code AFTER resume across 3 nested performs):
+;    Base return: (1+10) + (2+10) + (3+10) = 36
+;    Unwind x=3: 36*2 + 3 = 75
+;    Unwind x=2: 75*2 + 2 = 152
+;    Unwind x=1: 152*2 + 1 = 305
+(func @cont.threeSteps {:ret u64 :effects [@cont.Step]}
+  (let a u64 (perform @cont.Step.emit 1))
+  (let b u64 (perform @cont.Step.emit 2))
+  (let c u64 (perform @cont.Step.emit 3))
+  (ret (add.wrap (add.wrap a b) c)))
+
+(func @test.cont.NonTailResumptive {:ret u8 :effects [Alloc State]}
+  (let res u64
+    (handle
+      (do (yield (call @cont.threeSteps)))
+      [@cont.Step
+        (op emit [x] k
+          (let r u64 (resume k (add.wrap x 10)))
+          (yield (add.wrap (mul.wrap r 2) x)))]))
+  (if (!= res 305) (do (ret 1)))
+  (ret 0))
+
+; 2) Generator suspending across a nested helper call stack + early termination without resume:
+;    Yields 1, 2, 3, 4, 5; handler stops early at x > 3 returning 1000 -> 1 + 2 + 3 + 1000 = 1006
+(func @gen.emitOne {:params [[v u64]] :ret u64 :effects [@gen.Yield]}
+  (ret (perform @gen.Yield.put v)))
+
+(func @gen.range5 {:ret u64 :effects [@gen.Yield]}
+  (let _ u64
+    (loop [[i u64 1]]
+      (if (> i 5) (do (break 0)))
+      (let _ u64 (call @gen.emitOne i))
+      (next (add.wrap i 1))))
+  (ret 0))
+
+(func @test.cont.GeneratorEarlyStop {:ret u8 :effects [Alloc State]}
+  (let total u64
+    (handle
+      (do (yield (call @gen.range5)))
+      [@gen.Yield
+        (op put [x] k
+          (if (> x 3)
+            (do (yield 1000))
+            (do
+              (let rest u64 (resume k 0))
+              (yield (add.wrap rest x)))))]))
+  (if (!= total 1006) (do (ret 1)))
+  (ret 0))
+
+; 3) Cooperative fibers: two independent fibers interleaved round-robin on separate 64 KiB stacks,
+;    preserving their local stack variables across yields.
+(func @cont.fiberA {:params [[base u64]] :ret u64 :effects [State]}
+  (let loc u64 base)
+  (let r1 u64 (cont.yield loc))
+  (let loc2 u64 (add.wrap loc r1))
+  (let r2 u64 (cont.yield loc2))
+  (let loc3 u64 (add.wrap loc2 r2))
+  (ret (add.wrap loc3 100)))
+
+(func @cont.fiberB {:params [[base u64]] :ret u64 :effects [State]}
+  (let loc u64 base)
+  (let r1 u64 (cont.yield loc))
+  (let loc2 u64 (add.wrap loc r1))
+  (let r2 u64 (cont.yield loc2))
+  (let loc3 u64 (add.wrap loc2 r2))
+  (ret (add.wrap loc3 200)))
+
+(func @test.cont.CooperativeFibers {:ret u8 :effects [Alloc State]}
+  (let fA (ptr u8) (cont.start @cont.fiberA 10))
+  (let fB (ptr u8) (cont.start @cont.fiberB 20))
+  (if (cont.done fA) (do (ret 1)))
+  (if (cont.done fB) (do (ret 2)))
+  (if (!= (cont.val fA) 10) (do (ret 3)))
+  (if (!= (cont.val fB) 20) (do (ret 4)))
+  ; Step 1: interleave A then B
+  (let dA1 bool (cont.resume fA 1))
+  (if (or dA1 (!= (cont.val fA) 11)) (do (ret 5)))
+  (let dB1 bool (cont.resume fB 3))
+  (if (or dB1 (!= (cont.val fB) 23)) (do (ret 6)))
+  ; Step 2: resume A to completion, then B to completion
+  (let dA2 bool (cont.resume fA 2))
+  (if (or (not dA2) (!= (cont.val fA) 113)) (do (ret 7)))
+  (let dB2 bool (cont.resume fB 4))
+  (if (or (not dB2) (!= (cont.val fB) 227)) (do (ret 8)))
+  (ret 0))
+
+; 4) Nested suspending handlers (outer + inner, both non-tail-resumptive):
+;    body: ask(5)=6 + tag(7)=14 => 20; inner adds +10 => 30; outer adds +100 => 130.
+(func @nest.work {:ret u64 :effects [@nest.Outer @nest.Inner]}
+  (let a u64 (perform @nest.Outer.ask 5))
+  (let b u64 (perform @nest.Inner.tag 7))
+  (ret (add.wrap a b)))
+
+(func @test.cont.NestedSuspendingHandlers {:ret u8 :effects [Alloc State]}
+  (let res u64
+    (handle
+      (do
+        (let inner u64
+          (handle
+            (do (yield (call @nest.work)))
+            [@nest.Inner
+              (op tag [y] k
+                (let r u64 (resume k (mul.wrap y 2)))
+                (yield (add.wrap r 10)))]))
+        (yield inner))
+      [@nest.Outer
+        (op ask [x] k
+          (let r u64 (resume k (add.wrap x 1)))
+          (yield (add.wrap r 100)))]))
+  (if (!= res 130) (do (ret 1)))
+  (ret 0))

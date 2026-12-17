@@ -382,6 +382,7 @@
       ; Algebraic effect: resume k [val]
       (if (= op @highmir.NEffResume) (do
         (if (!= a 0) (do (let _ bool (call @highmir.chkUse c g a fn nid))))
+        (call @highmir.chkOpenVal c dst)
         (next (load (addr nd .Next)) @highmir.endNone)))
 
       ; Direct call

@@ -1330,6 +1330,98 @@
     (let nid u32 (call @highmir.Graph.add g r n6 expectTy))
     (ret (call @highmir.Graph.Result g nid))))
 
+  ; resume k [val] as expression (non-tail-resumptive handler: (let r T (resume k v)))
+  (if (call @highmir.spAtomEq p op (text "resume")) (do
+    (let kAtom @highmir.Span (call @highmir.spReadAtom p))
+    (let rlen usize (load (addr p .ResumeNameLen)))
+    (if (= rlen 0) (do (call @highmir.spFail p) (ret 0)))
+    (let expectedK (slice u8) (call @highmir.spSpanSlice p (make (load (addr p .ResumeNameOff)) rlen)))
+    (if (not (call @highmir.sameBytes (call @highmir.spSpanSlice p kAtom) expectedK)) (do
+      (call @highmir.spFail p)
+      (ret 0)))
+    (let rty u32 (load (addr p .ResumeRetTy)))
+    (let nc u8 (call @highmir.spPeek p))
+    (let val u32
+      (if (= nc 41)
+        (do (yield 0))
+        (do (yield (call @highmir.spParseOperand p g (call @highmir.Graph.Erase g rty) d1)))))
+    (let _ bool (call @highmir.spEat p 41))
+    (let resTy u32
+      (if (!= expectTy 0) (do (yield expectTy))
+        (do (if (!= (load (addr p .YieldTy)) 0) (do (yield (load (addr p .YieldTy)))) (do (yield @highmir.TU64))))))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NEffResume))
+    (let n2 @highmir.Node (with n1 .A val))
+    (let nid u32 (call @highmir.Graph.add g r n2 resTy))
+    (ret (call @highmir.Graph.Result g nid))))
+
+  ; cont.start @fn arg -> (ptr u8) ContFrame
+  (if (call @highmir.spAtomEq p op (text "cont.start")) (do
+    (let fnAtom @highmir.Span (call @highmir.spReadAtom p))
+    (let fnSl (slice u8) (call @highmir.spSpanSlice p fnAtom))
+    (let nameSl (slice u8)
+      (if (and (> (len fnSl) 0) (= (load (addr fnSl [0])) 64))
+        (do (yield (slice fnSl 1 (len fnSl) (len fnSl))))
+        (do (yield fnSl))))
+    (let argV u32 (call @highmir.spParseOperand p g @highmir.TU64 d1))
+    (let _ bool (call @highmir.spEat p 41))
+    (let ff @highmir.FoundU32 (call @highmir.Graph.FindFunc g nameSl))
+    (if (not (field ff .Ok)) (do (call @highmir.spFail p) (ret 0)))
+    (let rty u32 (if (!= expectTy 0) (do (yield expectTy)) (do (yield (call @highmir.spMakePtrType g @highmir.TU8)))))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NStart))
+    (let n2 @highmir.Node (with n1 .Callee (field ff .Val)))
+    (let n3 @highmir.Node (with n2 .A argV))
+    (let nid u32 (call @highmir.Graph.add g r n3 rty))
+    (ret (call @highmir.Graph.Result g nid))))
+
+  ; cont.yield val -> u64 (resumed value)
+  (if (call @highmir.spAtomEq p op (text "cont.yield")) (do
+    (let valV u32 (call @highmir.spParseOperand p g @highmir.TU64 d1))
+    (let _ bool (call @highmir.spEat p 41))
+    (let rty u32 (if (!= expectTy 0) (do (yield expectTy)) (do (yield @highmir.TU64))))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NSuspend))
+    (let n2 @highmir.Node (with n1 .A valV))
+    (let nid u32 (call @highmir.Graph.add g r n2 rty))
+    (ret (call @highmir.Graph.Result g nid))))
+
+  ; cont.resume c val -> bool (true if done, false if suspended)
+  (if (call @highmir.spAtomEq p op (text "cont.resume")) (do
+    (let cV u32 (call @highmir.spParseOperand p g 0 d1))
+    (let valV u32 (call @highmir.spParseOperand p g @highmir.TU64 d1))
+    (let _ bool (call @highmir.spEat p 41))
+    (let rty u32 (if (!= expectTy 0) (do (yield expectTy)) (do (yield @highmir.TBool))))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NResume))
+    (let n2 @highmir.Node (with n1 .A cV))
+    (let n3 @highmir.Node (with n2 .B valV))
+    (let nid u32 (call @highmir.Graph.add g r n3 rty))
+    (ret (call @highmir.Graph.Result g nid))))
+
+  ; cont.done c -> bool
+  (if (call @highmir.spAtomEq p op (text "cont.done")) (do
+    (let cV u32 (call @highmir.spParseOperand p g 0 d1))
+    (let _ bool (call @highmir.spEat p 41))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NLive))
+    (let n2 @highmir.Node (with n1 .Mode 0))
+    (let n3 @highmir.Node (with n2 .A cV))
+    (let nid u32 (call @highmir.Graph.add g r n3 @highmir.TBool))
+    (ret (call @highmir.Graph.Result g nid))))
+
+  ; cont.val c -> u64
+  (if (call @highmir.spAtomEq p op (text "cont.val")) (do
+    (let cV u32 (call @highmir.spParseOperand p g 0 d1))
+    (let _ bool (call @highmir.spEat p 41))
+    (let rty u32 (if (!= expectTy 0) (do (yield expectTy)) (do (yield @highmir.TU64))))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NLive))
+    (let n2 @highmir.Node (with n1 .Mode 1))
+    (let n3 @highmir.Node (with n2 .A cV))
+    (let nid u32 (call @highmir.Graph.add g r n3 rty))
+    (ret (call @highmir.Graph.Result g nid))))
+
   ; call @fn args...
   (if (call @highmir.spAtomEq p op (text "call")) (do
     (let fnAtom @highmir.Span (call @highmir.spReadAtom p))
