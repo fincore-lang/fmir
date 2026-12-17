@@ -1,0 +1,73 @@
+; End-to-end tests for declarative self-hosted fverify (Pillar #4 Datalog with Flix lattices),
+; compiled and executed natively via K1b.
+
+; 1) Memory-tier / escape analysis (:max lattice) on real parsed .fms functions:
+;    - local non-escaping (new) -> TierStack (0)
+;    - region-scoped allocation -> TierRegion (1)
+;    - passed to call -> TierPool (2)
+;    - returned (new_slice) -> TierHeap (3)
+(func @test.verify.MemPlanTiers {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @m.sink {:params [[s (slice u8)]] :ret usize} (ret (len s)))\n(func @m.work {:ret (slice u8) :effects [Alloc State]}\n  (let local (ptr u64) (new))\n  (store local 42)\n  (let pooled (slice u8) (new_slice 8 8))\n  (let _ usize (call @m.sink pooled))\n  (let escaped (slice u8) (new_slice 16 16))\n  (let sub (slice u8) (slice escaped 0 8 8))\n  (ret sub))\n"))
+  (let g (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret 1)))
+  (let db (ptr u8) (call @verify.AnalyzeMemPlan g 1))
+  (let vLocal u32 (call @verify.FindAllocVal g 1 0))
+  (let vPooled u32 (call @verify.FindAllocVal g 1 1))
+  (let vEscaped u32 (call @verify.FindAllocVal g 1 2))
+  (if (or (= vLocal 0) (= vPooled 0) (= vEscaped 0)) (do (ret 2)))
+  (if (!= (call @verify.memplan.get_tier db vLocal) @verify.TierStack) (do (ret 3)))
+  (if (!= (call @verify.memplan.get_tier db vPooled) @verify.TierPool) (do (ret 4)))
+  (if (!= (call @verify.memplan.get_tier db vEscaped) @verify.TierHeap) (do (ret 5)))
+  ; Verify TierRegion (1) for region-scoped local allocation
+  (let dbReg (ptr u8) (call @verify.memplan.init))
+  (call @verify.extractMemRegion dbReg g (load (addr g .Funcs [1] .Body)) true 0)
+  (let _ u32 (call @verify.memplan.solve dbReg))
+  (if (!= (call @verify.memplan.get_tier dbReg vLocal) @verify.TierRegion) (do (ret 6)))
+  (if (!= (call @verify.memplan.get_tier dbReg vEscaped) @verify.TierHeap) (do (ret 7)))
+  (ret 0))
+
+; 2) Interval refine analysis (:max lo / :min hi lattices) with branch narrowing:
+;    - variable fd narrowed by (if (<= 1 fd 2) ...) -> [1, 2] -> PROVEN valid for (refine u8 (<= 1 self 2))
+;    - unconstrained variable fd -> [0, 255] -> REJECTED as unproven
+(func @test.verify.RefineIntervalNarrowing {:ret u8 :effects [Alloc State]}
+  (let srcGood str (text "(effect @linux.Syscall (op write {:params [[fd (refine u8 (<= 1 self 2))] [msg str]] :ret usize}))\n(func @m.safeWrite {:params [[fd u8] [msg str]] :ret usize :effects [@linux.Syscall]}\n  (if (<= 1 fd 2) (do\n    (let n usize (perform @linux.Syscall.write fd msg))\n    (ret n)))\n  (ret 0))\n"))
+  (let gGood (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph gGood (bytes_of srcGood))) (do (ret 1)))
+  (if (not (call @verify.CheckRefines gGood)) (do (ret 2)))
+
+  (let srcBad str (text "(effect @linux.Syscall (op write {:params [[fd (refine u8 (<= 1 self 2))] [msg str]] :ret usize}))\n(func @m.unsafeWrite {:params [[fd u8] [msg str]] :ret usize :effects [@linux.Syscall]}\n  (let n usize (perform @linux.Syscall.write fd msg))\n  (ret n))\n"))
+  (let gBad (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph gBad (bytes_of srcBad))) (do (ret 3)))
+  (if (call @verify.CheckRefines gBad) (do (ret 4)))
+  (ret 0))
+
+; 3) Interval refine analysis for non-zero divisor (refine u64 (!= self 0)):
+;    - guarded by (if (!= d 0) ...) -> [1, MAX] -> PROVEN valid
+;    - unguarded -> [0, MAX] -> REJECTED
+(func @test.verify.RefineNonZeroDiv {:ret u8 :effects [Alloc State]}
+  (let srcGood str (text "(func @m.div {:params [[a u64] [b (refine u64 (!= self 0))]] :ret u64} (ret (div a b)))\n(func @m.caller {:params [[a u64] [d u64]] :ret u64}\n  (if (!= d 0) (do (ret (call @m.div a d))))\n  (ret 0))\n"))
+  (let gGood (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph gGood (bytes_of srcGood))) (do (ret 1)))
+  (if (not (call @verify.CheckRefines gGood)) (do (ret 2)))
+
+  (let srcBad str (text "(func @m.div {:params [[a u64] [b (refine u64 (!= self 0))]] :ret u64} (ret (div a b)))\n(func @m.caller {:params [[a u64] [d u64]] :ret u64}\n  (ret (call @m.div a d)))\n"))
+  (let gBad (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph gBad (bytes_of srcBad))) (do (ret 3)))
+  (if (call @verify.CheckRefines gBad) (do (ret 4)))
+  (ret 0))
+
+; 4) Call-graph transitive effect propagation (:or lattice) across mutual recursion:
+;    - @m.even calls @m.odd; @m.odd allocates (Alloc) and calls @m.even
+;    - missing Alloc on @m.even -> CheckCallEffects rejects (false)
+;    - declared Alloc on @m.even -> CheckCallEffects accepts (true)
+(func @test.verify.CallGraphEffectsMutualRecursion {:ret u8 :effects [Alloc State]}
+  (let srcBad str (text "(func @m.even {:params [[n u32]] :ret u32 :effects [State]}\n  (if (= n 0) (do (ret 1)))\n  (ret (call @m.odd (sub.wrap n 1))))\n(func @m.odd {:params [[n u32]] :ret u32 :effects [Alloc State]}\n  (if (= n 0) (do (ret 0)))\n  (let p (ptr u64) (new))\n  (store p 1)\n  (ret (call @m.even (sub.wrap n 1))))\n"))
+  (let gBad (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph gBad (bytes_of srcBad))) (do (ret 1)))
+  (if (call @verify.CheckCallEffects gBad) (do (ret 2)))
+
+  (let srcGood str (text "(func @m.even {:params [[n u32]] :ret u32 :effects [Alloc State]}\n  (if (= n 0) (do (ret 1)))\n  (ret (call @m.odd (sub.wrap n 1))))\n(func @m.odd {:params [[n u32]] :ret u32 :effects [Alloc State]}\n  (if (= n 0) (do (ret 0)))\n  (let p (ptr u64) (new))\n  (store p 1)\n  (ret (call @m.even (sub.wrap n 1))))\n"))
+  (let gGood (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph gGood (bytes_of srcGood))) (do (ret 3)))
+  (if (not (call @verify.CheckCallEffects gGood)) (do (ret 4)))
+  (ret 0))

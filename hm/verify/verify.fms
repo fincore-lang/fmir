@@ -1,0 +1,390 @@
+; Declarative self-hosted verifier and memory-tier planner for High-MIR (.fms),
+; built directly on Pillar #4 ((datalog ...) with Flix monotone lattices :max, :min, :or).
+; Compiled and executed natively by self-hosted K1b.
+
+(const @verify.TierStack u32 0)
+(const @verify.TierRegion u32 1)
+(const @verify.TierPool u32 2)
+(const @verify.TierHeap u32 3)
+
+; ---- 1. Memory-Tier / Escape Analysis (:max lattice) ----
+; Stack(0) < Region(1) < Pool(2) < Heap(3)
+(datalog @verify.memplan
+  {:inputs  [(rel alloc_site [v u32 tier u32])
+             (rel flows      [src u32 dst u32])
+             (rel escapes    [v u32 tier u32])]
+   :outputs [(rel tier       [v u32] {:lattice :max :type u32})]
+   :budget  {:max-tuples 1024}}
+  (rule (tier v t)   (alloc_site v t))
+  (rule (tier v t)   (escapes v t))
+  (rule (tier dst t) (tier src t) (flows src dst))
+  (rule (tier src t) (tier dst t) (flows src dst)))
+
+; ---- 2. Interval Refine Analysis (:max for lower bound, :min for upper bound) ----
+(datalog @verify.intervals
+  {:inputs  [(rel seed_lo  [reg u32 v u32 bound u64])
+             (rel seed_hi  [reg u32 v u32 bound u64])
+             (rel parent   [child u32 par u32])
+             (rel copy_val [src u32 dst u32])]
+   :outputs [(rel lo       [reg u32 v u32] {:lattice :max :type u64})
+             (rel hi       [reg u32 v u32] {:lattice :min :type u64})]
+   :budget  {:max-tuples 1024}}
+  (rule (lo r v b)   (seed_lo r v b))
+  (rule (hi r v b)   (seed_hi r v b))
+  (rule (lo c v b)   (parent c p) (lo p v b))
+  (rule (hi c v b)   (parent c p) (hi p v b))
+  (rule (lo r dst b) (lo r src b) (copy_val src dst))
+  (rule (hi r dst b) (hi r src b) (copy_val src dst)))
+
+; ---- 3. Call-Graph Transitive Effect Propagation (:or lattice) ----
+(datalog @verify.effects
+  {:inputs  [(rel calls  [caller u32 callee u32])
+             (rel direct [fn u32 mask u64])]
+   :outputs [(rel total  [fn u32] {:lattice :or :type u64})]
+   :budget  {:max-tuples 1024}}
+  (rule (total f m) (direct f m))
+  (rule (total f m) (calls f g) (total g m)))
+
+; ---- Extractors & Drivers for @verify.memplan ----
+
+(func @verify.extractMemRegion {:params [[db (ptr u8)] [g (ptr @highmir.Graph)] [rid u32] [inReg bool] [depth u32]] :effects [State]}
+  (if (or (= rid 0) (> depth @highmir.MaxDepth)) (do (ret)))
+  (let reg (ptr @highmir.Region) (addr g .Regions [rid]))
+  (loop [[nid u32 (load (addr reg .First))]]
+    (if (= nid 0) (do (break)))
+    (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+    (let op u8 (load (addr nd .Op)))
+    (let dst u32 (load (addr nd .Dst)))
+    (let a u32 (load (addr nd .A)))
+    (let bv u32 (load (addr nd .B)))
+    ; Allocation sites
+    (if (or (= op @highmir.NAlloc) (= op @highmir.NNew) (= op @highmir.NNewSlice)) (do
+      (let baseTier u32 (if inReg (do (yield @verify.TierRegion)) (do (yield @verify.TierStack))))
+      (call @verify.memplan.add_alloc_site db dst baseTier)))
+    (if (= op @highmir.NRegionBuf) (do
+      (call @verify.memplan.add_alloc_site db dst @verify.TierRegion)))
+    ; Value flow edges
+    (if (or (= op @highmir.NAddr) (= op @highmir.NSlice) (= op @highmir.NWith) (= op @highmir.NWithElem) (= op @highmir.NConv)) (do
+      (if (and (!= a 0) (!= dst 0)) (do (call @verify.memplan.add_flows db a dst)))))
+    ; Escapes: returned or stored into an address
+    (if (and (= op @highmir.NRet) (!= a 0)) (do
+      (call @verify.memplan.add_escapes db a @verify.TierHeap)))
+    (if (and (= op @highmir.NStore) (!= bv 0)) (do
+      (call @verify.memplan.add_escapes db bv @verify.TierHeap)))
+    (if (= op @highmir.NCall) (do
+      (let aStart u32 (load (addr nd .ArgStart)))
+      (let aCnt u32 (load (addr nd .ArgCount)))
+      (loop [[i u32 0]]
+        (if (>= i aCnt) (do (break)))
+        (let av u32 (load (addr g .Args [(add.wrap aStart i)])))
+        (call @verify.memplan.add_escapes db av @verify.TierPool)
+        (next (add.wrap i 1)))))
+    ; Recurse into nested regions
+    (if (= op @highmir.NIf) (do
+      (call @verify.extractMemRegion db g (load (addr nd .Then)) inReg (add.wrap depth 1))
+      (call @verify.extractMemRegion db g (load (addr nd .Else)) inReg (add.wrap depth 1))))
+    (if (= op @highmir.NLoop) (do
+      (call @verify.extractMemRegion db g (load (addr nd .Then)) inReg (add.wrap depth 1))))
+    (if (= op @highmir.NRegion) (do
+      (call @verify.extractMemRegion db g (load (addr nd .Then)) true (add.wrap depth 1))))
+    (if (= op @highmir.NHandle) (do
+      (call @verify.extractMemRegion db g (load (addr nd .Then)) inReg (add.wrap depth 1))))
+    (next (load (addr nd .Next))))
+  (ret))
+
+(func @verify.AnalyzeMemPlan {:params [[g (ptr @highmir.Graph)] [fn u32]] :ret (ptr u8) :effects [Alloc State]}
+  (let db (ptr u8) (call @verify.memplan.init))
+  (call @verify.extractMemRegion db g (load (addr g .Funcs [fn] .Body)) false 0)
+  (let _ u32 (call @verify.memplan.solve db))
+  (ret db))
+
+; Helper: find the Nth allocation ValueID inside function fn (0-indexed) for testing/inspection.
+(func @verify.findAllocInRegion {:params [[g (ptr @highmir.Graph)] [rid u32] [target u32] [seen (ptr u32)] [depth u32]] :ret u32 :effects [State]}
+  (if (or (= rid 0) (> depth @highmir.MaxDepth)) (do (ret 0)))
+  (let reg (ptr @highmir.Region) (addr g .Regions [rid]))
+  (let found u32
+    (loop [[nid u32 (load (addr reg .First))]]
+      (if (= nid 0) (do (break 0)))
+      (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+      (let op u8 (load (addr nd .Op)))
+      (if (or (= op @highmir.NAlloc) (= op @highmir.NNew) (= op @highmir.NNewSlice) (= op @highmir.NRegionBuf)) (do
+        (let cur u32 (load seen))
+        (store seen (add.wrap cur 1))
+        (if (= cur target) (do (break (load (addr nd .Dst)))))))
+      (if (or (= op @highmir.NIf) (= op @highmir.NLoop) (= op @highmir.NRegion) (= op @highmir.NHandle)) (do
+        (let r1 u32 (call @verify.findAllocInRegion g (load (addr nd .Then)) target seen (add.wrap depth 1)))
+        (if (!= r1 0) (do (break r1)))
+        (if (= op @highmir.NIf) (do
+          (let r2 u32 (call @verify.findAllocInRegion g (load (addr nd .Else)) target seen (add.wrap depth 1)))
+          (if (!= r2 0) (do (break r2)))))))
+      (next (load (addr nd .Next)))))
+  (ret found))
+
+(func @verify.FindAllocVal {:params [[g (ptr @highmir.Graph)] [fn u32] [idx u32]] :ret u32 :effects [Alloc State]}
+  (let seen (ptr u32) (new))
+  (store seen 0)
+  (ret (call @verify.findAllocInRegion g (load (addr g .Funcs [fn] .Body)) idx seen 0)))
+
+; ---- Extractors & Checker for @verify.intervals ----
+
+(func @verify.typeMaxU64 {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret u64 :effects [State]}
+  (let e u32 (call @highmir.Graph.Erase g ty))
+  (if (= e @highmir.TBool) (do (ret 1)))
+  (if (= e @highmir.TU8) (do (ret 255)))
+  (if (= e @highmir.TU16) (do (ret 65535)))
+  (if (= e @highmir.TU32) (do (ret 4294967295)))
+  (ret 18446744073709551615))
+
+(func @verify.constValOf {:params [[g (ptr @highmir.Graph)] [vid u32]] :ret @highmir.FoundU64 :effects [State]}
+  (if (= vid 0) (do (let nf @highmir.FoundU64 (make 0 false)) (ret nf)))
+  (let vp (ptr @highmir.Value) (addr g .Values [vid]))
+  (let defN u32 (load (addr vp .Def)))
+  (if (= defN 0) (do (let nf @highmir.FoundU64 (make 0 false)) (ret nf)))
+  (let nd (ptr @highmir.Node) (addr g .Nodes [defN]))
+  (if (!= (load (addr nd .Op)) @highmir.NConst) (do (let nf @highmir.FoundU64 (make 0 false)) (ret nf)))
+  (let cv u64 (call @highmir.join (load (addr nd .Imm)) (load (addr nd .High))))
+  (let hit @highmir.FoundU64 (make cv true))
+  (ret hit))
+
+; Extract branch narrowing facts from condition value condV into region targetReg.
+(func @verify.narrowCond {:params [[db (ptr u8)] [g (ptr @highmir.Graph)] [targetReg u32] [condV u32] [depth u32]] :effects [State]}
+  (if (or (= condV 0) (> depth 16)) (do (ret)))
+  (let vp (ptr @highmir.Value) (addr g .Values [condV]))
+  (let defN u32 (load (addr vp .Def)))
+  (if (= defN 0) (do (ret)))
+  (let nd (ptr @highmir.Node) (addr g .Nodes [defN]))
+  (let op u8 (load (addr nd .Op)))
+  (let a u32 (load (addr nd .A)))
+  (let bv u32 (load (addr nd .B)))
+  (if (= op @highmir.NAnd) (do
+    (call @verify.narrowCond db g targetReg a (add.wrap depth 1))
+    (call @verify.narrowCond db g targetReg bv (add.wrap depth 1))
+    (ret)))
+  (let ca @highmir.FoundU64 (call @verify.constValOf g a))
+  (let cb @highmir.FoundU64 (call @verify.constValOf g bv))
+  (if (= op @highmir.NUle) (do
+    (if (field ca .Ok) (do (call @verify.intervals.add_seed_lo db targetReg bv (field ca .Val))))
+    (if (field cb .Ok) (do (call @verify.intervals.add_seed_hi db targetReg a (field cb .Val))))
+    (ret)))
+  (if (= op @highmir.NUlt) (do
+    (if (field ca .Ok) (do (call @verify.intervals.add_seed_lo db targetReg bv (add.wrap (field ca .Val) 1))))
+    (if (and (field cb .Ok) (> (field cb .Val) 0)) (do (call @verify.intervals.add_seed_hi db targetReg a (sub.wrap (field cb .Val) 1))))
+    (ret)))
+  (if (= op @highmir.NEq) (do
+    (if (field ca .Ok) (do
+      (call @verify.intervals.add_seed_lo db targetReg bv (field ca .Val))
+      (call @verify.intervals.add_seed_hi db targetReg bv (field ca .Val))))
+    (if (field cb .Ok) (do
+      (call @verify.intervals.add_seed_lo db targetReg a (field cb .Val))
+      (call @verify.intervals.add_seed_hi db targetReg a (field cb .Val))))
+    (ret)))
+  (if (= op @highmir.NNe) (do
+    (if (and (field cb .Ok) (= (field cb .Val) 0)) (do
+      (call @verify.intervals.add_seed_lo db targetReg a 1)))
+    (if (and (field ca .Ok) (= (field ca .Val) 0)) (do
+      (call @verify.intervals.add_seed_lo db targetReg bv 1)))
+    (ret)))
+  (ret))
+
+(func @verify.extractIntervalRegion {:params [[db (ptr u8)] [g (ptr @highmir.Graph)] [rid u32] [depth u32]] :effects [State]}
+  (if (or (= rid 0) (> depth @highmir.MaxDepth)) (do (ret)))
+  (let reg (ptr @highmir.Region) (addr g .Regions [rid]))
+  (loop [[nid u32 (load (addr reg .First))]]
+    (if (= nid 0) (do (break)))
+    (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+    (let op u8 (load (addr nd .Op)))
+    (let dst u32 (load (addr nd .Dst)))
+    (let a u32 (load (addr nd .A)))
+    (if (= op @highmir.NConst) (do
+      (let cv u64 (call @highmir.join (load (addr nd .Imm)) (load (addr nd .High))))
+      (call @verify.intervals.add_seed_lo db rid dst cv)
+      (call @verify.intervals.add_seed_hi db rid dst cv)))
+    (if (= op @highmir.NConv) (do
+      (if (and (!= a 0) (!= dst 0)) (do (call @verify.intervals.add_copy_val db a dst)))))
+    (if (= op @highmir.NIf) (do
+      (let th u32 (load (addr nd .Then)))
+      (let el u32 (load (addr nd .Else)))
+      (if (!= th 0) (do
+        (call @verify.intervals.add_parent db th rid)
+        (call @verify.narrowCond db g th a 0)
+        (call @verify.extractIntervalRegion db g th (add.wrap depth 1))))
+      (if (!= el 0) (do
+        (call @verify.intervals.add_parent db el rid)
+        (call @verify.extractIntervalRegion db g el (add.wrap depth 1))))))
+    (if (= op @highmir.NLoop) (do
+      (let th u32 (load (addr nd .Then)))
+      (if (!= th 0) (do
+        (call @verify.intervals.add_parent db th rid)
+        (call @verify.extractIntervalRegion db g th (add.wrap depth 1))))))
+    (if (= op @highmir.NHandle) (do
+      (let th u32 (load (addr nd .Then)))
+      (if (!= th 0) (do
+        (call @verify.intervals.add_parent db th rid)
+        (call @verify.extractIntervalRegion db g th (add.wrap depth 1))))))
+    (next (load (addr nd .Next))))
+  (ret))
+
+; Check whether interval [loV, hiV] statically proves predicate pid on self.
+(func @verify.predConstU64 {:params [[g (ptr @highmir.Graph)] [pid u32]] :ret @highmir.FoundU64 :effects [State]}
+  (if (= pid 0) (do (let nf @highmir.FoundU64 (make 0 false)) (ret nf)))
+  (let pr (ptr @highmir.Pred) (addr g .Preds [pid]))
+  (let op u8 (load (addr pr .Op)))
+  (if (= op @highmir.PU8) (do
+    (let hit @highmir.FoundU64 (make (convert.wrap (load (addr pr .A))) true))
+    (ret hit)))
+  (if (= op @highmir.PWide) (do
+    (let hit @highmir.FoundU64 (make (call @highmir.join (load (addr pr .A)) (load (addr pr .B))) true))
+    (ret hit)))
+  (let nf @highmir.FoundU64 (make 0 false))
+  (ret nf))
+
+(func @verify.intervalProvesPred {:params [[g (ptr @highmir.Graph)] [pid u32] [loV u64] [hiV u64] [depth u32]] :ret bool :effects [State]}
+  (if (or (= pid 0) (> depth 16)) (do (ret true)))
+  (let pr (ptr @highmir.Pred) (addr g .Preds [pid]))
+  (let op u8 (load (addr pr .Op)))
+  (let pa u32 (load (addr pr .A)))
+  (let pb u32 (load (addr pr .B)))
+  (if (= op @highmir.PAnd) (do
+    (let okA bool (call @verify.intervalProvesPred g pa loV hiV (add.wrap depth 1)))
+    (let okB bool (call @verify.intervalProvesPred g pb loV hiV (add.wrap depth 1)))
+    (ret (and okA okB))))
+  (let aPr (ptr @highmir.Pred) (addr g .Preds [pa]))
+  (let bPr (ptr @highmir.Pred) (addr g .Preds [pb]))
+  (let aSelf bool (and (!= pa 0) (= (load (addr aPr .Op)) @highmir.PSelf)))
+  (let bSelf bool (and (!= pb 0) (= (load (addr bPr .Op)) @highmir.PSelf)))
+  (let ca @highmir.FoundU64 (call @verify.predConstU64 g pa))
+  (let cb @highmir.FoundU64 (call @verify.predConstU64 g pb))
+  (if (= op @highmir.PUle) (do
+    (if (and (field ca .Ok) bSelf) (do (ret (>= loV (field ca .Val)))))
+    (if (and aSelf (field cb .Ok)) (do (ret (<= hiV (field cb .Val)))))
+    (ret false)))
+  (if (= op @highmir.PUlt) (do
+    (if (and (field ca .Ok) bSelf) (do (ret (> loV (field ca .Val)))))
+    (if (and aSelf (field cb .Ok)) (do (ret (< hiV (field cb .Val)))))
+    (ret false)))
+  (if (= op @highmir.PNe) (do
+    (if (and aSelf (field cb .Ok) (= (field cb .Val) 0)) (do (ret (> loV 0))))
+    (if (and (field ca .Ok) (= (field ca .Val) 0) bSelf) (do (ret (> loV 0))))
+    (ret false)))
+  (if (= op @highmir.PEq) (do
+    (if (and aSelf (field cb .Ok)) (do (ret (and (= loV (field cb .Val)) (= hiV (field cb .Val))))))
+    (if (and (field ca .Ok) bSelf) (do (ret (and (= loV (field ca .Val)) (= hiV (field ca .Val))))))
+    (ret false)))
+  (ret false))
+
+(func @verify.checkRefineArg {:params [[db (ptr u8)] [g (ptr @highmir.Graph)] [rid u32] [rawPTy u32] [av u32]] :ret bool :effects [State]}
+  (if (< rawPTy @highmir.firstType) (do (ret true)))
+  (if (!= (load (addr g .Types [rawPTy] .Kind)) @highmir.TKRefined) (do (ret true)))
+  (let pid u32 (load (addr g .Types [rawPTy] .Pred)))
+  (let hasLo bool (call @verify.intervals.has_lo db rid av))
+  (let hasHi bool (call @verify.intervals.has_hi db rid av))
+  (if (or (not hasLo) (not hasHi)) (do (ret false)))
+  (let loV u64 (call @verify.intervals.get_lo db rid av))
+  (let hiV u64 (call @verify.intervals.get_hi db rid av))
+  (ret (call @verify.intervalProvesPred g pid loV hiV 0)))
+
+(func @verify.checkRefinesRegion {:params [[db (ptr u8)] [g (ptr @highmir.Graph)] [rid u32] [depth u32]] :ret bool :effects [State]}
+  (if (or (= rid 0) (> depth @highmir.MaxDepth)) (do (ret true)))
+  (let reg (ptr @highmir.Region) (addr g .Regions [rid]))
+  (let ok bool
+    (loop [[nid u32 (load (addr reg .First))]]
+      (if (= nid 0) (do (break true)))
+      (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+      (let op u8 (load (addr nd .Op)))
+      (if (= op @highmir.NCall) (do
+        (let callee u32 (load (addr nd .Callee)))
+        (let aStart u32 (load (addr nd .ArgStart)))
+        (let aCnt u32 (load (addr nd .ArgCount)))
+        (let cOk bool
+          (loop [[i u32 0]]
+            (if (>= i aCnt) (do (break true)))
+            (let av u32 (load (addr g .Args [(add.wrap aStart i)])))
+            (let rawPTy u32 (call @highmir.Graph.TypeOf g (call @highmir.Graph.Param g callee i)))
+            (if (not (call @verify.checkRefineArg db g rid rawPTy av)) (do (break false)))
+            (next (add.wrap i 1))))
+        (if (not cOk) (do (break false)))))
+      (if (= op @highmir.NPerform) (do
+        (let oid u32 (load (addr nd .Callee)))
+        (let opRec (ptr @highmir.EffectOp) (addr g .EffectOps [oid]))
+        (let pStart u32 (load (addr opRec .ParamStart)))
+        (let aStart u32 (load (addr nd .ArgStart)))
+        (let aCnt u32 (load (addr nd .ArgCount)))
+        (let pOk bool
+          (loop [[i u32 0]]
+            (if (>= i aCnt) (do (break true)))
+            (let av u32 (load (addr g .Args [(add.wrap aStart i)])))
+            (let rawPTy u32 (load (addr g .Args [(add.wrap pStart i)])))
+            (if (not (call @verify.checkRefineArg db g rid rawPTy av)) (do (break false)))
+            (next (add.wrap i 1))))
+        (if (not pOk) (do (break false)))))
+      (if (= op @highmir.NIf) (do
+        (if (not (call @verify.checkRefinesRegion db g (load (addr nd .Then)) (add.wrap depth 1))) (do (break false)))
+        (if (not (call @verify.checkRefinesRegion db g (load (addr nd .Else)) (add.wrap depth 1))) (do (break false)))))
+      (if (or (= op @highmir.NLoop) (= op @highmir.NHandle)) (do
+        (if (not (call @verify.checkRefinesRegion db g (load (addr nd .Then)) (add.wrap depth 1))) (do (break false)))))
+      (next (load (addr nd .Next)))))
+  (ret ok))
+
+; CheckRefines runs the Datalog interval lattice analysis on every function in g
+; and statically verifies all refine contracts at call/perform sites.
+(func @verify.CheckRefines {:params [[g (ptr @highmir.Graph)]] :ret bool :effects [Alloc State]}
+  (let fcnt u32 (load (addr g .FuncCount)))
+  (let ok bool
+    (loop [[fn u32 0]]
+      (if (>= fn fcnt) (do (break true)))
+      (let db (ptr u8) (call @verify.intervals.init))
+      (let bodyR u32 (load (addr g .Funcs [fn] .Body)))
+      (let pcnt u32 (load (addr g .Funcs [fn] .ParamCount)))
+      (loop [[i u32 0]]
+        (if (>= i pcnt) (do (break)))
+        (let pv u32 (call @highmir.Graph.Param g fn i))
+        (let pty u32 (call @highmir.Graph.TypeOf g pv))
+        (call @verify.intervals.add_seed_lo db bodyR pv 0)
+        (call @verify.intervals.add_seed_hi db bodyR pv (call @verify.typeMaxU64 g pty))
+        (next (add.wrap i 1)))
+      (call @verify.extractIntervalRegion db g bodyR 0)
+      (let _ u32 (call @verify.intervals.solve db))
+      (if (not (call @verify.checkRefinesRegion db g bodyR 0)) (do (break false)))
+      (next (add.wrap fn 1))))
+  (ret ok))
+
+; ---- Extractors & Checker for @verify.effects ----
+
+(func @verify.extractCallEdges {:params [[db (ptr u8)] [g (ptr @highmir.Graph)] [fn u32] [rid u32] [depth u32]] :effects [State]}
+  (if (or (= rid 0) (> depth @highmir.MaxDepth)) (do (ret)))
+  (let reg (ptr @highmir.Region) (addr g .Regions [rid]))
+  (loop [[nid u32 (load (addr reg .First))]]
+    (if (= nid 0) (do (break)))
+    (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+    (let op u8 (load (addr nd .Op)))
+    (if (= op @highmir.NCall) (do
+      (call @verify.effects.add_calls db fn (load (addr nd .Callee)))))
+    (if (= op @highmir.NIf) (do
+      (call @verify.extractCallEdges db g fn (load (addr nd .Then)) (add.wrap depth 1))
+      (call @verify.extractCallEdges db g fn (load (addr nd .Else)) (add.wrap depth 1))))
+    (if (or (= op @highmir.NLoop) (= op @highmir.NHandle) (= op @highmir.NRegion)) (do
+      (call @verify.extractCallEdges db g fn (load (addr nd .Then)) (add.wrap depth 1))))
+    (next (load (addr nd .Next))))
+  (ret))
+
+; CheckCallEffects propagates direct machine effects across the full call graph (including
+; mutual recursion) using the :or lattice, and verifies every function's declared :effects covers it.
+(func @verify.CheckCallEffects {:params [[g (ptr @highmir.Graph)]] :ret bool :effects [Alloc State]}
+  (let db (ptr u8) (call @verify.effects.init))
+  (let fcnt u32 (load (addr g .FuncCount)))
+  (loop [[fn u32 0]]
+    (if (>= fn fcnt) (do (break)))
+    (let bodyR u32 (load (addr g .Funcs [fn] .Body)))
+    (let directEff u32 (call @highmir.RegionEffects g bodyR 0))
+    (call @verify.effects.add_direct db fn (convert.wrap directEff))
+    (call @verify.extractCallEdges db g fn bodyR 0)
+    (next (add.wrap fn 1)))
+  (let _ u32 (call @verify.effects.solve db))
+  (let ok bool
+    (loop [[fn u32 0]]
+      (if (>= fn fcnt) (do (break true)))
+      (let inferred u64 (call @verify.effects.get_total db fn))
+      (let declared u64 (convert.wrap (load (addr g .Funcs [fn] .Effects))))
+      (if (!= (bit_and inferred (bit_not declared)) 0) (do (break false)))
+      (next (add.wrap fn 1))))
+  (ret ok))
