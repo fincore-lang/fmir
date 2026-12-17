@@ -6,22 +6,24 @@ on:
   pull_request:
 
 jobs:
-  build-and-test:
+  selfhost:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Checkout FinCore compiler
+      - name: Checkout fmir
         uses: actions/checkout@v4
         with:
-          repository: fincore-lang/fincore
-          path: .fincore
-      - name: Build FinCore compiler
+          path: fmir
+      - name: Checkout sibling repos
         run: |
-          make -C .fincore finc
-          echo "$GITHUB_WORKSPACE/.fincore/bin" >> "$GITHUB_PATH"
-      - name: Build and test fMIR
+          git clone --depth 1 https://github.com/fincore-lang/fcodegen.git fcodegen
+          git clone --depth 1 https://github.com/fincore-lang/fsolve.git fsolve
+          git clone --depth 1 https://github.com/fincore-lang/ecosystem.git ecosystem
+      - name: Setup Zig 0.17.1 (bootstrap seed)
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build fms2zig seed and run self-host + K1 fixed-point suite
         run: |
           set -euo pipefail
-          finc version
-          FINC=finc make all
-          ./bin/fmir version
+          ZIG=zig make -C fmir build
+          FINCORE_WORKSPACE="$PWD" python3 ecosystem/selfhost/check.py
