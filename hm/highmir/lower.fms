@@ -25,6 +25,7 @@
   [LoopSlots (array u32 @highmir.MaxLowerLoopSlots)]
   [LoopSlotTys (array u32 @highmir.MaxLowerLoopSlots)]
   [LoopSlotTop u32]
+  [TextsGid u32]
   [OK bool]))
 
 (func @highmir.lwType {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret u32 :effects [State]}
@@ -525,11 +526,27 @@
             (let _ u32 (call @ir.Module.Emit m bid ia))
             (let nextTy u32 (if (>= curTy @highmir.firstType) (do (yield (load (addr g .Types [curTy] .Elem)))) (do (yield curTy))))
             (next (add.wrap i 1) nxtPtr nextTy)))
-        (if (call @highmir.lwIsAgg g dty)
+        (if (= (load (addr nd .Mode)) 1)
           (do (store (addr st .ValMap [dst]) elemP))
-          (do
-            (let lv u32 (call @highmir.lwEmitLoad m bid ldstTy elemP 0))
-            (store (addr st .ValMap [dst]) lv)))
+          (do (if (= (call @highmir.Graph.Erase g dty) @highmir.TStr)
+            (do
+              (let offV u32 (call @highmir.lwEmitLoad m bid @ir.TyU64 elemP 0))
+              (let lenV u32 (call @highmir.lwEmitLoad m bid @ir.TyU64 elemP 8))
+              (let tp u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+              (let tag @ir.Inst (make @ir.OpAddrGlobal 0 0 tp @ir.TyRawPtr (load (addr st .TextsGid)) 0 0 0 0))
+              (let _ u32 (call @ir.Module.Emit m bid tag))
+              (let sp u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+              (let sia @ir.Inst (make @ir.OpIndexAddr 0 0 sp @ir.TyRawPtr tp offV 1 0 0))
+              (let _ u32 (call @ir.Module.Emit m bid sia))
+              (let fv u32 (call @ir.Module.NewVal m @ir.TyStr))
+              (let fm @ir.Inst (make @ir.OpFatMake 0 0 fv @ir.TyStr sp lenV lenV 0 0))
+              (let _ u32 (call @ir.Module.Emit m bid fm))
+              (store (addr st .ValMap [dst]) fv))
+            (do (if (call @highmir.lwIsAgg g dty)
+              (do (store (addr st .ValMap [dst]) elemP))
+              (do
+                (let lv u32 (call @highmir.lwEmitLoad m bid ldstTy elemP 0))
+                (store (addr st .ValMap [dst]) lv)))))))
         (next (load (addr nd .Next)))))
 
       ; --- Aggregates (make, field, with, elem, with_elem) ---
@@ -1874,37 +1891,114 @@
   (store (addr st .OK) true)
   (let fcnt u32 (load (addr g .FuncCount)))
 
-  ; Pass 0: emit static constant tables into ir.Module globals
+  ; Pass 0a: emit string text pool into ir.Module global if non-empty
+  (let tlen usize (convert.wrap (load (addr g .TextLen))))
+  (if (> tlen 0) (do
+    (let tArrLow u32 (call @ir.TypeTable.InternArray (addr m .Types) @ir.TyU8 (convert.wrap tlen)))
+    (let tgid u32 (call @ir.Module.AddGlobal m (text "texts") tArrLow @ir.AddrConst false false))
+    (let tbuf (slice u8) (slice (addr g .Texts) 0 tlen tlen))
+    (let _ bool (call @ir.Module.SetGlobalInitBytes m tgid tbuf))
+    (store (addr st .TextsGid) tgid)))
+
+  ; Pass 0b: emit static constant tables and mutable globals into ir.Module globals
   (let scnt u32 (load (addr g .StaticCount)))
   (loop [[sid u32 0]]
     (if (>= sid scnt) (do (break)))
     (let srec (ptr @highmir.Static) (addr g .Statics [sid]))
     (let sty u32 (load (addr srec .Type)))
+    (let isConst bool (load (addr srec .Const)))
     (let first u32 (load (addr srec .First)))
     (let cnt u32 (load (addr srec .Count)))
-    (let stride u32 (call @highmir.ElemStride g sty))
-    (let totalBytes usize (mul.wrap (convert.wrap cnt) (convert.wrap stride)))
-    (let arrLow u32 (call @ir.TypeTable.InternArray (addr m .Types) @ir.TyU8 (convert.wrap totalBytes)))
-    (let gid u32 (call @ir.Module.AddGlobal m (text "static") arrLow @ir.AddrConst false false))
-    (if (> totalBytes 0) (do
-      (let ibuf (slice u8) (new_slice totalBytes totalBytes))
-      (loop [[i u32 0]]
-        (if (>= i cnt) (do (break)))
-        (let cellV u64 (load (addr g .Consts [(add.wrap first i)] .V)))
-        (let base usize (mul.wrap (convert.wrap i) (convert.wrap stride)))
-        (loop [[b u32 0]]
-          (if (>= b stride) (do (break)))
-          (let byteVal u8
-            (if (< b 8)
-              (do
-                (let sh u32 (mul.wrap b 8))
-                (yield (convert.wrap (shr cellV sh))))
-              (do (yield 0))))
-          (store (addr ibuf [(add.wrap base (convert.wrap b))]) byteVal)
-          (next (add.wrap b 1)))
-        (next (add.wrap i 1)))
-      (let _ bool (call @ir.Module.SetGlobalInitBytes m gid ibuf))))
-    (store (addr st .StaticMap [sid]) gid)
+    (if (not isConst)
+      (do
+        (let gsz0 u32 (call @highmir.TypeSize g sty 0))
+        (let gsz u32 (if (= gsz0 0) (do (yield 8)) (do (yield gsz0))))
+        (let arrLow u32 (call @ir.TypeTable.InternArray (addr m .Types) @ir.TyU8 gsz))
+        (let gid u32 (call @ir.Module.AddGlobal m (text "global") arrLow @ir.AddrGeneric true false))
+        (store (addr st .StaticMap [sid]) gid))
+      (do
+        (let styE u32 (call @highmir.Graph.Erase g sty))
+        (let elemTy u32 (if (>= styE @highmir.firstType) (do (yield (call @highmir.Graph.Erase g (load (addr g .Types [styE] .Elem))))) (do (yield 0))))
+        (let elemKind u8 (if (>= elemTy @highmir.firstType) (do (yield (load (addr g .Types [elemTy] .Kind)))) (do (yield 0))))
+        (let stride u32 (call @highmir.ElemStride g sty))
+        (if (= elemTy @highmir.TStr)
+          (do
+            (let totalBytes usize (mul.wrap (convert.wrap cnt) 16))
+            (let arrLow u32 (call @ir.TypeTable.InternArray (addr m .Types) @ir.TyU8 (convert.wrap totalBytes)))
+            (let gid u32 (call @ir.Module.AddGlobal m (text "static") arrLow @ir.AddrConst false false))
+            (if (> totalBytes 0) (do
+              (let ibuf (slice u8) (new_slice totalBytes totalBytes))
+              (loop [[i u32 0]]
+                (if (>= i cnt) (do (break)))
+                (let cellV u64 (load (addr g .Consts [(add.wrap first i)] .V)))
+                (let sOff u64 (shr cellV 32))
+                (let sLen u64 (bit_and cellV 4294967295))
+                (let base usize (mul.wrap (convert.wrap i) 16))
+                (loop [[b u32 0]]
+                  (if (>= b 8) (do (break)))
+                  (let sh u32 (mul.wrap b 8))
+                  (store (addr ibuf [(add.wrap base (convert.wrap b))]) (convert.wrap (shr sOff sh)))
+                  (store (addr ibuf [(add.wrap (add.wrap base 8) (convert.wrap b))]) (convert.wrap (shr sLen sh)))
+                  (next (add.wrap b 1)))
+                (next (add.wrap i 1)))
+              (let _ bool (call @ir.Module.SetGlobalInitBytes m gid ibuf))))
+            (store (addr st .StaticMap [sid]) gid))
+          (do (if (= elemKind @highmir.TKStruct)
+            (do
+              (let totalBytes usize (convert.wrap (call @highmir.TypeSize g sty 0)))
+              (let arrLow u32 (call @ir.TypeTable.InternArray (addr m .Types) @ir.TyU8 (convert.wrap totalBytes)))
+              (let gid u32 (call @ir.Module.AddGlobal m (text "static") arrLow @ir.AddrConst false false))
+              (if (> totalBytes 0) (do
+                (let ibuf (slice u8) (new_slice totalBytes totalBytes))
+                (let arrLen u32 (load (addr g .Types [styE] .Len)))
+                (let nf u32 (load (addr g .Types [elemTy] .Len)))
+                (let pred u32 (load (addr g .Types [elemTy] .Pred)))
+                (loop [[row u32 0]]
+                  (if (>= row arrLen) (do (break)))
+                  (let rowBase usize (mul.wrap (convert.wrap row) (convert.wrap stride)))
+                  (loop [[fi u32 0]]
+                    (if (>= fi nf) (do (break)))
+                    (let ci u32 (add.wrap (mul.wrap row nf) fi))
+                    (if (< ci cnt) (do
+                      (let cellV u64 (load (addr g .Consts [(add.wrap first ci)] .V)))
+                      (let fOff usize (add.wrap rowBase (convert.wrap (call @highmir.FieldOffset g elemTy fi))))
+                      (let fSz u32 (call @highmir.TypeSize g (load (addr g .Args [(add.wrap pred fi)])) 0))
+                      (loop [[b u32 0]]
+                        (if (>= b fSz) (do (break)))
+                        (let byteVal u8
+                          (if (< b 8)
+                            (do (yield (convert.wrap (shr cellV (mul.wrap b 8)))))
+                            (do (yield 0))))
+                        (let pos usize (add.wrap fOff (convert.wrap b)))
+                        (if (< pos totalBytes) (do (store (addr ibuf [pos]) byteVal)))
+                        (next (add.wrap b 1)))))
+                    (next (add.wrap fi 1)))
+                  (next (add.wrap row 1)))
+                (let _ bool (call @ir.Module.SetGlobalInitBytes m gid ibuf))))
+              (store (addr st .StaticMap [sid]) gid))
+            (do
+              (let totalBytes usize (mul.wrap (convert.wrap cnt) (convert.wrap stride)))
+              (let arrLow u32 (call @ir.TypeTable.InternArray (addr m .Types) @ir.TyU8 (convert.wrap totalBytes)))
+              (let gid u32 (call @ir.Module.AddGlobal m (text "static") arrLow @ir.AddrConst false false))
+              (if (> totalBytes 0) (do
+                (let ibuf (slice u8) (new_slice totalBytes totalBytes))
+                (loop [[i u32 0]]
+                  (if (>= i cnt) (do (break)))
+                  (let cellV u64 (load (addr g .Consts [(add.wrap first i)] .V)))
+                  (let base usize (mul.wrap (convert.wrap i) (convert.wrap stride)))
+                  (loop [[b u32 0]]
+                    (if (>= b stride) (do (break)))
+                    (let byteVal u8
+                      (if (< b 8)
+                        (do
+                          (let sh u32 (mul.wrap b 8))
+                          (yield (convert.wrap (shr cellV sh))))
+                        (do (yield 0))))
+                    (store (addr ibuf [(add.wrap base (convert.wrap b))]) byteVal)
+                    (next (add.wrap b 1)))
+                  (next (add.wrap i 1)))
+                (let _ bool (call @ir.Module.SetGlobalInitBytes m gid ibuf))))
+              (store (addr st .StaticMap [sid]) gid)))))))
     (next (add.wrap sid 1)))
 
   ; Pass 1: declare all Low-MIR functions

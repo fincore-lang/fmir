@@ -265,7 +265,7 @@
             (if (call @highmir.chkUse c g a fn nid) (do
               (let aty u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g a)))
               (let er u32 (call @highmir.Graph.Erase g rty))
-              (if (!= aty er) (do (call @highmir.chkFail c @highmir.EOperand fn nid a)))
+              (if (not (call @highmir.typeEqual g aty g er 0)) (do (call @highmir.chkFail c @highmir.EOperand fn nid a)))
               (call @highmir.chkRefineArg c g rty a fn nid)))))
         (next (load (addr nd .Next)) @highmir.endAway)))
 
@@ -313,7 +313,7 @@
           (if (call @highmir.chkUse c g initV fn nid) (do
             (let it u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g initV)))
             (let ct u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g carryV)))
-            (if (!= it ct) (do (call @highmir.chkFail c @highmir.EOperand fn nid initV)))))
+            (if (not (call @highmir.typeEqual g it g ct 0)) (do (call @highmir.chkFail c @highmir.EOperand fn nid initV)))))
           (call @highmir.chkOpenVal c carryV)
           (next (add.wrap i 1)))
         (let _ u8 (call @highmir.chkRegion c g (load (addr nd .Then)) fn false true userEffs (add.wrap depth 1)))
@@ -346,7 +346,7 @@
                     (let rawPTy u32 (load (addr g .Args [(add.wrap pStart i)])))
                     (let aty u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g av)))
                     (let pty u32 (call @highmir.Graph.Erase g rawPTy))
-                    (if (!= aty pty) (do (call @highmir.chkFail c @highmir.EOperand fn nid av)))
+                    (if (not (call @highmir.typeEqual g aty g pty 0)) (do (call @highmir.chkFail c @highmir.EOperand fn nid av)))
                     (call @highmir.chkRefineArg c g rawPTy av fn nid)))
                   (next (add.wrap i 1)))))))
         (call @highmir.chkOpenVal c dst)
@@ -406,7 +406,7 @@
                     (let rawPTy u32 (call @highmir.Graph.TypeOf g (call @highmir.Graph.Param g callee i)))
                     (let aty u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g av)))
                     (let pty u32 (call @highmir.Graph.Erase g rawPTy))
-                    (if (!= aty pty) (do (call @highmir.chkFail c @highmir.EOperand fn nid av)))
+                    (if (not (call @highmir.typeEqual g aty g pty 0)) (do (call @highmir.chkFail c @highmir.EOperand fn nid av)))
                     (call @highmir.chkRefineArg c g rawPTy av fn nid)))
                   (next (add.wrap i 1)))))))
         (call @highmir.chkOpenVal c dst)
@@ -419,7 +419,7 @@
         (if (and okA okB (!= op @highmir.NShl) (!= op @highmir.NShr) (or (<= @highmir.NUlt op @highmir.NOr) (<= @highmir.NSlt op @highmir.NBxor))) (do
           (let ta u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g a)))
           (let tb u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g b)))
-          (if (!= ta tb) (do (call @highmir.chkFail c @highmir.EOperand fn nid b)))))
+          (if (not (call @highmir.typeEqual g ta g tb 0)) (do (call @highmir.chkFail c @highmir.EOperand fn nid b)))))
         (call @highmir.chkOpenVal c dst)
         (next (load (addr nd .Next)) @highmir.endNone)))
 
