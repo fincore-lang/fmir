@@ -363,7 +363,7 @@ func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const
 	}
 	if op == NCopy {
 		elem := g.Unfold(g.Types[g.TypeOf(n.A)].Elem)
-		if pl.PoolBytes > 0 && g.HasPointer(elem) { lw.Error = "a copy of addresses has no translation with pools"; return 0, false }
+		if pl.PoolBytes > 0 && g.HasPointer(elem) && !pl.CopiesFree { lw.Error = "a copy of addresses has no translation with pools"; return 0, false }
 		x := lw.low[n.B]
 		to := lw.address(m, lw.leaf[a+1])
 		from := lw.address(m, lw.leaf[x+1])

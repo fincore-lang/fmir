@@ -61,6 +61,7 @@ type Plan struct {
 	ArenaBytes u32 // of the objects in the arena
 	PoolBytes  u32 // size of the global of all pools
 	SlotBytes  u32 // of all slots of PlaceStatic, with a counter for each site
+	CopiesFree bool // no copy of elements has an address of a pool object
 	CountMax   u32 // largest number of owners; one more stops the program
 }
 
@@ -70,6 +71,7 @@ func (p *Plan) Reset() {
 	p.ArenaBytes = 0
 	p.PoolBytes = 0
 	p.SlotBytes = 0
+	p.CopiesFree = false
 	p.CountMax = 65535
 	for i := usize(0); i < MaxNodes; i++ { p.OfNode[i] = 0 }
 	for i := usize(0); i < MaxValues; i++ { p.Managed[i] = false }
