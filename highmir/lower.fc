@@ -13,7 +13,8 @@
 // Objects and variables are in lowermem.fc. Where an object lives is a memory plan, see plan.fc:
 //   frame object      -> OpAlloca; a counter chooses the slot if the plan has several
 //   caller's frame    -> hidden parameters with the addresses, after the other parameters
-//   arena object      -> OpRegionAlloc; OpRegionEnter/Exit in the function of its scope
+//   arena object      -> the next bytes of the global fmir.arena; the function of its scope
+//                        keeps the mark of the arena and puts it back at each return
 //   pool object       -> calls of fmir.take, fmir.retain and fmir.drop, where owner.fc says
 //   heap, or no plan  -> fmir.heap.take
 //   function value    -> its number + 1; an indirect call compares it with each candidate
@@ -52,7 +53,8 @@ type Lowering struct {
 	extraN u32
 	sites [MaxPlanned]u32 // address of the storage in this function, and
 	count [MaxPlanned]u32 // the slot with the number of the next object
-	token u32 // open region of this function
+	mark  u32 // bytes of the arena that were in use when this function opened it, 0 = it did not
+	arena u32 // global: the bytes in use, then the bytes
 	fnTake u32
 	fnRetain u32
 	fnDrop u32
@@ -62,6 +64,7 @@ type Lowering struct {
 	fnMove u32
 	HeapBytes u32 // size of the heap for objects without another place, 0 = none
 	pools u32 // global
+	kept  u32 // global with the slots of PlaceStatic
 	statics u32 // global with the variables of the program, see static.fc
 	staticAt [MaxStatics]u32 // first byte of each
 	// Bytes of OpAlloca for each function: objects and local arrays, and other slots.
@@ -391,6 +394,7 @@ func endsWithYield(g const *Graph, r u32) bool { return g.Nodes[g.Regions[r].Las
 func (lw const *Lowering) Pools() u32 { return lw.pools }
 func (lw const *Lowering) Drop() u32 { return lw.fnDrop }
 func (lw const *Lowering) Take() u32 { return lw.fnTake }
+func (lw const *Lowering) Move() u32 { return lw.fnMove }
 func (lw const *Lowering) Retain() u32 { return lw.fnRetain }
 func (lw const *Lowering) Release() u32 { return lw.fnRelease }
 func (lw const *Lowering) Find() u32 { return lw.fnFind }
@@ -485,7 +489,7 @@ func (lw *Lowering) region(g const *Graph, m *ir.Module, pl const *Plan, f u32, 
 		} else if op == NRet {
 			lw.unwind(g, m, 0, false)
 			lw.enter(g, m, g.Funcs[f].Result, a, "refined function result")
-			if lw.token != 0 { _ = lw.emit(m, ir.Inst{Op: ir.OpRegionExit, A: lw.token}, ir.TyVoid) }
+			if lw.mark != 0 { q := lw.at(m); q.set(m, q.pools(m, lw.arena), 0, ir.TyI64, lw.mark) }
 			if g.IsAggregate(g.Funcs[f].Result) { lw.spill(g, m, g.Funcs[f].Result, a, lw.ret); a = 0 }
 			m.EmitRet(lw.block, a)
 			return true
@@ -711,7 +715,11 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 			lw.fnRelease = emitRelease(m, lw.fnFind)
 			lw.fnDrop = emitDrop(g, lay, m, pl, lw.pools, lw.fnRelease)
 		}
-		m.RegionInitBytes = (pl.ArenaBytes + 4095) & ^u32(4095)
+		lw.kept = 0
+		if pl.SlotBytes > 0 { lw.kept = lw.global(m, "fmir.slots", u64(pl.SlotBytes)) }
+		lw.arena = 0
+		if n := pl.ArenaSize(); n > 0 { lw.arena = lw.global(m, "fmir.arena", n) }
+		if len(lw.Error) > 0 { return false }
 	}
 	if !lw.placeStatics(g, m) || !lw.prepareMemory(g, m, pl) { return false }
 	if lw.Tasks.Used && !lw.prepareTasks(g, m) { return false }
@@ -725,7 +733,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 			for k := u32(0); k < fn.ParamCount; k++ { n += g.words(f, g.TypeOf(g.Param(f, k))) }
 			lw.ret = m.FuncParamVal(f, n)
 		}
-		lw.token = 0
+		lw.mark = 0
 		lw.extraN = 0
 		lw.Tasks.openedN = 0
 		lw.Tasks.deferN = 0
@@ -742,7 +750,7 @@ func LowerPlanned(g const *Graph, lay Layout, pl const *Plan, m *ir.Module, lw *
 			for i := u32(0); i < pl.SiteCnt; i++ {
 				if pl.Sites[i].Func == f && pl.Sites[i].Place == PlaceCaller { lw.sites[i] = m.FuncParamVal(f, k); k++ }
 			}
-			if pl.Opens[f] { lw.token = lw.emit(m, ir.Inst{Op: ir.OpRegionEnter}, ir.TyI64) }
+			if pl.Opens[f] { q := lw.at(m); lw.mark = q.get(m, q.pools(m, lw.arena), 0, ir.TyI64) }
 		}
 		if pl.PoolBytes > 0 {
 			for v := u32(0); v < g.ValueCount; v++ { lw.own.Managed[v] = pl.Managed[v] }

@@ -27,8 +27,11 @@ const (
 	PlaceUnique u8 = 4 // static pool; the only owner returns the slot
 	PlaceRC     u8 = 5 // static pool; the last owner returns the slot
 	PlaceHeap   u8 = 6 // heap of the program; nothing is freed
+	PlaceStatic u8 = 8 // static memory with a slot for each object that can ever exist
+	PlaceNever  u8 = 7 // no execution comes to the allocation; the code stops there
 
 	PoolHeader u32 = 32
+	StaticHeader u32 = 8 // in front of the slots of PlaceStatic: how many are used
 	SlotHeader u32 = 8 // in the pool, for each slot
 	BufHeader  u32 = 8 // in front of a buffer of a region: its length
 	MaxPayload u32 = 65535 // of a buffer of a region
@@ -44,7 +47,7 @@ type Placed struct {
 	Slots  u32 // storage for this number of objects; PlaceArena: not used
 	Stride u32 // the largest object, a multiple of 8 and not 0
 	Scope  u32
-	Pool   u32 // offset of the pool
+	Pool   u32 // offset of the pool, or of the slots in static memory
 }
 
 type Plan struct {
@@ -55,8 +58,9 @@ type Plan struct {
 	Managed    [MaxValues]bool // the value may refer to a pool object
 	Opens      [MaxFuncs]bool  // the function opens an arena region
 	Skip       [MaxFuncs]bool  // the plan does not cover it: a call stops the program
-	ArenaBytes u32 // capacity of the arena
+	ArenaBytes u32 // of the objects in the arena
 	PoolBytes  u32 // size of the global of all pools
+	SlotBytes  u32 // of all slots of PlaceStatic, with a counter for each site
 	CountMax   u32 // largest number of owners; one more stops the program
 }
 
@@ -65,6 +69,7 @@ func (p *Plan) Reset() {
 	p.SiteCnt = 0
 	p.ArenaBytes = 0
 	p.PoolBytes = 0
+	p.SlotBytes = 0
 	p.CountMax = 65535
 	for i := usize(0); i < MaxNodes; i++ { p.OfNode[i] = 0 }
 	for i := usize(0); i < MaxValues; i++ { p.Managed[i] = false }
@@ -127,6 +132,12 @@ func (b *build) set(m *ir.Module, x u32, off u32, ty u32, v u32) {
 func (b *build) must(m *ir.Module, cond u32, kind u8, why string) {
 	_ = b.op(m, ir.Inst{Op: ir.OpAssert, Aux: kind, A: cond, B: m.Strings.InternStr(why)}, ir.TyVoid)
 }
+
+// ArenaHead is the place for the number of bytes in use.
+const ArenaHead i64 = 8
+
+// ArenaSize is the memory of the arena, 0 = the plan has none.
+func (p const *Plan) ArenaSize() u64 { if p.ArenaBytes == 0 { return 0 }; return u64(ArenaHead) + roundUp(u64(p.ArenaBytes), 8) }
 
 func (b *build) jump(m *ir.Module, to u32) { _ = b.op(m, ir.Inst{Op: ir.OpBr, A: to}, ir.TyVoid) }
 func (b *build) fork(m *ir.Module, cond u32, yes u32, no u32) { _ = b.op(m, ir.Inst{Op: ir.OpCondBr, A: cond, B: yes, C: no}, ir.TyVoid) }

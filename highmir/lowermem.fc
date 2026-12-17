@@ -148,6 +148,10 @@ func (lw *Lowering) allocate(m *ir.Module, pl const *Plan, id u32, bytes u32) u3
 		return b.op(m, ir.Inst{Op: ir.OpCall, Aux: 1, A: lw.fnHeap, B: start, C: 1}, ir.TyI64)
 	}
 	s := pl.Sites[k-1]
+	if s.Place == PlaceNever {
+		b.must(m, b.isZero(m, b.num(m, 1)), ir.AssertBounds, "the plan has no place, because this never runs")
+		return b.num(m, 0)
+	}
 	if s.Stride == 0 { return 0 }
 	b.must(m, m.EmitCmp(b.block, ir.CmpULe, bytes, b.num(m, i64(s.Stride))), ir.AssertNoOverflow, "the object is larger than its slot")
 	var p u32 = 0
@@ -159,13 +163,21 @@ func (lw *Lowering) allocate(m *ir.Module, pl const *Plan, id u32, bytes u32) u3
 			b.put(m, lw.count[k-1], b.bin(m, ir.BinAdd, i, b.num(m, 1)))
 			p = b.bin(m, ir.BinAdd, p, b.bin(m, ir.BinMul, i, b.num(m, i64(s.Stride))))
 		}
+	} else if s.Place == PlaceStatic {
+		// Nothing uses a slot twice, so it still has the zeros of the start.
+		at := b.bin(m, ir.BinAdd, b.pools(m, lw.kept), b.num(m, i64(s.Pool)))
+		i := b.get(m, at, 0, ir.TyI64)
+		b.must(m, m.EmitCmp(b.block, ir.CmpULt, i, b.num(m, i64(s.Slots))), ir.AssertBounds, "more objects than slots")
+		b.set(m, at, 0, ir.TyI64, b.bin(m, ir.BinAdd, i, b.num(m, 1)))
+		return b.bin(m, ir.BinAdd, b.bin(m, ir.BinAdd, at, b.num(m, i64(StaticHeader))), b.bin(m, ir.BinMul, i, b.num(m, i64(s.Stride))))
 	} else if s.Place == PlaceArena {
-		// In a callee the token is 0: the region belongs to a caller.
-		token := lw.token
-		if token == 0 { token = b.num(m, 0) }
-		whole := b.bin(m, ir.BinAnd, b.bin(m, ir.BinAdd, bytes, b.num(m, 7)), b.num(m, -8))
-		q := b.op(m, ir.Inst{Op: ir.OpRegionAlloc, A: token, B: whole}, ir.TyRawPtr)
-		return b.op(m, ir.Inst{Op: ir.OpCast, Aux: ir.CastPtrToInt, A: q}, ir.TyI64)
+		// Each object has the size that the plan counted, so the arena is never too small.
+		at := b.pools(m, lw.arena)
+		used := b.get(m, at, 0, ir.TyI64)
+		each := i64(roundUp(u64(s.Stride), 8))
+		b.must(m, m.EmitCmp(b.block, ir.CmpULe, used, b.num(m, i64(pl.ArenaBytes)-each)), ir.AssertNoOverflow, "the arena is full")
+		b.set(m, at, 0, ir.TyI64, b.bin(m, ir.BinAdd, used, b.num(m, each)))
+		p = b.bin(m, ir.BinAdd, b.bin(m, ir.BinAdd, at, b.num(m, ArenaHead)), used)
 	} else {
 		// The first owner. A pool for unique objects has a mark that no counter reaches.
 		first := i64(1)
