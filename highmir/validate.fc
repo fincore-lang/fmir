@@ -728,7 +728,7 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 		if g.KindOf(ty) != TKArray { return c.fail(g, EType, 0, "`alloc` needs an array type") }
 		at := g.Types[ty]
 		if !isPlain(at.Elem) { return c.fail(g, EType, 0, "array elements must have a number type or bool") }
-		if at.Len == 0 || at.Len > MaxArrayLen { return c.fail(g, EType, 0, "array length must be between 1 and 1024") }
+		if at.Len == 0 || at.Len > MaxArrayLen { return c.fail(g, EType, 0, "array length must be between 1 and 65536") }
 		return true
 	}
 	if op == NRead { return c.useArray(g, n.A) && c.useIndex(g, n.B) && c.dstIs(g, elemOf(g, n.A)) }

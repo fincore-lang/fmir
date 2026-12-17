@@ -308,7 +308,9 @@ func TestDatalogConstantsAndLimits(t *testing.T) {
 	if r.Status != highmir.RunOk || it.Rel.Count(u32(r.Value)) != 1 || !it.Rel.Has(u32(r.Value), 7, 5, 7, 4) { t.Error("constants and `_`") }
 	args[1] = u64(a)
 	if it.Run(&g, word, 0, args[:], 100).Status != highmir.RunInvalid { t.Error("a relation with another arity") }
-	if it.Rel.Add(65536, 0, 0, 0) { t.Error("values have 16 bits") }
+	// The columns have 32 bits: a program with more than 65535 values keeps them apart.
+	h, _ := it.Rel.New(2)
+	if !it.Rel.Add(524287, 70000, 0, 0) || !it.Rel.Has(h, 524287, 70000, 0, 0) || it.Rel.Get(h, 0, 0) != 524287 || it.Rel.Has(h, 524287 & 65535, 70000 & 65535, 0, 0) { t.Error("values have 32 bits") }
 
 	// 300 nodes in a ring have 90000 pairs: more than the table. There is no partial result.
 	load(t, closure)

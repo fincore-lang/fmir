@@ -262,7 +262,7 @@ func TestRejectsEscapeOfLocalArrays(t *testing.T) {
 	rejects(t, "func @f(%0: bool) -> u8 {\n  %1: u8 = const 0\n  %2: [4]u8 = if %0 {\n    %3: [4]u8 = alloc\n    yield %3\n  } else {\n    %4: [4]u8 = alloc\n    yield %4\n  }\n  ret %1\n}\n",
 		highmir.EEscape, "@f: %2 = if: an array type is not allowed here")
 	rejects(t, "func @f() -> u8 {\n  %0: [4]u8 = alloc\n  %1: u8 = const 0\n  write %0[%1], %0\n  ret %1\n}\n", highmir.EEscape, "write: value %0 is a local array")
-	rejects(t, "func @f() -> u8 {\n  %0: [0]u8 = alloc\n  %1: u8 = const 0\n  ret %1\n}\n", highmir.EType, "array length must be between 1 and 1024")
+	rejects(t, "func @f() -> u8 {\n  %0: [0]u8 = alloc\n  %1: u8 = const 0\n  ret %1\n}\n", highmir.EType, "array length must be between 1 and 65536")
 }
 
 func TestRejectsBrokenStructure(t *testing.T) {

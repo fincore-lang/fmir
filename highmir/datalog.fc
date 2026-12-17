@@ -1,6 +1,6 @@
 // Evaluation of Datalog Nodes (`highmir/datalog.fc`).
 //
-// A relation is a finite set of tuples with up to 4 columns of 0..65535. A node computes the
+// A relation is a finite set of tuples with up to 4 columns of 32 bits. A node computes the
 // least fixed point of its rules: all tuples that follow from the inputs, and no other. The
 // rules are positive, so the order of evaluation does not change the result.
 //
@@ -31,11 +31,11 @@ type relation struct {
 type Relations struct {
 	rels    [MaxRelations]relation
 	relCnt  u32
-	stored  [MaxTuples]u64 // four 16-bit columns
+	stored  [MaxTuples][4]u32
 	storedN u32
 
 	// Working set. Tuple t belongs to relation tRel[t] of the node.
-	tup     [MaxTuples]u64
+	tup     [MaxTuples][4]u32
 	tRel    [MaxTuples]u8
 	rule    [MaxTuples]u32 // index of the rule inside the node, NoRule = input
 	from    [MaxTuples][MaxPremises]u32
@@ -51,9 +51,11 @@ type Relations struct {
 	used    [MaxPremises]u32
 }
 
-func pack(c const *[4]u32) u64 { return u64(c[0]) | u64(c[1])<<16 | u64(c[2])<<32 | u64(c[3])<<48 }
+func pack(c const *[4]u32) [4]u32 { return *c }
 
-func columnOf(t u64, k u32) u32 { return u32(t>>(k*16)) & 65535 }
+func columnOf(t const *[4]u32, k u32) u32 { return t[k] }
+
+func sameTuple(a const *[4]u32, b const *[4]u32) bool { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] }
 
 // Clear removes all relation values.
 func (r *Relations) Clear() {
@@ -72,7 +74,7 @@ func (r *Relations) New(arity u32) (u32, bool) {
 
 // Add puts a tuple in the newest relation. A repeated tuple is allowed.
 func (r *Relations) Add(a u32, b u32, c u32, d u32) bool {
-	if usize(r.storedN) >= MaxTuples || r.relCnt == 0 || (a|b|c|d) > 65535 { return false }
+	if usize(r.storedN) >= MaxTuples || r.relCnt == 0 { return false }
 	t := [4]u32{a, b, c, d}
 	r.stored[r.storedN] = pack(&t)
 	r.storedN++
@@ -88,48 +90,51 @@ func (r const *Relations) Count(h u32) u32 {
 }
 
 // Get returns column `k` of tuple `i`.
-func (r const *Relations) Get(h u32, i u32, k u32) u32 { return columnOf(r.stored[r.rels[h].start+i], k) }
+func (r const *Relations) Get(h u32, i u32, k u32) u32 { return r.stored[r.rels[h].start+i][k] }
 
 func (r const *Relations) Has(h u32, a u32, b u32, c u32, d u32) bool {
 	t := [4]u32{a, b, c, d}
 	want := pack(&t)
 	for i := u32(0); i < r.Count(h); i++ {
-		if r.stored[r.rels[h].start+i] == want { return true }
+		if sameTuple(&r.stored[r.rels[h].start+i], &want) { return true }
 	}
 	return false
 }
 
-func mixTuple(rel u32, t u64) usize {
-	h := (t ^ u64(rel)*0x9E3779B97F4A7C15) * 0xD6E8FEB86659FD93
+func mix(rel u32, a u64, b u64) usize {
+	h := (a ^ u64(rel)*0x9E3779B97F4A7C15) * 0xD6E8FEB86659FD93
+	h = (h ^ b) * 0x9E3779B97F4A7C15
 	return usize(h >> 40)
 }
 
-func columnSlot(rel u32, k u32, v u32) usize { return mixTuple(rel*4+k, u64(v)) & (columnHash - 1) }
+func mixTuple(rel u32, t const *[4]u32) usize { return mix(rel, u64(t[0]) | u64(t[1])<<32, u64(t[2]) | u64(t[3])<<32) }
 
-func (r const *Relations) find(rel u32, t u64) (u32, bool) {
+func columnSlot(rel u32, k u32, v u32) usize { return mix(rel*4+k, u64(v), 0) & (columnHash - 1) }
+
+func (r const *Relations) find(rel u32, t const *[4]u32) (u32, bool) {
 	h := mixTuple(rel, t)
 	for step := usize(0); step < tupleHash; step++ {
 		x := r.set[(h+step)&(tupleHash-1)]
 		if x == 0 { return 0, false }
-		if r.tup[x-1] == t && u32(r.tRel[x-1]) == rel { return x - 1, true }
+		if sameTuple(&r.tup[x-1], t) && u32(r.tRel[x-1]) == rel { return x - 1, true }
 	}
 	return 0, false
 }
 
-func (r *Relations) insert(rel u32, t u64, rule u32, premises u32) {
+func (r *Relations) insert(rel u32, t const *[4]u32, rule u32, premises u32) {
 	h := mixTuple(rel, t)
 	for step := usize(0); step < tupleHash; step++ {
 		s := (h + step) & (tupleHash - 1)
 		x := r.set[s]
 		if x != 0 {
-			if r.tup[x-1] == t && u32(r.tRel[x-1]) == rel { return }
+			if sameTuple(&r.tup[x-1], t) && u32(r.tRel[x-1]) == rel { return }
 			continue
 		}
 		if usize(r.count) >= MaxTuples { r.full = true; return }
 		i := r.count
 		r.count++
 		r.set[s] = i + 1
-		r.tup[i] = t
+		r.tup[i] = *t
 		r.tRel[i] = u8(rel)
 		r.rule[i] = rule
 		for k := u32(0); k < u32(MaxPremises); k++ {
@@ -138,7 +143,7 @@ func (r *Relations) insert(rel u32, t u64, rule u32, premises u32) {
 		r.same[i] = r.first[rel]
 		r.first[rel] = i + 1
 		for k := u32(0); k < 4; k++ {
-			c := columnSlot(rel, k, columnOf(t, k))
+			c := columnSlot(rel, k, t[k])
 			r.nexts[i][k] = r.heads[c][k]
 			r.heads[c][k] = i + 1
 		}
@@ -149,10 +154,9 @@ func (r *Relations) insert(rel u32, t u64, rule u32, premises u32) {
 
 // matches binds the variables of `a` to tuple `i`. `fresh` gets the newly bound variables.
 func (r *Relations) matches(a const *Atom, i u32, fresh *u32) bool {
-	t := r.tup[i]
 	for k := u32(0); k < MaxArity; k++ {
 		x := a.Terms[k]
-		v := columnOf(t, k)
+		v := r.tup[i][k]
 		if x.Kind == DNum && x.Val != v { return false }
 		if x.Kind == DVar {
 			if r.bound[x.Val] {
@@ -193,7 +197,7 @@ func (r *Relations) join(g const *Graph, rule const *Rule, number u32, done u32,
 		for k := u32(0); k < MaxArity; k++ {
 			if head.Terms[k].Kind == DVar { c[k] = r.bind[head.Terms[k].Val] } else { c[k] = head.Terms[k].Val }
 		}
-		r.insert(head.Rel, pack(&c), number, rule.Count-1)
+		r.insert(head.Rel, &c, number, rule.Count-1)
 		return
 	}
 	var pick u32 = 0
@@ -232,7 +236,7 @@ func (r *Relations) Solve(g const *Graph, n const *Node, inputs const []u32) (u3
 	for k := usize(0); k < len(inputs); k++ {
 		if inputs[k] >= r.relCnt { return 0, false }
 		x := r.rels[inputs[k]]
-		for i := u32(0); i < x.count; i++ { r.insert(u32(k), r.stored[x.start+i], NoRule, 0) }
+		for i := u32(0); i < x.count; i++ { t := r.stored[x.start+i]; r.insert(u32(k), &t, NoRule, 0) }
 	}
 	for q := u32(0); q < n.RuleCnt; q++ {
 		rule := g.Rules[n.Rules+q]
@@ -272,7 +276,7 @@ func (r *Relations) Solve(g const *Graph, n const *Node, inputs const []u32) (u3
 // relations) and returns its number. Step describes it.
 func (r const *Relations) Why(rel u32, a u32, b u32, c u32, d u32) (u32, bool) {
 	t := [4]u32{a, b, c, d}
-	return r.find(rel, pack(&t))
+	return r.find(rel, &t)
 }
 
 // Step returns the relation and the rule of a tuple of the last node (NoRule = input), and
@@ -305,4 +309,4 @@ func (r *Relations) Justified(g const *Graph, n const *Node, tuple u32) bool {
 	return ok
 }
 
-func (r const *Relations) Column(tuple u32, k u32) u32 { return columnOf(r.tup[tuple], k) }
+func (r const *Relations) Column(tuple u32, k u32) u32 { return r.tup[tuple][k] }

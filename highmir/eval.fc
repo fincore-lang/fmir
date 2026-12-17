@@ -34,7 +34,7 @@ const (
 	sigStop  u8 = 4
 
 	InterpSlots usize = 1048576
-	InterpMem   usize = 65536
+	InterpMem   usize = 1048576
 	InterpObjs  usize = 262144
 	InterpCells usize = 4194304 // scalars of all objects of one run
 	TraceWords  usize = 2097152
