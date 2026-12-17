@@ -693,9 +693,62 @@ func (p *Parser) binary(g *Graph, t const []byte) (u32, u32, bool) { return p.bi
 func (p *Parser) binaryAt(g *Graph, t const []byte, depth u32) (u32, u32, bool) decreases(depth) {
 	a, okA := p.valueAt(g, t, depth)
 	if !okA || !p.want(t, ',', "expected , between operands") { return 0, 0, false }
-	if p.tok.kind == tkNum || p.isWord(t, "true") || p.isWord(t, "false") { b, okB := p.literal(g, t, g.TypeOf(a)); return a, b, okB }
+	if p.isLiteral(t) { b, okB := p.literal(g, t, g.TypeOf(a)); return a, b, okB }
 	b, okB := p.valueAt(g, t, depth)
 	return a, b, okB
+}
+
+// isLiteral: the next token is a number, true or false.
+func (p const *Parser) isLiteral(t const []byte) bool { return p.tok.kind == tkNum || p.isWord(t, "true") || p.isWord(t, "false") }
+
+// operand is a value, or a literal of type `ty` when `ty` is not TNone.
+func (p *Parser) operand(g *Graph, t const []byte, ty u32) (u32, bool) {
+	if ty != TNone && p.isLiteral(t) { return p.literal(g, t, ty) }
+	if ty != TNone && g.IsAggregate(ty) && p.isPunct('(') {
+		// (make (...)): the place gives the type of the structure.
+		tok := p.tok
+		pos := p.pos
+		line := p.Line
+		p.next(t)
+		if p.isWord(t, "make") {
+			p.next(t)
+			v, ok := p.makeOf(g, t, p.cur, ty)
+			if !ok || !p.want(t, ')', "expected ) after a nested expression") { return 0, false }
+			return v, true
+		}
+		p.tok = tok
+		p.pos = pos
+		p.Line = line
+	}
+	return p.value(g, t)
+}
+
+// makeOf parses (part, ...) of a structure or an array of type `ty` in region `r`. A part can be a
+// number or a nested make, since the type gives their types.
+func (p *Parser) makeOf(g *Graph, t const []byte, r u32, ty u32) (u32, bool) {
+	var vs [MaxParts]u32
+	if !p.want(t, '(', "expected ( before the parts") { return 0, false }
+	k := u32(0)
+	for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
+		if k > 0 && !p.want(t, ',', "expected , between the parts") { return 0, false }
+		if k >= MaxParts { return 0, p.fail("more than 4096 parts") }
+		var want u32 = TNone
+		if g.IsAggregate(ty) { want = g.PartType(g.Unfold(ty), k) }
+		x, okX := p.operandIn(g, t, want)
+		if !okX { return 0, false }
+		vs[k] = x
+		k++
+	}
+	p.next(t)
+	v := g.value(g.add(r, Node{Op: NMake, ArgStart: g.withArgs(vs[:k]), ArgCount: k}, ty))
+	if v == 0 { return 0, p.fail("a graph table is full") }
+	return v, true
+}
+
+// operandIn is operand without a nested make: a part of a make is a number or a value.
+func (p *Parser) operandIn(g *Graph, t const []byte, ty u32) (u32, bool) {
+	if ty != TNone && p.isLiteral(t) { return p.literal(g, t, ty) }
+	return p.value(g, t)
 }
 
 // literal is a number, true or false as an operand: a constant of type `ty`, the type of the
@@ -873,6 +926,11 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		if node == 0 { return p.fail("a graph table is full") }
 		if ty != TNone && !p.bind(g.Result(node)) { return false }
 		if !p.want(t, '{', "expected { after the condition") || !p.region(g, t, g.Then(node), depth-1) { return false }
+		if !p.isWord(t, "else") && ty == TNone {
+			// if c { ... } is if c { ... } else { yield }
+			_ = g.add(g.Else(node), Node{Op: NYield}, TNone)
+			return !g.Full || p.fail("a graph table is full")
+		}
 		if !p.isWord(t, "else") { return p.fail("expected else") }
 		p.next(t)
 		return p.want(t, '{', "expected { after else") && p.region(g, t, g.Else(node), depth-1)
@@ -908,8 +966,10 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 			if p.isWord(t, "ret") { op = NRet } else if p.isWord(t, "break") { op = NBreak }
 			p.next(t)
 			var v u32 = 0
-			if p.tok.kind == tkVal || p.isPunct('(') {
-				x, ok := p.value(g, t)
+			if p.tok.kind == tkVal || p.isPunct('(') || p.tok.kind == tkFunc || (op == NRet && p.isLiteral(t)) {
+				var want u32 = TNone
+				if op == NRet { want = g.Funcs[p.fn].Result }
+				x, ok := p.operand(g, t, want)
 				if !ok { return false }
 				v = x
 			}
@@ -954,11 +1014,8 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		n.Op = NZero
 	} else if p.isWord(t, "make") {
 		p.next(t)
-		var vs [MaxParts]u32
-		if !p.want(t, '(', "expected ( before the parts") { return false }
-		k, ok := p.values(g, t, vs[:], ')')
-		if !ok { return false }
-		n = Node{Op: NMake, ArgStart: g.withArgs(vs[:k]), ArgCount: u32(k)}
+		v, ok := p.makeOf(g, t, r, ty)
+		return ok && p.bind(v)
 	} else if p.isWord(t, "field") || p.isWord(t, "with") {
 		n.Op = NField
 		if p.isWord(t, "with") { n.Op = NWith }
@@ -1058,6 +1115,7 @@ func (p *Parser) function(g *Graph, t const []byte) bool {
 	var f u32 = 0
 	if outside { f = g.NewExtern(t[p.tok.a:p.tok.b]) } else { f = g.NewFunc(t[p.tok.a:p.tok.b]) }
 	if g.Full { return p.fail("a graph table is full") }
+	p.fn = f
 	p.count = 0
 	p.numberN = 0
 	p.namedN = 0

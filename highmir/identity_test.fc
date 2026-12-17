@@ -318,6 +318,8 @@ func TestFieldNamesAreAView(t *testing.T) {
 	pr.View = false
 	if string(text[:k]) != fieldsView { t.Error(string(text[:k])) }
 	if !highmir.Equal(&g, &g2, &cmp) { t.Error("the names change the graph") }
+	namedNumbersAreAView(t)
+	valueNamesAreAView(t)
 }
 
 func TestWrongFieldNames(t *testing.T) {
@@ -360,4 +362,27 @@ func wrongNamedNumbers(t *testing.T) {
 		"const @n: u64 = 4294967296\ntype @t = struct(array(@n, u8))\n",
 	}
 	for i := 0; i < 6; i++ { if highmir.Parse(const []byte(bad[i]), &g, &pa) { t.Error(bad[i]) } }
+}
+
+const valuesView = "func @g(%x: u32, %lim: u32) -> u32 {\n  %small: bool = ult %x, %lim\n  %0: u32 = if %small { yield %x } else { yield (sub.wrap %x, %lim) }\n  ret %0\n}\n"
+
+const valuesFlat = "func @g(%0: u32, %1: u32) -> u32 {\n  %2: bool = ult %0, %1\n  %3: u32 = if %2 {\n    yield %0\n  } else {\n    %4: u32 = sub.wrap %0, %1\n    yield %4\n  }\n  ret %3\n}\n"
+
+func valueNamesAreAView(t *testing.T) {
+	ids(t, valuesView, &g, &ia)
+	ids(t, valuesFlat, &g2, &ib)
+	if !highmir.SameId(&ia.Body[0], &ib.Body[0]) { t.Error("value names must not change an identity") }
+	var text [4096]byte
+	k, _ := highmir.Print(&g, &pr, text[:])
+	if string(text[:k]) != valuesFlat { t.Error(string(text[:k])) }
+	pr.View = true
+	k, _ = highmir.Print(&g, &pr, text[:])
+	pr.View = false
+	if string(text[:k]) != valuesView { t.Error(string(text[:k])) }
+	bad := [3]string{
+		"func @g(%x: u32, %x: u32) {\n  ret\n}\n",
+		"func @g(%x: u32) -> u32 {\n  ret %y\n}\n",
+		"func @g(%x: u32) -> u32 {\n  %1: u32 = add.wrap %x, 1\n  ret %1\n}\n",
+	}
+	for i := 0; i < 3; i++ { if highmir.Parse(const []byte(bad[i]), &g, &pa) { t.Error(bad[i]) } }
 }

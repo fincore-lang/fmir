@@ -217,6 +217,7 @@ func (rv *RuleVars) of(v u32) u32 {
 }
 
 type Printer struct {
+	Only  u32  // 1 + the one function to write, 0 = the whole graph
 	View  bool // the readable text: nested expressions (fold.fc) and the names of the view (view.fc)
 	nb    Numbering
 	pos   usize
@@ -229,6 +230,7 @@ type Printer struct {
 	spellP [MaxPreds]u32
 	spellV [MaxValues]u32
 	vname  [MaxValues]u32 // 1 + the index of the name of a value
+	fn     u32
 }
 
 func (p *Printer) str(out []byte, s string) {
@@ -474,6 +476,47 @@ func (p *Printer) task(g const *Graph, out []byte, n const *Node, level u32, dep
 	}
 }
 
+// block writes { region }. The readable text keeps a region of one yield, ret, break or next
+// on the line of its if.
+func (p *Printer) block(g const *Graph, out []byte, r u32, level u32, depth u32) decreases(depth) {
+	if depth == 0 { p.full = true; return }
+	if p.View && p.oneLine(g, r) {
+		p.str(out, "{ ")
+		p.region(g, out, r, 0, depth-1)
+		if p.pos > 0 && !p.full && out[p.pos-1] == '\n' { p.pos-- }
+		p.str(out, " }")
+		return
+	}
+	p.str(out, "{\n")
+	p.region(g, out, r, level+1, depth-1)
+	p.indent(out, level)
+	p.str(out, "}")
+}
+
+// oneLine: the region writes one statement that ends it.
+func (p const *Printer) oneLine(g const *Graph, r u32) bool {
+	id := g.Regions[r].First
+	var last u32 = 0
+	count := u32(0)
+	for step := u32(0); step < g.NodeCount && id != 0 && count < 2; step++ {
+		n := g.Nodes[id]
+		if n.Dst == 0 || usize(n.Dst) >= MaxValues || !p.fold[n.Dst] {
+			count++
+			last = id
+		}
+		id = n.Next
+	}
+	if count != 1 { return false }
+	op := g.Nodes[last].Op
+	return op == NYield || op == NRet || op == NBreak || op == NNext
+}
+
+// emptyElse: the region is one yield without a value.
+func (p const *Printer) emptyElse(g const *Graph, r u32) bool {
+	id := g.Regions[r].First
+	return id != 0 && g.Nodes[id].Next == 0 && g.Nodes[id].Op == NYield && g.Nodes[id].A == 0
+}
+
 // length writes the length of an array type, as the view spells it.
 func (p *Printer) length(g const *Graph, out []byte, t u32) {
 	if p.View && p.spellT[t] != 0 { p.spelled(g, out, p.spellT[t], MaxDepth); return }
@@ -581,13 +624,12 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 		} else if op == NIf {
 			p.str(out, " ")
 			p.val(g, out, n.A)
-			p.str(out, " {\n")
-			p.region(g, out, n.Then, level+1, depth-1)
-			p.indent(out, level)
-			p.str(out, "} else {\n")
-			p.region(g, out, n.Else, level+1, depth-1)
-			p.indent(out, level)
-			p.str(out, "}")
+			p.str(out, " ")
+			p.block(g, out, n.Then, level, depth-1)
+			if !p.View || n.Dst != 0 || !p.emptyElse(g, n.Else) {
+				p.str(out, " else ")
+				p.block(g, out, n.Else, level, depth-1)
+			}
 		} else if isTask(op) {
 			p.task(g, out, &n, level, depth-1)
 		} else {
@@ -644,10 +686,10 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 		p.spellings(g)
 		for v := u32(0); v < g.ValueCount; v++ { p.vname[v] = 0 }
 		for i := u32(0); i < g.ValueNameCount; i++ { if g.ValueNames[i].Value < g.ValueCount { p.vname[g.ValueNames[i].Value] = i + 1 } }
-		p.numbers(g, out)
+		if p.Only == 0 { p.numbers(g, out) }
 	}
-	p.typeNames(g, out)
-	for v := u32(0); v < g.StaticCount; v++ {
+	if p.Only == 0 { p.typeNames(g, out) }
+	for v := u32(0); v < g.StaticCount && p.Only == 0; v++ {
 		if g.Statics[v].Const { p.str(out, "const @") } else { p.str(out, "var @") }
 		p.name(out, g.StaticName(v))
 		p.str(out, ": ")
@@ -655,13 +697,15 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 		if g.Statics[v].Const { p.constant(g, out, v) }
 		p.str(out, "\n")
 	}
-	if g.StaticCount > 0 && g.FuncCount > 0 { p.str(out, "\n") }
+	if g.StaticCount > 0 && g.FuncCount > 0 && p.Only == 0 { p.str(out, "\n") }
 	for f := u32(0); f < g.FuncCount && !p.full; f++ {
+		if p.Only != 0 && f != p.Only-1 { continue }
 		if p.View {
+			p.fn = f
 			p.foldRegion(g, g.Funcs[f].Body, 0, MaxDepth)
 			p.nb.skipping(g, f, p.fold[:], p.vname[:])
 		} else { p.nb.function(g, f) }
-		if f > 0 { p.str(out, "\n") }
+		if f > 0 && p.Only == 0 { p.str(out, "\n") }
 		if g.Funcs[f].Extern { p.str(out, "extern @") } else { p.str(out, "func @") }
 		if p.pos+len(g.Name(f)) <= len(out) { ir.BufAppendBytes(out, &p.pos, g.Name(f)) } else { p.full = true }
 		p.str(out, "(")

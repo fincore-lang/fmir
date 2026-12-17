@@ -776,7 +776,9 @@ func (p *Parser) memory(g *Graph, t const []byte, r u32, op u8, ty u32) bool {
 		n.A = x
 		if op == NAddr { if !p.steps(g, t, &n) { return false } } else if op == NNewSlice || op == NStore || op == NCopy || op == NPtrAdd || op == NRawSlice || op == NRawStr {
 			if !p.want(t, ',', "expected , before the second value") { return false }
-			y, okY := p.value(g, t)
+			var want u32 = TNone
+			if op == NStore && g.isPtr(g.TypeOf(x)) { want = g.Unfold(g.Types[g.TypeOf(x)].Elem) }
+			y, okY := p.operand(g, t, want)
 			if !okY { return false }
 			n.B = y
 		}

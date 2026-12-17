@@ -43,9 +43,12 @@ func nestable(g const *Graph, n const *Node) bool {
 
 // Places of a number: none, the operand B of a binary operation, a step of a path.
 const (
-	litNone u8 = 0
-	litB    u8 = 1
-	litStep u8 = 2
+	litNone  u8 = 0
+	litB     u8 = 1
+	litStep  u8 = 2
+	litMake  u8 = 3 // a part of make: the type of the part
+	litRet   u8 = 4 // the result of the function
+	litStore u8 = 5 // the value of store: the type behind the address
 )
 
 // operands lists the operands of `n` in the order of the text. 0 for an operation that keeps
@@ -57,6 +60,7 @@ func operands(g const *Graph, n const *Node, vs []u32, lit []u8) u32 {
 		if n.A == 0 { return 0 }
 		vs[0] = n.A
 		lit[0] = litNone
+		if op == NRet { lit[0] = litRet }
 		return 1
 	}
 	if binaryOp(n) {
@@ -103,6 +107,7 @@ func operands(g const *Graph, n const *Node, vs []u32, lit []u8) u32 {
 			if n.B != 0 {
 				vs[1] = n.B
 				lit[1] = litNone
+				if op == NStore { lit[1] = litStore }
 				k = 2
 			}
 			return k
@@ -117,6 +122,7 @@ func operands(g const *Graph, n const *Node, vs []u32, lit []u8) u32 {
 		vs[k] = g.Args[n.ArgStart+i]
 		lit[k] = litNone
 		if op == NAddr || op == NVarAddr { lit[k] = litStep }
+		if op == NMake { lit[k] = litMake }
 		k++
 	}
 	return k
@@ -164,12 +170,12 @@ func (p *Printer) foldRegion(g const *Graph, r u32, base u32, depth u32) decreas
 			v := vs[i-1]
 			if v != p.stack[top-1] { continue }
 			d := g.Nodes[g.Values[v].Def]
+			// A make goes only where the place gives its type: the result, a stored value.
+			if d.Op == NMake && ((lit[i-1] != litRet && lit[i-1] != litStore) || g.TypeOf(v) != p.literalType(g, &n, lit[i-1], i-1)) { continue }
 			if d.Op == NConst && p.spellV[v] != 0 && !p.namedValue(g, v) { continue }
 			if d.Op == NConst && p.spellV[v] == 0 {
 				ty := g.TypeOf(v)
-				if lit[i-1] == litB && ty != g.Erase(g.TypeOf(n.A)) { continue }
-				if lit[i-1] == litStep && ty != TUsize { continue }
-				if lit[i-1] == litNone { continue }
+				if lit[i-1] == litNone || ty != p.literalType(g, &n, lit[i-1], i-1) { continue }
 			}
 			p.fold[v] = true
 			top--
@@ -182,7 +188,7 @@ func (p *Printer) foldRegion(g const *Graph, r u32, base u32, depth u32) decreas
 			p.foldRegion(g, n.Then, top, depth-1)
 			if n.Op == NCase { p.foldRegion(g, n.Else, top, depth-1) }
 		}
-		if n.Dst != 0 && p.uses[n.Dst] == 1 && p.vname[n.Dst] == 0 && usize(top) < maxFoldStack && h < maxFoldHeight && nestable(g, &n) {
+		if n.Dst != 0 && p.uses[n.Dst] == 1 && p.vname[n.Dst] == 0 && usize(top) < maxFoldStack && h < maxFoldHeight && (nestable(g, &n) || n.Op == NMake) {
 			p.stack[top] = n.Dst
 			p.heights[top] = h + 1
 			top++
@@ -191,6 +197,20 @@ func (p *Printer) foldRegion(g const *Graph, r u32, base u32, depth u32) decreas
 		}
 		id = n.Next
 	}
+}
+
+// literalType is the type of a number at place `kind` of `n`, TNone where none is written.
+func (p const *Printer) literalType(g const *Graph, n const *Node, kind u8, k u32) u32 {
+	if kind == litB { return g.Erase(g.TypeOf(n.A)) }
+	if kind == litStep { return TUsize }
+	if kind == litMake {
+		ty := g.TypeOf(n.Dst)
+		if !g.IsAggregate(ty) { return TNone }
+		return g.Erase(g.PartType(g.Unfold(ty), k))
+	}
+	if kind == litRet { return g.Erase(g.Funcs[p.fn].Result) }
+	if kind == litStore && g.isPtr(g.TypeOf(n.A)) { return g.Erase(g.Unfold(g.Types[g.TypeOf(n.A)].Elem)) }
+	return TNone
 }
 
 // expr writes a value that the printer folds: a number or (operation operands).
@@ -205,6 +225,15 @@ func (p *Printer) expr(g const *Graph, out []byte, v u32, depth u32) decreases(d
 		if ty == TBool {
 			if n.Imm != 0 { p.str(out, "true") } else { p.str(out, "false") }
 		} else { p.number(out, ty, n.Const()) }
+		return
+	}
+	if n.Op == NMake {
+		p.str(out, "(make (")
+		for k := u32(0); k < n.ArgCount; k++ {
+			if k > 0 { p.str(out, ", ") }
+			p.valAt(g, out, g.Args[n.ArgStart+k], depth)
+		}
+		p.str(out, "))")
 		return
 	}
 	p.str(out, "(")
