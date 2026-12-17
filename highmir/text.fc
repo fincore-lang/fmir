@@ -232,6 +232,7 @@ type Printer struct {
 	vname  [MaxValues]u32 // 1 + the index of the name of a value
 	fn     u32
 	done   [MaxTypes]bool
+	cnext  u32 // cursor over the comments of nodes
 }
 
 func (p *Printer) str(out []byte, s string) {
@@ -341,7 +342,7 @@ func (p *Printer) parts(g const *Graph, out []byte, t u32, depth u32) decreases(
 	p.inner(g, out, t, depth)
 }
 
-func (p const *Printer) shapeName(g const *Graph, t u32) bool { return usize(t) < MaxTypes && g.ShapeOf[t] != 0 && (g.KindOf(t) == TKStruct || g.KindOf(t) == TKVec) }
+func (p const *Printer) shapeName(g const *Graph, t u32) bool { return usize(t) < MaxTypes && g.ShapeOf[t] != 0 && g.ShapeOf[t] != shapeTwice && (g.KindOf(t) == TKStruct || g.KindOf(t) == TKVec) }
 
 // inner writes a type in full at the top: a definition, or the type behind an address.
 func (p *Printer) inner(g const *Graph, out []byte, t u32, depth u32) decreases(depth) {
@@ -522,7 +523,7 @@ func (p const *Printer) oneLine(g const *Graph, r u32) bool {
 		}
 		id = n.Next
 	}
-	if count != 1 { return false }
+	if count != 1 || (g.CommentCount > 0 && p.hasComment(g, last)) { return false }
 	op := g.Nodes[last].Op
 	return op == NYield || op == NRet || op == NBreak || op == NNext
 }
@@ -560,14 +561,17 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 func (p *Printer) regionAt(g const *Graph, out []byte, r u32, level u32, depth u32, quiet bool) decreases(depth) {
 	if depth == 0 { p.full = true; return }
 	id := g.Regions[r].First
+	var before u8 = 0
 	for at := u32(0); at < g.NodeCount && id != 0 && !p.full; at++ {
 		n := g.Nodes[id]
 		op := n.Op
-		if quiet && n.Next == 0 && op == NYield && n.A == 0 { break }
+		if quiet && n.Next == 0 && op == NYield && n.A == 0 && before != 0 && plainEnd(before) && (g.CommentCount == 0 || !p.hasComment(g, id)) { break }
+		before = op
 		if p.View && n.Dst != 0 && usize(n.Dst) < MaxValues && p.fold[n.Dst] {
 			id = n.Next
 			continue
 		}
+		if p.View && g.CommentCount > 0 { p.nodeComments(g, out, id, level) }
 		p.indent(out, level)
 		if n.Dst != 0 {
 			p.val(g, out, n.Dst)
@@ -679,6 +683,7 @@ func (p *Printer) typeNames(g const *Graph, out []byte) {
 		if best == TNone { break }
 		last = best
 		p.done[best] = true
+		if p.View && g.CommentCount > 0 { p.comments(g, out, CommentType, best, 0) }
 		p.str(out, "type @")
 		p.name(out, g.TypeName(best))
 		p.str(out, " = ")
@@ -720,6 +725,7 @@ func nameLess(a const []byte, b const []byte) bool {
 func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	p.pos = 0
 	p.full = false
+	p.cnext = 0
 	if p.View {
 		p.countUses(g)
 		p.spellings(g)
@@ -729,6 +735,7 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	}
 	if p.Only == 0 { p.typeNames(g, out) }
 	for v := u32(0); v < g.StaticCount && p.Only == 0; v++ {
+		if p.View && g.CommentCount > 0 { p.comments(g, out, CommentStatic, v, 0) }
 		if g.Statics[v].Const { p.str(out, "const @") } else { p.str(out, "var @") }
 		p.name(out, g.StaticName(v))
 		p.str(out, ": ")
@@ -745,6 +752,7 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 			p.nb.skipping(g, f, p.fold[:], p.vname[:])
 		} else { p.nb.function(g, f) }
 		if f > 0 && p.Only == 0 { p.str(out, "\n") }
+		if p.View && g.CommentCount > 0 { p.comments(g, out, CommentFunc, f, 0) }
 		if g.Funcs[f].Extern { p.str(out, "extern @") } else { p.str(out, "func @") }
 		if p.pos+len(g.Name(f)) <= len(out) { ir.BufAppendBytes(out, &p.pos, g.Name(f)) } else { p.full = true }
 		p.str(out, "(")
@@ -765,6 +773,7 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 		p.region(g, out, g.Funcs[f].Body, 1, MaxDepth)
 		p.str(out, "}\n")
 	}
+	if p.View && g.CommentCount > 0 && p.Only == 0 { p.comments(g, out, CommentEnd, 0, 0) }
 	return p.pos, !p.full
 }
 

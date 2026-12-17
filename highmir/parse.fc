@@ -53,6 +53,11 @@ type Parser struct {
 	pendB    usize
 	cur    u32 // the region of the operation: a nested expression goes there
 	expect u32 // the type that the place of the next value gives, for a nested convert
+	// Comments read before the current token (view.fc).
+	cA [256]usize
+	cB [256]usize
+	cN u32
+	lastType u32 // the named type of the last type definition
 
 	// Calls keep the place of the callee name until all functions are known.
 	callNode [4096]u32
@@ -78,7 +83,20 @@ func (p *Parser) fail(why string) bool {
 func (p const *Parser) Message() const []byte { return p.err[:p.errLen] }
 
 func (p *Parser) next(t const []byte) {
-	for p.pos < len(t) && (t[p.pos] == ' ' || t[p.pos] == '\n' || t[p.pos] == '\t' || t[p.pos] == '\r') {
+	for p.pos < len(t) && (t[p.pos] == ' ' || t[p.pos] == '\n' || t[p.pos] == '\t' || t[p.pos] == '\r' || (t[p.pos] == '/' && p.pos+1 < len(t) && t[p.pos+1] == '/')) {
+		if t[p.pos] == '/' {
+			// A comment runs to the end of the line.
+			p.pos += 2
+			if p.pos < len(t) && t[p.pos] == ' ' { p.pos++ }
+			from := p.pos
+			for p.pos < len(t) && t[p.pos] != '\n' { p.pos++ }
+			if usize(p.cN) < len(p.cA) {
+				p.cA[p.cN] = from
+				p.cB[p.cN] = p.pos
+				p.cN++
+			}
+			continue
+		}
 		if t[p.pos] == '\n' && p.OK { p.Line++ }
 		p.pos++
 	}
@@ -710,15 +728,16 @@ func (p *Parser) binaryAt(g *Graph, t const []byte, depth u32) (u32, u32, bool) 
 	return a, b, okB
 }
 
-// endBranch ends a branch of an if without a result with yield, when it has no end.
+// endBranch ends a branch of an if without a result with yield, when its last statement is a
+// plain operation. After an if or a loop the yield stays written: they can end the branch.
 func (p *Parser) endBranch(g *Graph, r u32) {
 	last := g.Regions[r].Last
-	if last != 0 {
-		op := g.Nodes[last].Op
-		if op == NYield || op == NRet || op == NBreak || op == NNext { return }
-	}
+	if last != 0 && !plainEnd(g.Nodes[last].Op) { return }
 	_ = g.add(r, Node{Op: NYield}, TNone)
 }
+
+// plainEnd: an operation after which a branch needs its yield.
+func plainEnd(op u8) bool { return op != NYield && op != NRet && op != NBreak && op != NNext && op != NIf && op != NLoop && !hasBody(op) && op != NDatalog }
 
 // isLiteral: the next token is a number, true or false.
 func (p const *Parser) isLiteral(t const []byte) bool { return p.tok.kind == tkNum || p.isWord(t, "true") || p.isWord(t, "false") }
@@ -1134,7 +1153,10 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 // region parses nodes up to and including the closing `}`.
 func (p *Parser) region(g *Graph, t const []byte, r u32, depth u32) bool decreases(depth) {
 	if depth == 0 { return p.fail("regions are nested too deep") }
+	var ca [32]usize
+	var cb [32]usize
 	for at := usize(0); at <= len(t) && !p.isPunct('}'); at++ {
+		k := p.takeComments(ca[:], cb[:])
 		var ty u32 = TNone
 		if p.tok.kind == tkVal {
 			if !p.defined(t, "values must be numbered in the order of their definition") { return false }
@@ -1146,6 +1168,7 @@ func (p *Parser) region(g *Graph, t const []byte, r u32, depth u32) bool decreas
 		}
 		p.cur = r
 		if !p.operation(g, t, r, ty, depth-1) { return false }
+		if k > 0 { p.keepComments(g, t, CommentNode, g.Regions[r].Last, ca[:k], cb[:k]) }
 	}
 	p.next(t)
 	return true
@@ -1199,13 +1222,29 @@ func Parse(text const []byte, g *Graph, p *Parser) bool {
 	p.pos = 0
 	p.callN = 0
 	p.waitN = 0
+	p.cN = 0
 	p.next(text)
+	var ca [64]usize
+	var cb [64]usize
 	for at := usize(0); at <= len(text) && p.tok.kind != tkEnd; at++ {
-		if p.isWord(text, "type") { if !p.typeName(g, text) { return false }; continue }
-		if p.isWord(text, "var") || p.isWord(text, "const") { if !p.variable(g, text, p.isWord(text, "const")) { return false }; continue }
+		k := p.takeComments(ca[:], cb[:])
+		if p.isWord(text, "type") {
+			if !p.typeName(g, text) { return false }
+			p.keepComments(g, text, CommentType, p.lastType, ca[:k], cb[:k])
+			continue
+		}
+		if p.isWord(text, "var") || p.isWord(text, "const") {
+			numbers := g.NumberCount
+			if !p.variable(g, text, p.isWord(text, "const")) { return false }
+			if g.NumberCount > numbers { p.keepComments(g, text, CommentNumber, g.NumberCount-1, ca[:k], cb[:k]) } else { p.keepComments(g, text, CommentStatic, g.StaticCount-1, ca[:k], cb[:k]) }
+			continue
+		}
 		if !p.function(g, text) { return false }
-		for k := u32(0); k < p.namedN; k++ { if !g.NameValue(p.locals[p.named[k]], text[p.nameA[k]:p.nameB[k]]) { return p.fail("a graph table is full") } }
+		p.keepComments(g, text, CommentFunc, g.FuncCount-1, ca[:k], cb[:k])
+		for j := u32(0); j < p.namedN; j++ { if !g.NameValue(p.locals[p.named[j]], text[p.nameA[j]:p.nameB[j]]) { return p.fail("a graph table is full") } }
 	}
+	k := p.takeComments(ca[:], cb[:])
+	p.keepComments(g, text, CommentEnd, 0, ca[:k], cb[:k])
 	for i := u32(0); i < p.callN; i++ {
 		f, ok := g.FindFunc(text[p.callA[i]:p.callB[i]])
 		if !ok { return p.fail("call of a function that is not in the text") }

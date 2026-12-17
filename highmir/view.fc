@@ -34,11 +34,14 @@ func (g *Graph) NameFields(ty u32, names const []NameRange) bool {
 	return true
 }
 
-// ViewNamed is `ty` when it has a name, the named type of its shape, or TNone.
+// shapeTwice marks a shape with two names: the view gives it none.
+const shapeTwice u32 = 0xFFFFFFFF
+
+// ViewNamed is `ty` when it has a name, the one named type of its shape, or TNone.
 func (g const *Graph) ViewNamed(ty u32) u32 {
 	if ty == TNone || usize(ty) >= MaxTypes { return TNone }
 	if g.KindOf(ty) == TKNamed { return ty }
-	if g.ShapeOf[ty] != 0 { return g.ShapeOf[ty] - 1 }
+	if g.ShapeOf[ty] != 0 && g.ShapeOf[ty] != shapeTwice { return g.ShapeOf[ty] - 1 }
 	return TNone
 }
 
@@ -263,6 +266,7 @@ func (p *Printer) spellings(g const *Graph) {
 // numbers writes the named numbers.
 func (p *Printer) numbers(g const *Graph, out []byte) {
 	for k := u32(0); k < g.NumberCount; k++ {
+		if g.CommentCount > 0 { p.comments(g, out, CommentNumber, k, 0) }
 		p.str(out, "const @")
 		p.name(out, g.NumberName(k))
 		p.str(out, ": ")
@@ -301,4 +305,107 @@ func (g *Graph) NameValue(v u32, name const []byte) bool {
 func (g const *Graph) ValueNameAt(i u32) const []byte {
 	r := g.ValueNames[i].Name
 	return g.Names[usize(r.Off) : usize(r.Off)+usize(r.Len)]
+}
+
+// UsesField: node `n` reads, writes or takes the address of field `k` of named type `named`.
+func (g const *Graph) UsesField(n const *Node, named u32, k u32) bool {
+	if n.Op == NField || n.Op == NWith { return g.ViewNamed(g.TypeOf(n.A)) == named && n.Imm == k }
+	if n.Op != NAddr && n.Op != NVarAddr && n.Op != NVarGet && n.Op != NVarSet { return false }
+	cur, element := g.stepStart(n)
+	for i := u32(0); i < n.ArgCount; i++ {
+		v := g.Args[n.ArgStart+i]
+		if !element && g.ViewNamed(cur) == named {
+			if x, known := g.indexOf(v); known && x == u64(k) { return true }
+		}
+		cur = g.afterStep(cur, v, element)
+		element = false
+	}
+	return false
+}
+
+// FuncOf is the function of node `id`.
+func (g const *Graph) FuncOf(id u32) u32 { return g.Regions[g.Nodes[id].In].Func }
+
+// Comments: `// text` lines. Each belongs to what follows it: a function, a type, a named number,
+// a variable, a statement of a body, or the end of the text.
+
+const MaxComments usize = 65536
+
+const (
+	CommentFunc   u8 = 1
+	CommentType   u8 = 2
+	CommentNumber u8 = 3
+	CommentStatic u8 = 4
+	CommentNode   u8 = 5
+	CommentEnd    u8 = 6
+)
+
+type Comment struct {
+	Kind u8
+	Id   u32
+	Text NameRange
+}
+
+func (g *Graph) AddComment(kind u8, id u32, text const []byte) bool {
+	if usize(g.CommentCount) >= MaxComments { g.Full = true; return false }
+	r, ok := g.KeepName(text)
+	if !ok { return false }
+	g.Comments[g.CommentCount] = Comment{Kind: kind, Id: id, Text: r}
+	g.CommentCount++
+	return true
+}
+
+func (g const *Graph) CommentText(i u32) const []byte {
+	r := g.Comments[i].Text
+	return g.Names[usize(r.Off) : usize(r.Off)+usize(r.Len)]
+}
+
+// keepComments gives the comments read before the current token to (kind, id).
+func (p *Parser) keepComments(g *Graph, t const []byte, kind u8, id u32, a const []usize, b const []usize) {
+	for i := usize(0); i < len(a); i++ { _ = g.AddComment(kind, id, t[a[i]:b[i]]) }
+}
+
+// takeComments moves the comments read so far to `a` and `b`.
+func (p *Parser) takeComments(a []usize, b []usize) usize {
+	n := usize(p.cN)
+	if n > len(a) { n = len(a) }
+	for i := usize(0); i < n; i++ {
+		a[i] = p.cA[i]
+		b[i] = p.cB[i]
+	}
+	p.cN = 0
+	return n
+}
+
+// comments writes the comments of (kind, id) on lines of their own.
+func (p *Printer) comments(g const *Graph, out []byte, kind u8, id u32, level u32) {
+	for i := u32(0); i < g.CommentCount; i++ {
+		if g.Comments[i].Kind != kind || g.Comments[i].Id != id { continue }
+		p.indent(out, level)
+		p.str(out, "//")
+		if g.Comments[i].Text.Len > 0 { p.str(out, " ") }
+		p.name(out, g.CommentText(i))
+		p.str(out, "\n")
+	}
+}
+
+// nodeComments writes the comments of node `id`. The nodes of a parsed text come in the order of
+// their comments, so a cursor finds them.
+func (p *Printer) nodeComments(g const *Graph, out []byte, id u32, level u32) {
+	i := p.cnext
+	for step := u32(0); step < g.CommentCount && i < g.CommentCount && (g.Comments[i].Kind != CommentNode || g.Comments[i].Id < id); step++ { i++ }
+	for step := u32(0); step < g.CommentCount && i < g.CommentCount && g.Comments[i].Kind == CommentNode && g.Comments[i].Id == id; step++ {
+		p.indent(out, level)
+		p.str(out, "//")
+		if g.Comments[i].Text.Len > 0 { p.str(out, " ") }
+		p.name(out, g.CommentText(i))
+		p.str(out, "\n")
+		i++
+	}
+	p.cnext = i
+}
+
+func (p const *Printer) hasComment(g const *Graph, id u32) bool {
+	for i := u32(0); i < g.CommentCount; i++ { if g.Comments[i].Kind == CommentNode && g.Comments[i].Id == id { return true } }
+	return false
 }

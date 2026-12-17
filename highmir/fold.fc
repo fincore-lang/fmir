@@ -149,6 +149,9 @@ func (p *Printer) countUses(g const *Graph) {
 	for i := u32(1); i < g.PredCount; i++ {
 		if g.Preds[i].Op == PValue && usize(g.Preds[i].A) < MaxValues { p.uses[g.Preds[i].A] = 2 }
 	}
+	for i := u32(0); i < g.CommentCount; i++ {
+		if g.Comments[i].Kind == CommentNode && g.Comments[i].Id < g.NodeCount && usize(g.Nodes[g.Comments[i].Id].Dst) < MaxValues { p.uses[g.Nodes[g.Comments[i].Id].Dst] = 2 }
+	}
 	for t := u32(0); t < g.TypeCount; t++ {
 		if isToken(g.Types[t].Kind) && usize(g.Types[t].Pred) < MaxValues { p.uses[g.Types[t].Pred] = 2 }
 	}

@@ -358,6 +358,8 @@ type Graph struct {
 	SpellingCount u32
 	ValueNames  [MaxValueNames]ValueName
 	ValueNameCount u32
+	Comments    [MaxComments]Comment
+	CommentCount u32
 	Full        bool // a table is full; the graph is not complete
 }
 
@@ -388,6 +390,7 @@ func (g *Graph) Reset() {
 	g.ExprCount = 1
 	g.SpellingCount = 0
 	g.ValueNameCount = 0
+	g.CommentCount = 0
 	g.StaticCount = 0
 	g.ConstN = 0
 	g.TextLen = 0

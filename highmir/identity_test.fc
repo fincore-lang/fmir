@@ -321,6 +321,7 @@ func TestFieldNamesAreAView(t *testing.T) {
 	namedNumbersAreAView(t)
 	valueNamesAreAView(t)
 	namedPartsAreTheirShape(t)
+	commentsAreAView(t)
 }
 
 func TestWrongFieldNames(t *testing.T) {
@@ -404,4 +405,16 @@ func namedPartsAreTheirShape(t *testing.T) {
 	pr.View = false
 	if string(text[:k]) != partsView { t.Error(string(text[:k])) }
 	if highmir.Parse(const []byte("type @a = struct(n: u32, in: @z)\ntype @z = struct(u32)\n"), &g2, &pa) { t.Error("a part before its definition") }
+}
+
+const commentsView = "// The size of a table.\nconst @n: u32 = 8\n\n// A pair.\ntype @p = struct(a: u32, b: u32)\n\n// sum adds the parts.\nfunc @sum(%x: ptr(@p)) -> u32 effects [State] {\n  // the first part\n  %a: u32 = load (addr %x.a)\n  if (ult %a, @n) {\n    // a small one\n    ret %a\n  }\n  ret (add.wrap %a, (load (addr %x.b)))\n}\n// the end\n"
+
+func commentsAreAView(t *testing.T) {
+	ids(t, commentsView, &g, &ia)
+	var text [4096]byte
+	pr.View = true
+	k, _ := highmir.Print(&g, &pr, text[:])
+	pr.View = false
+	if string(text[:k]) != commentsView { t.Error(string(text[:k])) }
+	ids(t, "func @f() {\n  ret // no value\n}\n", &g2, &ib)
 }
