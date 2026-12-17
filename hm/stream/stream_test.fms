@@ -1,0 +1,109 @@
+; End-to-end tests for Pillar #5: (stream ...) — DBSP Z-Sets with :window-ms,
+; automatic -1 retractions, explicit retract, delta queries (+1/0/-1), and Lustre step.
+; Compiled and executed natively by self-hosted K1b (zero Zig / fms2zig).
+
+; 1. Real fraud.dl stream with 60s sliding window on transfers + permanent sanctioned/whitelisted
+(stream @fraud.live
+  {:inputs  [(rel transfer    [from u64 to u64] {:window-ms 60000})
+             (rel sanctioned  [acc u64])
+             (rel whitelisted [acc u64])]
+   :outputs [(rel alert       [acc u64])]
+   :budget  {:max-tuples 256}}
+  (rule (tainted x) (sanctioned x))
+  (rule (tainted y) (tainted x) (transfer x y))
+  (rule (alert x)   (tainted x) (not (whitelisted x))))
+
+; 2. Shorter 10s window stream for testing overlapping event lifetimes
+(stream @edge.win
+  {:inputs  [(rel edge [from u64 to u64] {:window-ms 10000})
+             (rel src  [node u64])]
+   :outputs [(rel reach [node u64])]
+   :budget  {:max-tuples 128}}
+  (rule (reach x) (src x))
+  (rule (reach y) (reach x) (edge x y)))
+
+; Test 1: fraud.dl — initial alerts (+1), whitelist filters 2 (-1) while 3 stays tainted,
+; then 60s window expires transfers (-1) retracting 3 while 1 remains alerted!
+(func @test.stream.FraudWindowAndWhitelist {:ret u8 :effects [Alloc State]}
+  (let db (ptr u8) (call @fraud.live.init))
+  ; t=1000: sanctioned(1), transfer(1->2), transfer(2->3)
+  (call @fraud.live.push_sanctioned db 1000 1)
+  (call @fraud.live.push_transfer db 1000 1 2)
+  (call @fraud.live.push_transfer db 1000 2 3)
+  (let _ u32 (call @fraud.live.step db 1000))
+  (if (not (call @fraud.live.has_alert db 1)) (do (ret 1)))
+  (if (not (call @fraud.live.has_alert db 2)) (do (ret 2)))
+  (if (not (call @fraud.live.has_alert db 3)) (do (ret 3)))
+  (if (!= (call @fraud.live.count_alert db) 3) (do (ret 4)))
+  (if (!= (call @fraud.live.delta_alert db 1) 1) (do (ret 5)))
+  (if (!= (call @fraud.live.delta_alert db 2) 1) (do (ret 6)))
+  (if (!= (call @fraud.live.delta_alert db 3) 1) (do (ret 7)))
+  (if (!= (call @fraud.live.delta_count_alert db) 3) (do (ret 8)))
+
+  ; t=2000: whitelisted(2) -> alert(2) retracts (-1), alert(3) stays alive (0)!
+  (call @fraud.live.push_whitelisted db 2000 2)
+  (let _ u32 (call @fraud.live.step db 2000))
+  (if (not (call @fraud.live.has_alert db 1)) (do (ret 9)))
+  (if (call @fraud.live.has_alert db 2) (do (ret 10)))
+  (if (not (call @fraud.live.has_alert db 3)) (do (ret 11)))
+  (if (!= (call @fraud.live.count_alert db) 2) (do (ret 12)))
+  (if (!= (call @fraud.live.delta_alert db 2) -1) (do (ret 13)))
+  (if (!= (call @fraud.live.delta_alert db 3) 0) (do (ret 14)))
+  (if (!= (call @fraud.live.delta_count_alert db) 1) (do (ret 15)))
+
+  ; t=62000: 60s window expires transfer(1->2) and transfer(2->3) -> alert(3) retracts (-1)!
+  (let _ u32 (call @fraud.live.step db 62000))
+  (if (not (call @fraud.live.has_alert db 1)) (do (ret 16)))
+  (if (call @fraud.live.has_alert db 3) (do (ret 17)))
+  (if (!= (call @fraud.live.count_alert db) 1) (do (ret 18)))
+  (if (!= (call @fraud.live.delta_alert db 3) -1) (do (ret 19)))
+  (if (!= (call @fraud.live.delta_alert db 1) 0) (do (ret 20)))
+  (if (!= (call @fraud.live.delta_count_alert db) 1) (do (ret 21)))
+  (ret 0))
+
+; Test 2: Explicit retract (-1) and re-insert (+1)
+(func @test.stream.ExplicitRetractAndReinsert {:ret u8 :effects [Alloc State]}
+  (let db (ptr u8) (call @fraud.live.init))
+  (call @fraud.live.push_sanctioned db 1000 1)
+  (call @fraud.live.push_transfer db 1000 1 2)
+  (let _ u32 (call @fraud.live.step db 1000))
+  (if (!= (call @fraud.live.count_alert db) 2) (do (ret 1)))
+
+  ; Retract sanctioned(1) -> clears entire alert chain {1, 2} with delta -1!
+  (call @fraud.live.retract_sanctioned db 1)
+  (let _ u32 (call @fraud.live.step db 2000))
+  (if (!= (call @fraud.live.count_alert db) 0) (do (ret 2)))
+  (if (!= (call @fraud.live.delta_alert db 1) -1) (do (ret 3)))
+  (if (!= (call @fraud.live.delta_alert db 2) -1) (do (ret 4)))
+  (if (!= (call @fraud.live.delta_count_alert db) 2) (do (ret 5)))
+
+  ; Re-insert sanctioned(1) -> restores {1, 2} with delta +1!
+  (call @fraud.live.push_sanctioned db 3000 1)
+  (let _ u32 (call @fraud.live.step db 3000))
+  (if (!= (call @fraud.live.count_alert db) 2) (do (ret 6)))
+  (if (!= (call @fraud.live.delta_alert db 1) 1) (do (ret 7)))
+  (if (!= (call @fraud.live.delta_alert db 2) 1) (do (ret 8)))
+  (ret 0))
+
+; Test 3: Overlapping windowed events (early expires at t=11000, late keeps edge alive until t=16000)
+(func @test.stream.OverlappingWindowEvents {:ret u8 :effects [Alloc State]}
+  (let db (ptr u8) (call @edge.win.init))
+  (call @edge.win.push_src db 1000 1)
+  (call @edge.win.push_edge db 1000 1 2)
+  (let _ u32 (call @edge.win.step db 1000))
+  (if (not (call @edge.win.has_reach db 2)) (do (ret 1)))
+  (if (!= (call @edge.win.delta_reach db 2) 1) (do (ret 2)))
+
+  ; Second overlapping event for same edge (1->2) at t=6000 (expires at t=16000)
+  (call @edge.win.push_edge db 6000 1 2)
+  (let _ u32 (call @edge.win.step db 12000))
+  ; First event (t=1000) expired at 11000, but second (t=6000) keeps reach(2) alive!
+  (if (not (call @edge.win.has_reach db 2)) (do (ret 3)))
+  (if (!= (call @edge.win.delta_reach db 2) 0) (do (ret 4)))
+
+  ; At t=17000, second event also expires -> reach(2) retracts (-1)!
+  (let _ u32 (call @edge.win.step db 17000))
+  (if (call @edge.win.has_reach db 2) (do (ret 5)))
+  (if (!= (call @edge.win.delta_reach db 2) -1) (do (ret 6)))
+  (if (not (call @edge.win.has_reach db 1)) (do (ret 7)))
+  (ret 0))
