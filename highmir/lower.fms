@@ -35,7 +35,24 @@
   [CurContPtr u32]
   [CurStepEnv u32]
   [CurStepFn u32]
+  [PrevInstCount u32]
+  [PrevFile u16]
+  [PrevLine u32]
   [OK bool]))
+
+(func @highmir.lwTagLines {:params [[st (ptr @highmir.LowerState)] [m (ptr @ir.Module)]] :effects [State]}
+  (let ln u32 (load (addr st .PrevLine)))
+  (let end u32 (load (addr m .InstCount)))
+  (if (> ln 0) (do
+    (let fl u16 (load (addr st .PrevFile)))
+    (loop [[k u32 (load (addr st .PrevInstCount))]]
+      (if (>= k end) (do (break)))
+      (if (= (load (addr m .Insts [k] .Line)) 0) (do
+        (store (addr m .Insts [k] .File) fl)
+        (store (addr m .Insts [k] .Line) ln)))
+      (next (add.wrap k 1)))))
+  (store (addr st .PrevInstCount) end)
+  (ret))
 
 (func @highmir.lwType {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret u32 :effects [State]}
   (if (= ty 0) (do (ret @ir.TyVoid)))
@@ -243,8 +260,12 @@
   (let first u32 (load (addr reg .First)))
   (let term bool
     (loop [[nid u32 first]]
+      (call @highmir.lwTagLines st m)
       (if (= nid 0) (do (break false)))
       (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+      (store (addr st .PrevInstCount) (load (addr m .InstCount)))
+      (store (addr st .PrevFile) (load (addr nd .File)))
+      (store (addr st .PrevLine) (load (addr nd .Line)))
       (let op u8 (load (addr nd .Op)))
       (let dst u32 (load (addr nd .Dst)))
       (let a u32 (load (addr nd .A)))
@@ -1263,6 +1284,7 @@
         (next (load (addr nd .Next)))))
 
       (next (load (addr nd .Next)))))
+  (call @highmir.lwTagLines st m)
   (ret term))
 
 ; ---- Datalog (Pillar #4) lowering to flat bounded Low-MIR loops ----
@@ -2267,6 +2289,24 @@
               (store (addr st .StaticMap [sid]) gid)))))))
     (next (add.wrap sid 1)))
 
+  ; Copy source file table from Graph into m.Strings.Files for DWARF debug info
+  (let sfCnt u32 (load (addr g .SrcFileCount)))
+  (if (= sfCnt 0)
+    (do
+      (let defId u32 (call @ir.StrPool.Intern (addr m .Strings) (bytes_of (text "<input>.fms"))))
+      (store (addr m .Strings .Files [0] .PathID) defId)
+      (store (addr m .Strings .FileCount) 1))
+    (do
+      (loop [[fi u32 0]]
+        (if (>= fi sfCnt) (do (break)))
+        (let fo usize (convert.wrap (load (addr g .SrcFileOff [fi]))))
+        (let fl usize (convert.wrap (load (addr g .SrcFileLen [fi]))))
+        (let fsl (slice u8) (slice (addr g .Names) fo (add.wrap fo fl) (add.wrap fo fl)))
+        (let pid u32 (call @ir.StrPool.Intern (addr m .Strings) fsl))
+        (store (addr m .Strings .Files [fi] .PathID) pid)
+        (next (add.wrap fi 1)))
+      (store (addr m .Strings .FileCount) sfCnt)))
+
   ; Pass 1: declare all Low-MIR functions
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
@@ -2283,6 +2323,8 @@
     (let rLow u32 (call @highmir.lwType g (load (addr fn .Result))))
     (let fname str (str_of (call @highmir.Graph.Name g f)))
     (let fid u32 (call @ir.Module.AddFunc m fname ptys rLow))
+    (store (addr m .Funcs [fid] .FileID) (load (addr fn .File)))
+    (store (addr m .Funcs [fid] .DeclLine) (load (addr fn .Line)))
     (if (load (addr fn .Extern)) (do
       (store (addr m .Funcs [fid] .IsExtern) true)
       (let lo usize (convert.wrap (load (addr fn .ExtLibOff))))

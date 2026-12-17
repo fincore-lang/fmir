@@ -62,6 +62,9 @@
   (store (addr g .DLRelCount) 0)
   (store (addr g .DLRuleCount) 0)
   (store (addr g .DLAtomCount) 0)
+  (store (addr g .SrcFileCount) 0)
+  (store (addr g .CurFile) 0)
+  (store (addr g .CurLine) 0)
   (store (addr g .Full) false)
   (ret))
 
@@ -293,7 +296,9 @@
   (if (and (ne ty @highmir.TNone) (eq dst 0)) (do (ret 0)))
   (let n1 @highmir.Node (with n .Dst dst))
   (let n2 @highmir.Node (with n1 .In r))
-  (store (addr g .Nodes [nc]) n2)
+  (let n3 @highmir.Node (with n2 .File (load (addr g .CurFile))))
+  (let n4 @highmir.Node (with n3 .Line (load (addr g .CurLine))))
+  (store (addr g .Nodes [nc]) n4)
   (store (addr g .NodeCount) (add.wrap nc 1))
   (if (ne dst 0) (do
     (let pv (ptr @highmir.Value) (addr g .Values [dst]))

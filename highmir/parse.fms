@@ -16,6 +16,10 @@
   [Src (slice u8)]
   [Pos usize]
   [Line u32]
+  [CurFile u16]
+  [FileOff (array usize 64)]
+  [FileLen (array usize 64)]
+  [FileCount u32]
   [OK bool]
   [ErrLine u32]
   [Depth u32]
@@ -56,6 +60,7 @@
   [FieldCount u32]
   [FuncBodyPos (array usize @highmir.SParseMaxFuncs)]
   [FuncBodyLine (array u32 @highmir.SParseMaxFuncs)]
+  [FuncBodyFile (array u16 @highmir.SParseMaxFuncs)]
   [FuncParamStart (array u32 @highmir.SParseMaxFuncs)]
   [FuncParamCount (array u32 @highmir.SParseMaxFuncs)]
   [FuncParamOff (array usize @highmir.SParseMaxFuncParams)]
@@ -97,6 +102,43 @@
           (if (>= q n) (do (break q)))
           (if (= (load (addr src [q])) 10) (do (break q)))
           (next (add.wrap q 1))))
+      ; Recognize "; #file <path>" comment markers (no syntax change) for multi-file debug info
+      (if (> (sub.wrap eol pos) 8) (do
+        (if (and (= (load (addr src [(add.wrap pos 1)])) 32)
+                 (= (load (addr src [(add.wrap pos 2)])) 35)
+                 (= (load (addr src [(add.wrap pos 3)])) 102)
+                 (= (load (addr src [(add.wrap pos 4)])) 105)
+                 (= (load (addr src [(add.wrap pos 5)])) 108)
+                 (= (load (addr src [(add.wrap pos 6)])) 101)
+                 (= (load (addr src [(add.wrap pos 7)])) 32))
+          (do
+            (let pStart usize (add.wrap pos 8))
+            (let pEnd usize
+              (loop [[e usize eol]]
+                (if (<= e pStart) (do (break e)))
+                (let ch u8 (load (addr src [(sub.wrap e 1)])))
+                (if (or (= ch 13) (= ch 32) (= ch 9))
+                  (do (next (sub.wrap e 1)))
+                  (do (break e)))))
+            (if (> pEnd pStart) (do
+              (let plen usize (sub.wrap pEnd pStart))
+              (let psl (slice u8) (slice src pStart pEnd pEnd))
+              (let fcnt u32 (load (addr p .FileCount)))
+              (let fid u32
+                (loop [[fi u32 0]]
+                  (if (>= fi fcnt) (do (break fcnt)))
+                  (let fo usize (load (addr p .FileOff [fi])))
+                  (let fl usize (load (addr p .FileLen [fi])))
+                  (if (call @highmir.sameBytes psl (slice src fo (add.wrap fo fl) (add.wrap fo fl)))
+                    (do (break fi)))
+                  (next (add.wrap fi 1))))
+              (if (and (= fid fcnt) (< fcnt 64)) (do
+                (store (addr p .FileOff [fcnt]) pStart)
+                (store (addr p .FileLen [fcnt]) plen)
+                (store (addr p .FileCount) (add.wrap fcnt 1))))
+              (if (< fid 64) (do
+                (store (addr p .CurFile) (convert.wrap fid))))
+              (store (addr p .Line) 0)))))))
       (next eol)))
     (store (addr p .Pos) pos)
     (break))
@@ -1698,6 +1740,8 @@
   (let savePos usize (load (addr p .Pos)))
   (let saveLine u32 (load (addr p .Line)))
   (if (not (call @highmir.spEat p 40)) (do (ret)))
+  (store (addr g .CurFile) (load (addr p .CurFile)))
+  (store (addr g .CurLine) (load (addr p .Line)))
   (let tag @highmir.Span (call @highmir.spReadAtom p))
   (let r u32 (load (addr p .CurRegion)))
   (let d1 u32 (add.wrap depth 1))
@@ -1850,6 +1894,8 @@
     (ret)))
   (let nameSl (slice u8) (slice symSl 1 (len symSl) (len symSl)))
   (let fn u32 (call @highmir.Graph.NewFunc g nameSl))
+  (store (addr g .Funcs [fn] .File) (load (addr p .CurFile)))
+  (store (addr g .Funcs [fn] .Line) (load (addr p .Line)))
   (store (addr p .CurFunc) fn)
   (store (addr p .CurRegion) (call @highmir.Graph.Body g fn))
   (store (addr p .LocalCount) 0)
@@ -1931,6 +1977,7 @@
   (if (< (convert.wrap fn) @highmir.SParseMaxFuncs) (do
     (store (addr p .FuncBodyPos [fn]) (load (addr p .Pos)))
     (store (addr p .FuncBodyLine [fn]) (load (addr p .Line)))
+    (store (addr p .FuncBodyFile [fn]) (load (addr p .CurFile)))
     (store (addr p .FuncParamStart [fn]) pstart)
     (store (addr p .FuncParamCount [fn]) (sub.wrap (load (addr p .FuncParamTop)) pstart))))
   (loop [[st u32 0]]
@@ -2659,6 +2706,19 @@
     (call @highmir.spFail p)
     (break))
 
+  ; Copy registered source files from parser into Graph
+  (let sfCnt u32 (load (addr p .FileCount)))
+  (loop [[fi u32 0]]
+    (if (>= fi sfCnt) (do (break)))
+    (let fo usize (load (addr p .FileOff [fi])))
+    (let fl usize (load (addr p .FileLen [fi])))
+    (let fsl (slice u8) (slice src fo (add.wrap fo fl) (add.wrap fo fl)))
+    (let fp @highmir.Pair (call @highmir.spInternName g fsl))
+    (store (addr g .SrcFileOff [fi]) (field fp .A))
+    (store (addr g .SrcFileLen [fi]) (field fp .B))
+    (next (add.wrap fi 1)))
+  (store (addr g .SrcFileCount) sfCnt)
+
   ; Pass 2: parse all function bodies (skip synthesized Datalog & extern functions)
   (let fcnt u32 (load (addr g .FuncCount)))
   (loop [[fn u32 0]]
@@ -2670,6 +2730,9 @@
     (store (addr p .LocalCount) 0)
     (store (addr p .Pos) (load (addr p .FuncBodyPos [fn])))
     (store (addr p .Line) (load (addr p .FuncBodyLine [fn])))
+    (store (addr p .CurFile) (load (addr p .FuncBodyFile [fn])))
+    (store (addr g .CurFile) (load (addr p .FuncBodyFile [fn])))
+    (store (addr g .CurLine) (load (addr p .FuncBodyLine [fn])))
     (let ps u32 (load (addr p .FuncParamStart [fn])))
     (let pc u32 (load (addr p .FuncParamCount [fn])))
     (loop [[pi u32 0]]
