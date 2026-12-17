@@ -26,7 +26,7 @@ const (
 	MaxOrders u32 = 5040 // 7!
 	MaxGroup  u32 = 64
 	MaxDeps   usize = 16384
-	reachWords usize = 8 // MaxFuncs / 64
+	reachWords usize = MaxFuncs / 64 // one bit for each function
 )
 
 type Identity struct {

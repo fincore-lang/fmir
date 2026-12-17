@@ -744,7 +744,8 @@ func (c *Check) simple(g const *Graph, n const *Node) bool {
 
 func isNameByte(b byte, first bool) bool {
 	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' { return true }
-	return !first && ((b >= '0' && b <= '9') || b == '.')
+	// A name from a package of Go or FinCore keeps its path and its instance: a/b.F, F$int.
+	return !first && ((b >= '0' && b <= '9') || b == '.' || b == '/' || b == '$')
 }
 
 func (c *Check) function(g const *Graph, f u32) bool {
@@ -754,7 +755,7 @@ func (c *Check) function(g const *Graph, f u32) bool {
 	name := g.Name(f)
 	if len(name) == 0 { return c.fail(g, EName, 0, "function name is empty") }
 	for i := usize(0); i < len(name); i++ {
-		if !isNameByte(name[i], i == 0) { return c.fail(g, EName, 0, "function name has a character other than letters, digits, `_` and `.`") }
+		if !isNameByte(name[i], i == 0) { return c.fail(g, EName, 0, "function name has a character other than letters, digits, `_`, `.`, `/` and `$`") }
 	}
 	if first, _ := g.FindFunc(name); first != f { return c.fail(g, EName, 0, "function name is not unique") }
 	// A parameter type can refer to earlier parameters, the result type to all of them.

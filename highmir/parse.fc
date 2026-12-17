@@ -8,7 +8,7 @@ import (
 
 const (
 	tkEnd   u8 = 0
-	tkWord  u8 = 1 // letters, digits, `_`, `.`
+	tkWord  u8 = 1 // letters, digits, `_`, `.`, `/`, `$`
 	tkNum   u8 = 2
 	tkVal   u8 = 3 // %N
 	tkFunc  u8 = 4 // @name

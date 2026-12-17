@@ -281,3 +281,22 @@ func TestCanonicalBytesRebuildTheGraph(t *testing.T) {
 }
 
 var gx highmir.Graph
+
+// Names from packages keep their path and their instance: a/b.f and g$int. A package with
+// another path gives the same identities, and the text keeps the names.
+const pathA = "type @a/b.pair = struct(u32, u32)\n\nfunc @a/b.f(%0: u32) -> u32 {\n  %1: u32 = call @a/b.g$int(%0)\n  ret %1\n}\n\nfunc @a/b.g$int(%0: u32) -> u32 {\n  %1: u32 = const 1\n  %2: u32 = add.wrap %0, %1\n  ret %2\n}\n\nfunc @a/b.first(%0: ptr(@a/b.pair)) -> u32 effects [State] {\n  %1: usize = const 0\n  %2: ptr(u32) = addr %0[%1]\n  %3: u32 = load %2\n  ret %3\n}\n"
+
+func TestPackagePathsInNames(t *testing.T) {
+	ids(t, pathA, &g, &ia)
+	var other [2048]byte
+	n := replaceAll(other[:], pathA, "a/b.", "x/y/z.")
+	ids(t, string(other[:n]), &g2, &ib)
+	if _, found := g2.FindFunc(const []byte("x/y/z.g$int")); !found { t.Error("the name with / and $") }
+	if !highmir.SameId(&ia.Body[0], &ib.Body[0]) || !highmir.SameId(&ia.Inst[0], &ib.Inst[0]) || !highmir.SameId(&ia.Body[1], &ib.Body[1]) { t.Error("the path of a package must not change an identity") }
+	// The name of a type is still in the object of a body: the store reads it from there. It leaves
+	// the identity with the side tables of names (field names, value names).
+	var pr highmir.Printer
+	var text [4096]byte
+	k, ok := highmir.Print(&g2, &pr, text[:])
+	if !ok || !has(text[:k], "@x/y/z.g$int(") || !has(text[:k], "@x/y/z.pair") { t.Error("the text keeps the names") }
+}

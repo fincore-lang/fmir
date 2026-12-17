@@ -96,7 +96,7 @@ func (c *Check) statics(g const *Graph) {
 		if !isPlain(ty) && !g.isPtr(ty) && g.KindOf(ty) != TKFn && !(g.IsAggregate(ty) && c.typeIn(g, ty, MaxObjectLeaves, maxNest)) { _ = c.fail(g, EType, 0, "a variable has a number type, bool, an address, a slice, a text, a structure or an array value") }
 		name := g.StaticName(v)
 		if len(name) == 0 { _ = c.fail(g, EName, 0, "the name of a variable is empty") }
-		for i := usize(0); i < len(name); i++ { if !isNameByte(name[i], i == 0) { _ = c.fail(g, EName, 0, "the name of a variable has a character other than letters, digits, `_` and `.`"); break } }
+		for i := usize(0); i < len(name); i++ { if !isNameByte(name[i], i == 0) { _ = c.fail(g, EName, 0, "the name of a variable has a character other than letters, digits, `_`, `.`, `/` and `$`"); break } }
 		if g.Statics[v].Const && !c.constant(g, v) { return }
 		if first, _ := g.FindStatic(name); first != v { _ = c.fail(g, EName, 0, "the name of a variable is not unique") }
 	}
