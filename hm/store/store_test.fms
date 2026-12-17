@@ -1,0 +1,137 @@
+; End-to-end tests for fstore (content-addressed BLAKE3 identity, append-only journal,
+; impact analysis, and effect queries), compiled and executed natively via K1b.
+
+; 1) Alpha-equivalence: renaming parameters/locals and adding comments yields
+;    byte-for-byte identical spec_id and body_id.
+(func @test.store.AlphaEquivalence {:ret u8 :effects [Alloc State]}
+  (let src1 str (text "(func @m.add {:params [[x u64] [y u64]] :ret u64} (let sum u64 (add.wrap x y)) (ret sum))\n"))
+  (let src2 str (text "; comment ignored by identity\n(func @m.add {:params [[alpha u64] [beta u64]] :ret u64}\n  ; another comment\n  (let result u64 (add.wrap alpha beta))\n  (ret result))\n"))
+  (let g1 (ptr @highmir.Graph) (new))
+  (let g2 (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph g1 (bytes_of src1))) (do (ret 1)))
+  (if (not (call @highmir.ParseGraph g2 (bytes_of src2))) (do (ret 2)))
+  (let s1 (array u8 @store.HashSize) (call @store.SpecID g1 0))
+  (let s2 (array u8 @store.HashSize) (call @store.SpecID g2 0))
+  (if (call @store.HashIsZero s1) (do (ret 3)))
+  (if (not (call @store.HashEq s1 s2)) (do (ret 4)))
+  (let b1 (array u8 @store.HashSize) (call @store.BodyID g1 0))
+  (let b2 (array u8 @store.HashSize) (call @store.BodyID g2 0))
+  (if (call @store.HashIsZero b1) (do (ret 5)))
+  (if (not (call @store.HashEq b1 b2)) (do (ret 6)))
+  (ret 0))
+
+; 2) Body swap with unchanged contract:
+;    - helper v1 and helper v2 share the EXACT same spec_id, have DIFFERENT body_id
+;    - CountBodiesForSpec(spec_id) == 2
+;    - caller's body_id and proof_id stay IDENTICAL and valid
+;    - AffectedCallers(oldSpec, newSpec) == 0
+(func @test.store.SameSpecDifferentBody {:ret u8 :effects [Alloc State]}
+  (let modV1 str (text "(func @app.helper {:params [[x u64]] :ret u64} (ret (add.wrap x 1)))\n(func @app.caller {:params [[n u64] [k u64]] :ret u64} (let r u64 (call @app.helper n)) (ret (add.wrap r k)))\n"))
+  (let modV2 str (text "(func @app.helper {:params [[x u64]] :ret u64} (let t u64 (add.wrap x 2)) (ret (sub.wrap t 1)))\n(func @app.caller {:params [[n u64] [k u64]] :ret u64} (let r u64 (call @app.helper n)) (ret (add.wrap r k)))\n"))
+  (let g1 (ptr @highmir.Graph) (new))
+  (let g2 (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph g1 (bytes_of modV1))) (do (ret 1)))
+  (if (not (call @highmir.ParseGraph g2 (bytes_of modV2))) (do (ret 2)))
+  (let st (ptr @store.Store) (new))
+  (call @store.Store.Reset st)
+  (if (not (call @store.Store.IndexGraph st g1)) (do (ret 3)))
+  (if (not (call @store.Store.IndexGraph st g2)) (do (ret 4)))
+  (let hSpec1 (array u8 @store.HashSize) (call @store.SpecID g1 0))
+  (let hSpec2 (array u8 @store.HashSize) (call @store.SpecID g2 0))
+  (if (not (call @store.HashEq hSpec1 hSpec2)) (do (ret 5)))
+  (let hBody1 (array u8 @store.HashSize) (call @store.BodyID g1 0))
+  (let hBody2 (array u8 @store.HashSize) (call @store.BodyID g2 0))
+  (if (call @store.HashEq hBody1 hBody2) (do (ret 6)))
+  (if (!= (call @store.Store.CountBodiesForSpec st hSpec1) 2) (do (ret 7)))
+  ; Caller spec_id, body_id, and proof_id are completely unchanged!
+  (let cSpec1 (array u8 @store.HashSize) (call @store.SpecID g1 1))
+  (let cSpec2 (array u8 @store.HashSize) (call @store.SpecID g2 1))
+  (let cBody1 (array u8 @store.HashSize) (call @store.BodyID g1 1))
+  (let cBody2 (array u8 @store.HashSize) (call @store.BodyID g2 1))
+  (if (not (call @store.HashEq cSpec1 cSpec2)) (do (ret 8)))
+  (if (not (call @store.HashEq cBody1 cBody2)) (do (ret 9)))
+  (let cProof1 (array u8 @store.HashSize) (call @store.ProofID cSpec1 cBody1 @store.ProofValidate 1))
+  (let cProof2 (array u8 @store.HashSize) (call @store.ProofID cSpec2 cBody2 @store.ProofValidate 1))
+  (if (not (call @store.HashEq cProof1 cProof2)) (do (ret 10)))
+  (if (not (call @store.Store.ProofValidFor st cSpec1 cBody1 @store.ProofValidate)) (do (ret 11)))
+  (let out (slice u32) (new_slice 16 16))
+  (if (!= (call @store.Store.AffectedCallers st hSpec1 hSpec2 out) 0) (do (ret 12)))
+  (ret 0))
+
+; 3) Contract change (adding a refine constraint or effect):
+;    - helper's spec_id changes
+;    - AffectedCallers(oldSpec, newSpec) pinpoints @app.caller (and ignores unrelated @app.other)
+(func @test.store.ContractChangeImpact {:ret u8 :effects [Alloc State]}
+  (let modOld str (text "(func @app.helper {:params [[x u64]] :ret u64} (ret (add.wrap x 1)))\n(func @app.caller {:params [[n u64]] :ret u64} (ret (call @app.helper n)))\n(func @app.other {:params [[n u64]] :ret u64} (ret (mul.wrap n 2)))\n"))
+  (let modNew str (text "(func @app.helper {:params [[x (refine u64 (!= self 0))]] :ret u64 :effects [State]} (ret (add.wrap x 1)))\n"))
+  (let gOld (ptr @highmir.Graph) (new))
+  (let gNew (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph gOld (bytes_of modOld))) (do (ret 1)))
+  (if (not (call @highmir.ParseGraph gNew (bytes_of modNew))) (do (ret 2)))
+  (let st (ptr @store.Store) (new))
+  (call @store.Store.Reset st)
+  (if (not (call @store.Store.IndexGraph st gOld)) (do (ret 3)))
+  (let oldSpec (array u8 @store.HashSize) (call @store.SpecID gOld 0))
+  (let newSpec (array u8 @store.HashSize) (call @store.SpecID gNew 0))
+  (if (call @store.HashEq oldSpec newSpec) (do (ret 4)))
+  (let out (slice u32) (new_slice 16 16))
+  (let hit u32 (call @store.Store.AffectedCallers st oldSpec newSpec out))
+  (if (!= hit 1) (do (ret 5)))
+  (let bi u32 (load (addr out [0])))
+  (let b (ptr @store.BodyRec) (addr st .Bodies [bi]))
+  (let bnm (slice u8) (call @store.nameSlice st (load (addr b .NameOff)) (load (addr b .NameLen))))
+  (let want str (text "app.caller"))
+  (if (not (call @ir.BytesEq bnm (bytes_of want))) (do (ret 6)))
+  (ret 0))
+
+; 4) Append-only journal round-trip (EncodeJournal -> DecodeJournal) + BLAKE3 corruption rejection.
+(func @test.store.JournalRoundTripAndCorruption {:ret u8 :effects [Alloc State]}
+  (let mod str (text "(func @app.leaf {:params [[x u64]] :ret u64} (ret (add.wrap x 7)))\n(func @app.top {:params [[x u64] [y u64]] :ret u64} (ret (add.wrap (call @app.leaf x) y)))\n"))
+  (let g (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph g (bytes_of mod))) (do (ret 1)))
+  (let st1 (ptr @store.Store) (new))
+  (call @store.Store.Reset st1)
+  (if (not (call @store.Store.IndexGraph st1 g)) (do (ret 2)))
+  (let jbuf (slice u8) (new_slice 16384 16384))
+  (let jlen usize (call @store.Store.EncodeJournal st1 jbuf))
+  (if (= jlen 0) (do (ret 3)))
+  (let jsl (slice u8) (slice jbuf 0 jlen jlen))
+  ; Clean decode into fresh Store
+  (let st2 (ptr @store.Store) (new))
+  (if (not (call @store.Store.DecodeJournal st2 jsl)) (do (ret 4)))
+  (if (!= (load (addr st2 .SpecCount)) 2) (do (ret 5)))
+  (if (!= (load (addr st2 .BodyCount)) 2) (do (ret 6)))
+  (if (!= (load (addr st2 .ProofCount)) 2) (do (ret 7)))
+  (if (!= (load (addr st2 .EdgeCount)) 1) (do (ret 8)))
+  (let leafSpec (array u8 @store.HashSize) (call @store.SpecID g 0))
+  (let leafBody (array u8 @store.HashSize) (call @store.BodyID g 0))
+  (if (not (call @store.Store.ProofValidFor st2 leafSpec leafBody @store.ProofValidate)) (do (ret 9)))
+  ; Flip 1 bit in payload -> DecodeJournal MUST reject (BLAKE3 Damaged)
+  (let mid usize (div jlen 2))
+  (let orig u8 (load (addr jbuf [mid])))
+  (store (addr jbuf [mid]) (bit_xor orig 1))
+  (let st3 (ptr @store.Store) (new))
+  (if (call @store.Store.DecodeJournal st3 jsl) (do (ret 10)))
+  (store (addr jbuf [mid]) orig)
+  ; Flip 1 bit in trailing checksum -> DecodeJournal MUST reject
+  (let last usize (sub.wrap jlen 1))
+  (let origLast u8 (load (addr jbuf [last])))
+  (store (addr jbuf [last]) (bit_xor origLast 1))
+  (if (call @store.Store.DecodeJournal st3 jsl) (do (ret 11)))
+  (store (addr jbuf [last]) origLast)
+  (if (not (call @store.Store.DecodeJournal st3 jsl)) (do (ret 12)))
+  (ret 0))
+
+; 5) Effect queries: pure vs builtin machine effects vs algebraic user effects.
+(func @test.store.EffectQueries {:ret u8 :effects [Alloc State]}
+  (let mod str (text "(effect @app.Log (op emit {:params [[x u64]] :ret u64}))\n(func @q.pure1 {:params [[x u64]] :ret u64} (ret (add.wrap x 1)))\n(func @q.pure2 {:params [[x u32]] :ret u32} (ret (mul.wrap x 2)))\n(func @q.state {:params [[p (ptr u64)]] :ret u64 :effects [State]} (ret (load p)))\n(func @q.alloc {:ret (ptr u64) :effects [Alloc State]} (let p (ptr u64) (new)) (ret p))\n(func @q.log {:params [[x u64]] :ret u64 :effects [@app.Log]} (ret (perform @app.Log.emit x)))\n"))
+  (let g (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph g (bytes_of mod))) (do (ret 1)))
+  (let st (ptr @store.Store) (new))
+  (call @store.Store.Reset st)
+  (if (not (call @store.Store.IndexGraph st g)) (do (ret 2)))
+  (if (!= (call @store.Store.CountPureSpecs st) 2) (do (ret 3)))
+  (if (!= (call @store.Store.CountSpecsWithEffect st @highmir.EffState) 2) (do (ret 4)))
+  (if (!= (call @store.Store.CountSpecsWithEffect st @highmir.EffAlloc) 1) (do (ret 5)))
+  (if (!= (call @store.Store.CountSpecsWithAnyUserEffect st) 1) (do (ret 6)))
+  (ret 0))

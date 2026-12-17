@@ -1,0 +1,318 @@
+; Content-addressed identity for High-MIR (.fms) graphs using self-hosted BLAKE3.
+; Computes canonical spec_id, alpha-equivalent body_id, and proof_id.
+
+(const @store.HashSize usize 32)
+(const @store.BufCap usize 65536)
+
+(const @store.ProofValidate u32 1)
+(const @store.ProofRefine u32 2)
+(const @store.ProofEffects u32 3)
+
+(type @store.Buf (struct
+  [Data (array u8 @store.BufCap)]
+  [Len usize]
+  [Full bool]))
+
+(func @store.HashEq {:params [[a (array u8 @store.HashSize)] [b (array u8 @store.HashSize)]] :ret bool :effects [State]}
+  (let ok bool
+    (loop [[i usize 0]]
+      (if (>= i @store.HashSize) (do (break true)))
+      (let ca u8 (elem a i))
+      (let cb u8 (elem b i))
+      (if (!= ca cb) (do (break false)))
+      (next (add.wrap i 1))))
+  (ret ok))
+
+(func @store.HashIsZero {:params [[h (array u8 @store.HashSize)]] :ret bool :effects [State]}
+  (let z bool
+    (loop [[i usize 0]]
+      (if (>= i @store.HashSize) (do (break true)))
+      (let ch u8 (elem h i))
+      (if (!= ch 0) (do (break false)))
+      (next (add.wrap i 1))))
+  (ret z))
+
+(func @store.bufPutU8 {:params [[b (ptr @store.Buf)] [v u8]] :effects [State]}
+  (let pos usize (load (addr b .Len)))
+  (if (>= pos @store.BufCap) (do
+    (store (addr b .Full) true)
+    (ret)))
+  (store (addr b .Data [pos]) v)
+  (store (addr b .Len) (add.wrap pos 1))
+  (ret))
+
+(func @store.bufPutU32 {:params [[b (ptr @store.Buf)] [v u32]] :effects [State]}
+  (call @store.bufPutU8 b (convert.wrap v))
+  (call @store.bufPutU8 b (convert.wrap (shr v 8)))
+  (call @store.bufPutU8 b (convert.wrap (shr v 16)))
+  (call @store.bufPutU8 b (convert.wrap (shr v 24)))
+  (ret))
+
+(func @store.bufPutU64 {:params [[b (ptr @store.Buf)] [v u64]] :effects [State]}
+  (call @store.bufPutU32 b (convert.wrap v))
+  (call @store.bufPutU32 b (convert.wrap (shr v 32)))
+  (ret))
+
+(func @store.bufPutBytes {:params [[b (ptr @store.Buf)] [sl (slice u8)]] :effects [State]}
+  (let n usize (len sl))
+  (loop [[i usize 0]]
+    (if (>= i n) (do (break)))
+    (call @store.bufPutU8 b (load (addr sl [i])))
+    (next (add.wrap i 1)))
+  (ret))
+
+(func @store.bufPutHash {:params [[b (ptr @store.Buf)] [h (array u8 @store.HashSize)]] :effects [State]}
+  (loop [[i usize 0]]
+    (if (>= i @store.HashSize) (do (break)))
+    (let ch u8 (elem h i))
+    (call @store.bufPutU8 b ch)
+    (next (add.wrap i 1)))
+  (ret))
+
+(func @store.localIndex {:params [[g (ptr @highmir.Graph)] [vid u32]] :ret u32 :effects [State]}
+  (if (= vid 0) (do (ret 0)))
+  (let vp (ptr @highmir.Value) (addr g .Values [vid]))
+  (ret (add.wrap (load (addr vp .Local)) 1)))
+
+(func @store.writePred {:params [[b (ptr @store.Buf)] [g (ptr @highmir.Graph)] [pid u32] [depth u32]] :effects [State]}
+  (if (or (= pid 0) (> depth @highmir.MaxDepth)) (do
+    (call @store.bufPutU8 b 0)
+    (ret)))
+  (let pr (ptr @highmir.Pred) (addr g .Preds [pid]))
+  (let op u8 (load (addr pr .Op)))
+  (let pa u32 (load (addr pr .A)))
+  (let pb u32 (load (addr pr .B)))
+  (call @store.bufPutU8 b op)
+  (if (or (= op @highmir.PSelf) (= op @highmir.PBool)) (do
+    (call @store.bufPutU32 b pa)
+    (ret)))
+  (if (or (= op @highmir.PU8) (= op @highmir.PWide) (= op @highmir.PNeg)) (do
+    (call @store.bufPutU32 b pa)
+    (call @store.bufPutU32 b pb)
+    (ret)))
+  (if (= op @highmir.PValue) (do
+    (call @store.bufPutU32 b (call @store.localIndex g pa))
+    (ret)))
+  (if (or (= op @highmir.PNot) (= op @highmir.PLen)) (do
+    (call @store.writePred b g pa (add.wrap depth 1))
+    (ret)))
+  (call @store.writePred b g pa (add.wrap depth 1))
+  (call @store.writePred b g pb (add.wrap depth 1))
+  (ret))
+
+(func @store.writeType {:params [[b (ptr @store.Buf)] [g (ptr @highmir.Graph)] [ty u32] [depth u32]] :effects [State]}
+  (if (or (= ty 0) (> depth @highmir.MaxDepth)) (do
+    (call @store.bufPutU8 b 0)
+    (ret)))
+  (if (< ty @highmir.firstType) (do
+    (call @store.bufPutU8 b 1)
+    (call @store.bufPutU32 b ty)
+    (ret)))
+  (let t (ptr @highmir.Type) (addr g .Types [ty]))
+  (let k u8 (load (addr t .Kind)))
+  (call @store.bufPutU8 b (add.wrap k 16))
+  (if (or (= k @highmir.TKPtr) (= k @highmir.TKSlice)) (do
+    (call @store.writeType b g (load (addr t .Elem)) (add.wrap depth 1))
+    (ret)))
+  (if (= k @highmir.TKArray) (do
+    (call @store.bufPutU32 b (load (addr t .Len)))
+    (call @store.writeType b g (load (addr t .Elem)) (add.wrap depth 1))
+    (ret)))
+  (if (= k @highmir.TKRefined) (do
+    (call @store.writeType b g (load (addr t .Elem)) (add.wrap depth 1))
+    (call @store.writePred b g (load (addr t .Pred)) (add.wrap depth 1))
+    (ret)))
+  (if (= k @highmir.TKStruct) (do
+    (let ln u32 (load (addr t .Len)))
+    (let pr u32 (load (addr t .Pred)))
+    (call @store.bufPutU32 b ln)
+    (loop [[i u32 0]]
+      (if (>= i ln) (do (break)))
+      (call @store.writeType b g (load (addr g .Args [(add.wrap pr i)])) (add.wrap depth 1))
+      (next (add.wrap i 1)))
+    (ret)))
+  (call @store.bufPutU32 b (load (addr t .Len)))
+  (ret))
+
+(func @store.writeEffectSig {:params [[b (ptr @store.Buf)] [g (ptr @highmir.Graph)] [effId u32]] :effects [State]}
+  (let ed (ptr @highmir.EffectDef) (addr g .Effects [effId]))
+  (let off usize (convert.wrap (load (addr ed .NameOff))))
+  (let ln usize (convert.wrap (load (addr ed .NameLen))))
+  (call @store.bufPutU32 b (convert.wrap ln))
+  (call @store.bufPutBytes b (slice (addr g .Names) off (add.wrap off ln) (add.wrap off ln)))
+  (let opStart u32 (load (addr ed .OpStart)))
+  (let opCnt u32 (load (addr ed .OpCount)))
+  (call @store.bufPutU32 b opCnt)
+  (loop [[i u32 0]]
+    (if (>= i opCnt) (do (break)))
+    (let opRec (ptr @highmir.EffectOp) (addr g .EffectOps [(add.wrap opStart i)]))
+    (let oOff usize (convert.wrap (load (addr opRec .NameOff))))
+    (let oLen usize (convert.wrap (load (addr opRec .NameLen))))
+    (call @store.bufPutU32 b (convert.wrap oLen))
+    (call @store.bufPutBytes b (slice (addr g .Names) oOff (add.wrap oOff oLen) (add.wrap oOff oLen)))
+    (let pStart u32 (load (addr opRec .ParamStart)))
+    (let pCnt u32 (load (addr opRec .ParamCount)))
+    (call @store.bufPutU32 b pCnt)
+    (loop [[pi u32 0]]
+      (if (>= pi pCnt) (do (break)))
+      (call @store.writeType b g (load (addr g .Args [(add.wrap pStart pi)])) 0)
+      (next (add.wrap pi 1)))
+    (call @store.writeType b g (load (addr opRec .Result)) 0)
+    (next (add.wrap i 1)))
+  (ret))
+
+; SpecID hashes the canonical contract of function fn:
+; parameter types (with refinements), return type (with refinements), builtin effects, and user effects.
+; Independent of function body, local variable names, and comments.
+(func @store.SpecID {:params [[g (ptr @highmir.Graph)] [fn u32]] :ret (array u8 @store.HashSize) :effects [Alloc State]}
+  (let buf (ptr @store.Buf) (new))
+  (call @store.bufPutBytes buf (bytes_of @highmir.SpecHeader))
+  (let f (ptr @highmir.Func) (addr g .Funcs [fn]))
+  (let pcnt u32 (load (addr f .ParamCount)))
+  (call @store.bufPutU32 buf pcnt)
+  (loop [[i u32 0]]
+    (if (>= i pcnt) (do (break)))
+    (let pv u32 (call @highmir.Graph.Param g fn i))
+    (call @store.writeType buf g (call @highmir.Graph.TypeOf g pv) 0)
+    (next (add.wrap i 1)))
+  (call @store.writeType buf g (load (addr f .Result)) 0)
+  (call @store.bufPutU32 buf (load (addr f .Effects)))
+  (let ueff u64 (load (addr f .UserEffects)))
+  (let ecnt u32 (load (addr g .EffectCount)))
+  (loop [[e u32 0]]
+    (if (>= e ecnt) (do (break)))
+    (if (!= (bit_and ueff (shl (const 1) e)) 0) (do
+      (call @store.bufPutU8 buf 1)
+      (call @store.writeEffectSig buf g e)))
+    (next (add.wrap e 1)))
+  (let n usize (load (addr buf .Len)))
+  (ret (call @blake3.Sum (slice (addr buf .Data) 0 n n))))
+
+(func @store.writeRegion {:params [[b (ptr @store.Buf)] [g (ptr @highmir.Graph)] [rid u32] [depth u32]] :effects [Alloc State]}
+  (if (or (= rid 0) (> depth @highmir.MaxDepth)) (do
+    (call @store.bufPutU8 b 0)
+    (ret)))
+  (call @store.bufPutU8 b 250)
+  (let reg (ptr @highmir.Region) (addr g .Regions [rid]))
+  (loop [[nid u32 (load (addr reg .First))]]
+    (if (= nid 0) (do (break)))
+    (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+    (let op u8 (load (addr nd .Op)))
+    (let mode u8 (load (addr nd .Mode)))
+    (let dst u32 (load (addr nd .Dst)))
+    (let a u32 (load (addr nd .A)))
+    (let bv u32 (load (addr nd .B)))
+    (let cv u32 (load (addr nd .C)))
+    (call @store.bufPutU8 b op)
+    (call @store.bufPutU8 b mode)
+    (call @store.bufPutU32 b (call @store.localIndex g dst))
+    (if (!= dst 0) (do
+      (call @store.writeType b g (call @highmir.Graph.TypeOf g dst) 0)))
+    (call @store.bufPutU32 b (call @store.localIndex g a))
+    (call @store.bufPutU32 b (call @store.localIndex g bv))
+    (call @store.bufPutU32 b (call @store.localIndex g cv))
+    (if (= op @highmir.NConst) (do
+      (call @store.bufPutU32 b (load (addr nd .Imm)))
+      (call @store.bufPutU32 b (load (addr nd .High)))))
+    (if (= op @highmir.NText) (do
+      (let toff usize (convert.wrap (load (addr nd .Imm))))
+      (let tlen usize (convert.wrap (load (addr nd .High))))
+      (call @store.bufPutU32 b (convert.wrap tlen))
+      (call @store.bufPutBytes b (slice (addr g .Texts) toff (add.wrap toff tlen) (add.wrap toff tlen)))))
+    (if (= op @highmir.NCall) (do
+      ; Reference callee by its canonical SpecID so changing callee's body
+      ; (without changing its contract) preserves the caller's BodyID and ProofID!
+      (let callee u32 (load (addr nd .Callee)))
+      (if (< callee (load (addr g .FuncCount))) (do
+        (let cSpec (array u8 @store.HashSize) (call @store.SpecID g callee))
+        (call @store.bufPutHash b cSpec)))
+      (let aStart u32 (load (addr nd .ArgStart)))
+      (let aCnt u32 (load (addr nd .ArgCount)))
+      (call @store.bufPutU32 b aCnt)
+      (loop [[i u32 0]]
+        (if (>= i aCnt) (do (break)))
+        (call @store.bufPutU32 b (call @store.localIndex g (load (addr g .Args [(add.wrap aStart i)]))))
+        (next (add.wrap i 1)))))
+    (if (= op @highmir.NPerform) (do
+      (let oid u32 (load (addr nd .Callee)))
+      (if (< oid (load (addr g .EffectOpCount))) (do
+        (let opRec (ptr @highmir.EffectOp) (addr g .EffectOps [oid]))
+        (call @store.writeEffectSig b g (load (addr opRec .EffId)))
+        (let oOff usize (convert.wrap (load (addr opRec .NameOff))))
+        (let oLen usize (convert.wrap (load (addr opRec .NameLen))))
+        (call @store.bufPutU32 b (convert.wrap oLen))
+        (call @store.bufPutBytes b (slice (addr g .Names) oOff (add.wrap oOff oLen) (add.wrap oOff oLen)))))
+      (let aStart u32 (load (addr nd .ArgStart)))
+      (let aCnt u32 (load (addr nd .ArgCount)))
+      (call @store.bufPutU32 b aCnt)
+      (loop [[i u32 0]]
+        (if (>= i aCnt) (do (break)))
+        (call @store.bufPutU32 b (call @store.localIndex g (load (addr g .Args [(add.wrap aStart i)]))))
+        (next (add.wrap i 1)))))
+    (if (= op @highmir.NIf) (do
+      (call @store.writeRegion b g (load (addr nd .Then)) (add.wrap depth 1))
+      (call @store.writeRegion b g (load (addr nd .Else)) (add.wrap depth 1))))
+    (if (= op @highmir.NLoop) (do
+      (let aStart u32 (load (addr nd .ArgStart)))
+      (let aCnt u32 (load (addr nd .ArgCount)))
+      (call @store.bufPutU32 b aCnt)
+      (let total u32 (mul.wrap aCnt 2))
+      (loop [[i u32 0]]
+        (if (>= i total) (do (break)))
+        (call @store.bufPutU32 b (call @store.localIndex g (load (addr g .Args [(add.wrap aStart i)]))))
+        (next (add.wrap i 1)))
+      (call @store.writeRegion b g (load (addr nd .Then)) (add.wrap depth 1))))
+    (if (= op @highmir.NHandle) (do
+      (call @store.writeRegion b g (load (addr nd .Then)) (add.wrap depth 1))
+      (let cStart u32 (load (addr nd .ArgStart)))
+      (let cCnt u32 (load (addr nd .ArgCount)))
+      (call @store.bufPutU32 b cCnt)
+      (loop [[i u32 0]]
+        (if (>= i cCnt) (do (break)))
+        (let ci u32 (load (addr g .Args [(add.wrap cStart i)])))
+        (let cl (ptr @highmir.HandlerClause) (addr g .HandlerClauses [ci]))
+        (call @store.bufPutU32 b (load (addr cl .OpId)))
+        (call @store.bufPutU8 b (if (load (addr cl .HasResume)) (do (yield 1)) (do (yield 0))))
+        (call @store.writeRegion b g (load (addr cl .Body)) (add.wrap depth 1))
+        (next (add.wrap i 1)))))
+    (if (or (= op @highmir.NMake) (= op @highmir.NSlice) (= op @highmir.NAddr) (= op @highmir.NNext) (= op @highmir.NField) (= op @highmir.NWith) (= op @highmir.NVarGet)) (do
+      (call @store.bufPutU32 b (load (addr nd .Imm)))
+      (let aStart u32 (load (addr nd .ArgStart)))
+      (let aCnt u32 (load (addr nd .ArgCount)))
+      (call @store.bufPutU32 b aCnt)
+      (loop [[i u32 0]]
+        (if (>= i aCnt) (do (break)))
+        (call @store.bufPutU32 b (call @store.localIndex g (load (addr g .Args [(add.wrap aStart i)]))))
+        (next (add.wrap i 1)))))
+    (next (load (addr nd .Next))))
+  (call @store.bufPutU8 b 251)
+  (ret))
+
+; BodyID hashes the canonical, alpha-equivalent body of function fn.
+; Uses positional local indices only (no variable names, no comments).
+(func @store.BodyID {:params [[g (ptr @highmir.Graph)] [fn u32]] :ret (array u8 @store.HashSize) :effects [Alloc State]}
+  (let buf (ptr @store.Buf) (new))
+  (call @store.bufPutBytes buf (bytes_of @highmir.BodyHeader))
+  (let f (ptr @highmir.Func) (addr g .Funcs [fn]))
+  (let pcnt u32 (load (addr f .ParamCount)))
+  (call @store.bufPutU32 buf pcnt)
+  (loop [[i u32 0]]
+    (if (>= i pcnt) (do (break)))
+    (let pv u32 (call @highmir.Graph.Param g fn i))
+    (call @store.bufPutU32 buf (call @store.localIndex g pv))
+    (call @store.writeType buf g (call @highmir.Graph.TypeOf g pv) 0)
+    (next (add.wrap i 1)))
+  (call @store.writeRegion buf g (load (addr f .Body)) 0)
+  (let n usize (load (addr buf .Len)))
+  (ret (call @blake3.Sum (slice (addr buf .Data) 0 n n))))
+
+; ProofID binds a proof record to the exact spec_id, body_id, proof kind, and verdict.
+(func @store.ProofID {:params [[specId (array u8 @store.HashSize)] [bodyId (array u8 @store.HashSize)] [kind u32] [verdict u8]] :ret (array u8 @store.HashSize) :effects [Alloc State]}
+  (let buf (ptr @store.Buf) (new))
+  (call @store.bufPutBytes buf (bytes_of @highmir.ProofHeader))
+  (call @store.bufPutHash buf specId)
+  (call @store.bufPutHash buf bodyId)
+  (call @store.bufPutU32 buf kind)
+  (call @store.bufPutU8 buf verdict)
+  (let n usize (load (addr buf .Len)))
+  (ret (call @blake3.Sum (slice (addr buf .Data) 0 n n))))

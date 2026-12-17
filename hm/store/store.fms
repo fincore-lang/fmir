@@ -1,0 +1,547 @@
+; Content-addressed append-only journal, in-memory index, and query engine for High-MIR (.fms).
+; Zero-GC, bounded tables, BLAKE3-verified journal serialization.
+
+(const @store.MaxSpecs usize 256)
+(const @store.MaxBodies usize 512)
+(const @store.MaxProofs usize 512)
+(const @store.MaxEdges usize 1024)
+(const @store.NameCap usize 32768)
+
+(const @store.RecKindSpec u8 1)
+(const @store.RecKindBody u8 2)
+(const @store.RecKindProof u8 3)
+(const @store.RecKindEdge u8 4)
+(const @store.RecKindCommit u8 255)
+
+(const @store.EdgeCall u8 1)
+(const @store.EdgePerform u8 2)
+
+(const @store.JournalVersion u32 1)
+
+(type @store.SpecRec (struct
+  [SpecId (array u8 @store.HashSize)]
+  [NameOff u32]
+  [NameLen u32]
+  [Effects u32]
+  [UserEffects u64]
+  [ParamCount u32]
+  [HasRet bool]))
+
+(type @store.BodyRec (struct
+  [BodyId (array u8 @store.HashSize)]
+  [SpecId (array u8 @store.HashSize)]
+  [NameOff u32]
+  [NameLen u32]))
+
+(type @store.ProofRec (struct
+  [ProofId (array u8 @store.HashSize)]
+  [SpecId (array u8 @store.HashSize)]
+  [BodyId (array u8 @store.HashSize)]
+  [Kind u32]
+  [Verdict u8]))
+
+(type @store.EdgeRec (struct
+  [CallerSpecId (array u8 @store.HashSize)]
+  [CallerBodyId (array u8 @store.HashSize)]
+  [CalleeSpecId (array u8 @store.HashSize)]
+  [Kind u8]))
+
+(type @store.Store (struct
+  [Specs (array @store.SpecRec @store.MaxSpecs)]
+  [SpecCount u32]
+  [Bodies (array @store.BodyRec @store.MaxBodies)]
+  [BodyCount u32]
+  [Proofs (array @store.ProofRec @store.MaxProofs)]
+  [ProofCount u32]
+  [Edges (array @store.EdgeRec @store.MaxEdges)]
+  [EdgeCount u32]
+  [Names (array u8 @store.NameCap)]
+  [NameLen u32]
+  [Full bool]))
+
+(func @store.Store.Reset {:params [[st (ptr @store.Store)]] :effects [State]}
+  (store (addr st .SpecCount) 0)
+  (store (addr st .BodyCount) 0)
+  (store (addr st .ProofCount) 0)
+  (store (addr st .EdgeCount) 0)
+  (store (addr st .NameLen) 0)
+  (store (addr st .Full) false)
+  (ret))
+
+(func @store.internName {:params [[st (ptr @store.Store)] [nm (slice u8)]] :ret @highmir.Pair :effects [State]}
+  (let off u32 (load (addr st .NameLen)))
+  (let offU usize (convert.wrap off))
+  (let n usize (len nm))
+  (if (> (add.wrap offU n) @store.NameCap) (do
+    (store (addr st .Full) true)
+    (let z @highmir.Pair (make 0 0))
+    (ret z)))
+  (loop [[i usize 0]]
+    (if (>= i n) (do (break)))
+    (store (addr st .Names [(add.wrap offU i)]) (load (addr nm [i])))
+    (next (add.wrap i 1)))
+  (let n32 u32 (convert.wrap n))
+  (store (addr st .NameLen) (add.wrap off n32))
+  (let res @highmir.Pair (make off n32))
+  (ret res))
+
+(func @store.nameSlice {:params [[st (ptr @store.Store)] [off u32] [ln u32]] :ret (slice u8) :effects [State]}
+  (let o usize (convert.wrap off))
+  (let l usize (convert.wrap ln))
+  (ret (slice (addr st .Names) o (add.wrap o l) (add.wrap o l))))
+
+(func @store.Store.PutSpec {:params [[st (ptr @store.Store)] [specId (array u8 @store.HashSize)] [nm (slice u8)] [effs u32] [userEffs u64] [paramCnt u32] [hasRet bool]] :ret u32 :effects [State]}
+  (let cnt u32 (load (addr st .SpecCount)))
+  (let found u32
+    (loop [[i u32 0]]
+      (if (>= i cnt) (do (break cnt)))
+      (if (call @store.HashEq (load (addr st .Specs [i] .SpecId)) specId) (do (break i)))
+      (next (add.wrap i 1))))
+  (if (< found cnt) (do (ret found)))
+  (if (>= (convert.wrap cnt) @store.MaxSpecs) (do
+    (store (addr st .Full) true)
+    (ret 0)))
+  (let np @highmir.Pair (call @store.internName st nm))
+  (let rec @store.SpecRec (make specId (field np .A) (field np .B) effs userEffs paramCnt hasRet))
+  (store (addr st .Specs [cnt]) rec)
+  (store (addr st .SpecCount) (add.wrap cnt 1))
+  (ret cnt))
+
+(func @store.Store.PutBody {:params [[st (ptr @store.Store)] [bodyId (array u8 @store.HashSize)] [specId (array u8 @store.HashSize)] [nm (slice u8)]] :ret u32 :effects [State]}
+  (let cnt u32 (load (addr st .BodyCount)))
+  (let found u32
+    (loop [[i u32 0]]
+      (if (>= i cnt) (do (break cnt)))
+      (if (call @store.HashEq (load (addr st .Bodies [i] .BodyId)) bodyId) (do (break i)))
+      (next (add.wrap i 1))))
+  (if (< found cnt) (do (ret found)))
+  (if (>= (convert.wrap cnt) @store.MaxBodies) (do
+    (store (addr st .Full) true)
+    (ret 0)))
+  (let np @highmir.Pair (call @store.internName st nm))
+  (let rec @store.BodyRec (make bodyId specId (field np .A) (field np .B)))
+  (store (addr st .Bodies [cnt]) rec)
+  (store (addr st .BodyCount) (add.wrap cnt 1))
+  (ret cnt))
+
+(func @store.Store.PutProof {:params [[st (ptr @store.Store)] [proofId (array u8 @store.HashSize)] [specId (array u8 @store.HashSize)] [bodyId (array u8 @store.HashSize)] [kind u32] [verdict u8]] :ret u32 :effects [State]}
+  (let cnt u32 (load (addr st .ProofCount)))
+  (let found u32
+    (loop [[i u32 0]]
+      (if (>= i cnt) (do (break cnt)))
+      (if (call @store.HashEq (load (addr st .Proofs [i] .ProofId)) proofId) (do (break i)))
+      (next (add.wrap i 1))))
+  (if (< found cnt) (do (ret found)))
+  (if (>= (convert.wrap cnt) @store.MaxProofs) (do
+    (store (addr st .Full) true)
+    (ret 0)))
+  (let rec @store.ProofRec (make proofId specId bodyId kind verdict))
+  (store (addr st .Proofs [cnt]) rec)
+  (store (addr st .ProofCount) (add.wrap cnt 1))
+  (ret cnt))
+
+(func @store.Store.PutEdge {:params [[st (ptr @store.Store)] [callerSpec (array u8 @store.HashSize)] [callerBody (array u8 @store.HashSize)] [calleeSpec (array u8 @store.HashSize)] [kind u8]] :ret u32 :effects [State]}
+  (let cnt u32 (load (addr st .EdgeCount)))
+  (let found u32
+    (loop [[i u32 0]]
+      (if (>= i cnt) (do (break cnt)))
+      (let e (ptr @store.EdgeRec) (addr st .Edges [i]))
+      (if (and (= (load (addr e .Kind)) kind)
+               (call @store.HashEq (load (addr e .CallerBodyId)) callerBody)
+               (call @store.HashEq (load (addr e .CalleeSpecId)) calleeSpec))
+        (do (break i)))
+      (next (add.wrap i 1))))
+  (if (< found cnt) (do (ret found)))
+  (if (>= (convert.wrap cnt) @store.MaxEdges) (do
+    (store (addr st .Full) true)
+    (ret 0)))
+  (let rec @store.EdgeRec (make callerSpec callerBody calleeSpec kind))
+  (store (addr st .Edges [cnt]) rec)
+  (store (addr st .EdgeCount) (add.wrap cnt 1))
+  (ret cnt))
+
+(func @store.indexRegionEdges {:params [[st (ptr @store.Store)] [g (ptr @highmir.Graph)] [rid u32] [callerSpec (array u8 @store.HashSize)] [callerBody (array u8 @store.HashSize)] [depth u32]] :effects [Alloc State]}
+  (if (or (= rid 0) (> depth @highmir.MaxDepth)) (do (ret)))
+  (let reg (ptr @highmir.Region) (addr g .Regions [rid]))
+  (loop [[nid u32 (load (addr reg .First))]]
+    (if (= nid 0) (do (break)))
+    (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+    (let op u8 (load (addr nd .Op)))
+    (if (= op @highmir.NCall) (do
+      (let callee u32 (load (addr nd .Callee)))
+      (if (< callee (load (addr g .FuncCount))) (do
+        (let cSpec (array u8 @store.HashSize) (call @store.SpecID g callee))
+        (let _ u32 (call @store.Store.PutEdge st callerSpec callerBody cSpec @store.EdgeCall))))))
+    (if (= op @highmir.NPerform) (do
+      (let oid u32 (load (addr nd .Callee)))
+      (if (< oid (load (addr g .EffectOpCount))) (do
+        (let buf (ptr @store.Buf) (new))
+        (let opRec (ptr @highmir.EffectOp) (addr g .EffectOps [oid]))
+        (call @store.writeEffectSig buf g (load (addr opRec .EffId)))
+        (let n usize (load (addr buf .Len)))
+        (let eHash (array u8 @store.HashSize) (call @blake3.Sum (slice (addr buf .Data) 0 n n)))
+        (let _ u32 (call @store.Store.PutEdge st callerSpec callerBody eHash @store.EdgePerform))))))
+    (if (= op @highmir.NIf) (do
+      (call @store.indexRegionEdges st g (load (addr nd .Then)) callerSpec callerBody (add.wrap depth 1))
+      (call @store.indexRegionEdges st g (load (addr nd .Else)) callerSpec callerBody (add.wrap depth 1))))
+    (if (= op @highmir.NLoop) (do
+      (call @store.indexRegionEdges st g (load (addr nd .Then)) callerSpec callerBody (add.wrap depth 1))))
+    (if (= op @highmir.NHandle) (do
+      (call @store.indexRegionEdges st g (load (addr nd .Then)) callerSpec callerBody (add.wrap depth 1))
+      (let cStart u32 (load (addr nd .ArgStart)))
+      (let cCnt u32 (load (addr nd .ArgCount)))
+      (loop [[i u32 0]]
+        (if (>= i cCnt) (do (break)))
+        (let ci u32 (load (addr g .Args [(add.wrap cStart i)])))
+        (call @store.indexRegionEdges st g (load (addr g .HandlerClauses [ci] .Body)) callerSpec callerBody (add.wrap depth 1))
+        (next (add.wrap i 1)))))
+    (next (load (addr nd .Next))))
+  (ret))
+
+; IndexGraph validates g and indexes every function's SpecID, BodyID, ProofID, and call/perform edges.
+(func @store.Store.IndexGraph {:params [[st (ptr @store.Store)] [g (ptr @highmir.Graph)]] :ret bool :effects [Alloc State]}
+  (let chk (ptr @highmir.Check) (new))
+  (let valid bool (call @highmir.Validate chk g))
+  (let verdict u8 (if valid (do (yield 1)) (do (yield 0))))
+  (let fcnt u32 (load (addr g .FuncCount)))
+  (loop [[fn u32 0]]
+    (if (>= fn fcnt) (do (break)))
+    (let f (ptr @highmir.Func) (addr g .Funcs [fn]))
+    (let nm (slice u8) (call @highmir.Graph.Name g fn))
+    (let specId (array u8 @store.HashSize) (call @store.SpecID g fn))
+    (let bodyId (array u8 @store.HashSize) (call @store.BodyID g fn))
+    (let proofId (array u8 @store.HashSize) (call @store.ProofID specId bodyId @store.ProofValidate verdict))
+    (let _ u32 (call @store.Store.PutSpec st specId nm (load (addr f .Effects)) (load (addr f .UserEffects)) (load (addr f .ParamCount)) (!= (load (addr f .Result)) 0)))
+    (let _ u32 (call @store.Store.PutBody st bodyId specId nm))
+    (let _ u32 (call @store.Store.PutProof st proofId specId bodyId @store.ProofValidate verdict))
+    (call @store.indexRegionEdges st g (load (addr f .Body)) specId bodyId 0)
+    (next (add.wrap fn 1)))
+  (ret (and valid (not (load (addr st .Full))))))
+
+; ---- Queries ----
+
+; FindLatestBody returns the most recently indexed BodyRec index matching function name nm.
+(func @store.Store.FindLatestBody {:params [[st (ptr @store.Store)] [nm (slice u8)]] :ret @highmir.FoundU32 :effects [State]}
+  (let cnt u32 (load (addr st .BodyCount)))
+  (let none @highmir.FoundU32 (make 0 false))
+  (let res @highmir.FoundU32
+    (loop [[i u32 cnt]]
+      (if (= i 0) (do (break none)))
+      (let j u32 (sub.wrap i 1))
+      (let b (ptr @store.BodyRec) (addr st .Bodies [j]))
+      (let bnm (slice u8) (call @store.nameSlice st (load (addr b .NameOff)) (load (addr b .NameLen))))
+      (if (call @ir.BytesEq bnm nm) (do
+        (let hit @highmir.FoundU32 (make j true))
+        (break hit)))
+      (next j)))
+  (ret res))
+
+; CountBodiesForSpec returns how many distinct implementations (body_id) share specId.
+(func @store.Store.CountBodiesForSpec {:params [[st (ptr @store.Store)] [specId (array u8 @store.HashSize)]] :ret u32 :effects [State]}
+  (let cnt u32 (load (addr st .BodyCount)))
+  (let n u32
+    (loop [[i u32 0] [acc u32 0]]
+      (if (>= i cnt) (do (break acc)))
+      (let hit u32 (if (call @store.HashEq (load (addr st .Bodies [i] .SpecId)) specId) (do (yield 1)) (do (yield 0))))
+      (next (add.wrap i 1) (add.wrap acc hit))))
+  (ret n))
+
+; ProofValidFor checks whether a passing proof of kind exists for (specId, bodyId).
+(func @store.Store.ProofValidFor {:params [[st (ptr @store.Store)] [specId (array u8 @store.HashSize)] [bodyId (array u8 @store.HashSize)] [kind u32]] :ret bool :effects [State]}
+  (let cnt u32 (load (addr st .ProofCount)))
+  (let ok bool
+    (loop [[i u32 0]]
+      (if (>= i cnt) (do (break false)))
+      (let pr (ptr @store.ProofRec) (addr st .Proofs [i]))
+      (if (and (= (load (addr pr .Kind)) kind)
+               (= (load (addr pr .Verdict)) 1)
+               (call @store.HashEq (load (addr pr .SpecId)) specId)
+               (call @store.HashEq (load (addr pr .BodyId)) bodyId))
+        (do (break true)))
+      (next (add.wrap i 1))))
+  (ret ok))
+
+; AffectedCallers computes impact analysis when a callee's contract changes from oldSpec to newSpec.
+; If oldSpec == newSpec (body-only change), returns 0: no caller proofs are invalidated!
+; Otherwise writes the unique affected caller BodyRec indices into outBodies and returns their count.
+(func @store.Store.AffectedCallers {:params [[st (ptr @store.Store)] [oldSpec (array u8 @store.HashSize)] [newSpec (array u8 @store.HashSize)] [outBodies (slice u32)]] :ret u32 :effects [State]}
+  (if (call @store.HashEq oldSpec newSpec) (do (ret 0)))
+  (let ecnt u32 (load (addr st .EdgeCount)))
+  (let bcnt u32 (load (addr st .BodyCount)))
+  (let cap u32 (convert.wrap (len outBodies)))
+  (let outN u32
+    (loop [[ei u32 0] [n u32 0]]
+      (if (>= ei ecnt) (do (break n)))
+      (let e (ptr @store.EdgeRec) (addr st .Edges [ei]))
+      (if (and (= (load (addr e .Kind)) @store.EdgeCall)
+               (call @store.HashEq (load (addr e .CalleeSpecId)) oldSpec))
+        (do
+          (let cBody (array u8 @store.HashSize) (load (addr e .CallerBodyId)))
+          (let bi u32
+            (loop [[k u32 0]]
+              (if (>= k bcnt) (do (break bcnt)))
+              (if (call @store.HashEq (load (addr st .Bodies [k] .BodyId)) cBody) (do (break k)))
+              (next (add.wrap k 1))))
+          (if (< bi bcnt)
+            (do
+              (let dup bool
+                (loop [[d u32 0]]
+                  (if (>= d n) (do (break false)))
+                  (if (= (load (addr outBodies [d])) bi) (do (break true)))
+                  (next (add.wrap d 1))))
+              (if (and (not dup) (< n cap))
+                (do
+                  (store (addr outBodies [n]) bi)
+                  (next (add.wrap ei 1) (add.wrap n 1)))
+                (do (next (add.wrap ei 1) n))))
+            (do (next (add.wrap ei 1) n))))
+        (do (next (add.wrap ei 1) n)))))
+  (ret outN))
+
+; CountPureSpecs returns the number of specs with zero builtin and zero user effects.
+(func @store.Store.CountPureSpecs {:params [[st (ptr @store.Store)]] :ret u32 :effects [State]}
+  (let cnt u32 (load (addr st .SpecCount)))
+  (let n u32
+    (loop [[i u32 0] [acc u32 0]]
+      (if (>= i cnt) (do (break acc)))
+      (let s (ptr @store.SpecRec) (addr st .Specs [i]))
+      (let pure u32 (if (and (= (load (addr s .Effects)) 0) (= (load (addr s .UserEffects)) 0)) (do (yield 1)) (do (yield 0))))
+      (next (add.wrap i 1) (add.wrap acc pure))))
+  (ret n))
+
+; CountSpecsWithEffect returns the number of specs that require any builtin effect in effMask.
+(func @store.Store.CountSpecsWithEffect {:params [[st (ptr @store.Store)] [effMask u32]] :ret u32 :effects [State]}
+  (let cnt u32 (load (addr st .SpecCount)))
+  (let n u32
+    (loop [[i u32 0] [acc u32 0]]
+      (if (>= i cnt) (do (break acc)))
+      (let s (ptr @store.SpecRec) (addr st .Specs [i]))
+      (let hit u32 (if (!= (bit_and (load (addr s .Effects)) effMask) 0) (do (yield 1)) (do (yield 0))))
+      (next (add.wrap i 1) (add.wrap acc hit))))
+  (ret n))
+
+; CountSpecsWithAnyUserEffect returns the number of specs that declare at least one algebraic user effect.
+(func @store.Store.CountSpecsWithAnyUserEffect {:params [[st (ptr @store.Store)]] :ret u32 :effects [State]}
+  (let cnt u32 (load (addr st .SpecCount)))
+  (let n u32
+    (loop [[i u32 0] [acc u32 0]]
+      (if (>= i cnt) (do (break acc)))
+      (let s (ptr @store.SpecRec) (addr st .Specs [i]))
+      (let hit u32 (if (!= (load (addr s .UserEffects)) 0) (do (yield 1)) (do (yield 0))))
+      (next (add.wrap i 1) (add.wrap acc hit))))
+  (ret n))
+
+; ---- Append-only Journal Serialization & BLAKE3 Integrity Verification ----
+
+(func @store.jPutU8 {:params [[out (slice u8)] [pos usize] [v u8]] :ret usize :effects [State]}
+  (if (< pos (len out)) (do (store (addr out [pos]) v)))
+  (ret (add.wrap pos 1)))
+
+(func @store.jPutU32 {:params [[out (slice u8)] [pos usize] [v u32]] :ret usize :effects [State]}
+  (let p1 usize (call @store.jPutU8 out pos (convert.wrap v)))
+  (let p2 usize (call @store.jPutU8 out p1 (convert.wrap (shr v 8))))
+  (let p3 usize (call @store.jPutU8 out p2 (convert.wrap (shr v 16))))
+  (ret (call @store.jPutU8 out p3 (convert.wrap (shr v 24)))))
+
+(func @store.jPutU64 {:params [[out (slice u8)] [pos usize] [v u64]] :ret usize :effects [State]}
+  (let p1 usize (call @store.jPutU32 out pos (convert.wrap v)))
+  (ret (call @store.jPutU32 out p1 (convert.wrap (shr v 32)))))
+
+(func @store.jPutHash {:params [[out (slice u8)] [pos usize] [h (array u8 @store.HashSize)]] :ret usize :effects [State]}
+  (let endPos usize
+    (loop [[i usize 0] [p usize pos]]
+      (if (>= i @store.HashSize) (do (break p)))
+      (let ch u8 (elem h i))
+      (next (add.wrap i 1) (call @store.jPutU8 out p ch))))
+  (ret endPos))
+
+(func @store.jPutBytes {:params [[out (slice u8)] [pos usize] [sl (slice u8)]] :ret usize :effects [State]}
+  (let n usize (len sl))
+  (let p0 usize (call @store.jPutU32 out pos (convert.wrap n)))
+  (let endPos usize
+    (loop [[i usize 0] [p usize p0]]
+      (if (>= i n) (do (break p)))
+      (next (add.wrap i 1) (call @store.jPutU8 out p (load (addr sl [i]))))))
+  (ret endPos))
+
+(func @store.jGetU32 {:params [[data (slice u8)] [pos usize]] :ret u32 :effects [State]}
+  (let b0 u32 (convert.wrap (load (addr data [pos]))))
+  (let b1 u32 (convert.wrap (load (addr data [(add.wrap pos 1)]))))
+  (let b2 u32 (convert.wrap (load (addr data [(add.wrap pos 2)]))))
+  (let b3 u32 (convert.wrap (load (addr data [(add.wrap pos 3)]))))
+  (ret (bit_or b0 (bit_or (shl b1 8) (bit_or (shl b2 16) (shl b3 24))))))
+
+(func @store.jGetU64 {:params [[data (slice u8)] [pos usize]] :ret u64 :effects [State]}
+  (let lo u64 (convert.wrap (call @store.jGetU32 data pos)))
+  (let hi u64 (convert.wrap (call @store.jGetU32 data (add.wrap pos 4))))
+  (ret (bit_or lo (shl hi 32))))
+
+(func @store.jGetHash {:params [[data (slice u8)] [pos usize]] :ret (array u8 @store.HashSize) :effects [State]}
+  (let z (array u8 @store.HashSize) (zero))
+  (let out (array u8 @store.HashSize)
+    (loop [[i usize 0] [h (array u8 @store.HashSize) z]]
+      (if (>= i @store.HashSize) (do (break h)))
+      (let b u8 (load (addr data [(add.wrap pos i)])))
+      (let nh (array u8 @store.HashSize) (with_elem h i b))
+      (next (add.wrap i 1) nh)))
+  (ret out))
+
+; EncodeJournal writes the full append-only journal into out with a trailing
+; commit record (0xFF + 32-byte BLAKE3 checksum). Returns bytes written, or 0 on overflow.
+(func @store.Store.EncodeJournal {:params [[st (ptr @store.Store)] [out (slice u8)]] :ret usize :effects [State]}
+  (let p0 usize (call @store.jPutU8 out 0 70))
+  (let p1 usize (call @store.jPutU8 out p0 83))
+  (let p2 usize (call @store.jPutU8 out p1 84))
+  (let p3 usize (call @store.jPutU8 out p2 82))
+  (let p4 usize (call @store.jPutU32 out p3 @store.JournalVersion))
+  (let scnt u32 (load (addr st .SpecCount)))
+  (let bcnt u32 (load (addr st .BodyCount)))
+  (let pcnt u32 (load (addr st .ProofCount)))
+  (let ecnt u32 (load (addr st .EdgeCount)))
+  (let p5 usize (call @store.jPutU32 out p4 scnt))
+  (let p6 usize (call @store.jPutU32 out p5 bcnt))
+  (let p7 usize (call @store.jPutU32 out p6 pcnt))
+  (let p8 usize (call @store.jPutU32 out p7 ecnt))
+
+  (let pSpecs usize
+    (loop [[i u32 0] [p usize p8]]
+      (if (>= i scnt) (do (break p)))
+      (let s (ptr @store.SpecRec) (addr st .Specs [i]))
+      (let q1 usize (call @store.jPutU8 out p @store.RecKindSpec))
+      (let q2 usize (call @store.jPutHash out q1 (load (addr s .SpecId))))
+      (let q3 usize (call @store.jPutBytes out q2 (call @store.nameSlice st (load (addr s .NameOff)) (load (addr s .NameLen)))))
+      (let q4 usize (call @store.jPutU32 out q3 (load (addr s .Effects))))
+      (let q5 usize (call @store.jPutU64 out q4 (load (addr s .UserEffects))))
+      (let q6 usize (call @store.jPutU32 out q5 (load (addr s .ParamCount))))
+      (let q7 usize (call @store.jPutU8 out q6 (if (load (addr s .HasRet)) (do (yield 1)) (do (yield 0)))))
+      (next (add.wrap i 1) q7)))
+
+  (let pBodies usize
+    (loop [[i u32 0] [p usize pSpecs]]
+      (if (>= i bcnt) (do (break p)))
+      (let b (ptr @store.BodyRec) (addr st .Bodies [i]))
+      (let q1 usize (call @store.jPutU8 out p @store.RecKindBody))
+      (let q2 usize (call @store.jPutHash out q1 (load (addr b .BodyId))))
+      (let q3 usize (call @store.jPutHash out q2 (load (addr b .SpecId))))
+      (let q4 usize (call @store.jPutBytes out q3 (call @store.nameSlice st (load (addr b .NameOff)) (load (addr b .NameLen)))))
+      (next (add.wrap i 1) q4)))
+
+  (let pProofs usize
+    (loop [[i u32 0] [p usize pBodies]]
+      (if (>= i pcnt) (do (break p)))
+      (let pr (ptr @store.ProofRec) (addr st .Proofs [i]))
+      (let q1 usize (call @store.jPutU8 out p @store.RecKindProof))
+      (let q2 usize (call @store.jPutHash out q1 (load (addr pr .ProofId))))
+      (let q3 usize (call @store.jPutHash out q2 (load (addr pr .SpecId))))
+      (let q4 usize (call @store.jPutHash out q3 (load (addr pr .BodyId))))
+      (let q5 usize (call @store.jPutU32 out q4 (load (addr pr .Kind))))
+      (let q6 usize (call @store.jPutU8 out q5 (load (addr pr .Verdict))))
+      (next (add.wrap i 1) q6)))
+
+  (let pEdges usize
+    (loop [[i u32 0] [p usize pProofs]]
+      (if (>= i ecnt) (do (break p)))
+      (let e (ptr @store.EdgeRec) (addr st .Edges [i]))
+      (let q1 usize (call @store.jPutU8 out p @store.RecKindEdge))
+      (let q2 usize (call @store.jPutHash out q1 (load (addr e .CallerSpecId))))
+      (let q3 usize (call @store.jPutHash out q2 (load (addr e .CallerBodyId))))
+      (let q4 usize (call @store.jPutHash out q3 (load (addr e .CalleeSpecId))))
+      (let q5 usize (call @store.jPutU8 out q4 (load (addr e .Kind))))
+      (next (add.wrap i 1) q5)))
+
+  (let totalNeed usize (add.wrap pEdges 33))
+  (if (> totalNeed (len out)) (do (ret 0)))
+  (let csum (array u8 @store.HashSize) (call @blake3.Sum (slice out 0 pEdges pEdges)))
+  (let pc usize (call @store.jPutU8 out pEdges @store.RecKindCommit))
+  (let pend usize (call @store.jPutHash out pc csum))
+  (ret pend))
+
+; DecodeJournal verifies the BLAKE3 commit checksum and loads all journal records into st.
+; Returns false if the journal is truncated, malformed, or corrupted (Damaged).
+(func @store.Store.DecodeJournal {:params [[st (ptr @store.Store)] [data (slice u8)]] :ret bool :effects [State]}
+  (let n usize (len data))
+  (if (< n 57) (do (ret false)))
+  (if (or (!= (load (addr data [0])) 70)
+          (!= (load (addr data [1])) 83)
+          (!= (load (addr data [2])) 84)
+          (!= (load (addr data [3])) 82))
+    (do (ret false)))
+  (if (!= (call @store.jGetU32 data 4) @store.JournalVersion) (do (ret false)))
+  (let bodyEnd usize (sub.wrap n 33))
+  (if (!= (load (addr data [bodyEnd])) @store.RecKindCommit) (do (ret false)))
+  (let gotSum (array u8 @store.HashSize) (call @store.jGetHash data (add.wrap bodyEnd 1)))
+  (let wantSum (array u8 @store.HashSize) (call @blake3.Sum (slice data 0 bodyEnd bodyEnd)))
+  (if (not (call @store.HashEq gotSum wantSum)) (do (ret false)))
+
+  (call @store.Store.Reset st)
+  (let scnt u32 (call @store.jGetU32 data 8))
+  (let bcnt u32 (call @store.jGetU32 data 12))
+  (let pcnt u32 (call @store.jGetU32 data 16))
+  (let ecnt u32 (call @store.jGetU32 data 20))
+
+  (let pSpecs usize
+    (loop [[i u32 0] [p usize 24]]
+      (if (>= i scnt) (do (break p)))
+      (if (or (>= p bodyEnd) (!= (load (addr data [p])) @store.RecKindSpec)) (do (break n)))
+      (let p1 usize (add.wrap p 1))
+      (if (> (add.wrap p1 36) bodyEnd) (do (break n)))
+      (let sid (array u8 @store.HashSize) (call @store.jGetHash data p1))
+      (let nlen usize (convert.wrap (call @store.jGetU32 data (add.wrap p1 32))))
+      (let nstart usize (add.wrap p1 36))
+      (let afterName usize (add.wrap nstart nlen))
+      (if (> (add.wrap afterName 17) bodyEnd) (do (break n)))
+      (let nm (slice u8) (slice data nstart afterName afterName))
+      (let effs u32 (call @store.jGetU32 data afterName))
+      (let ueffs u64 (call @store.jGetU64 data (add.wrap afterName 4)))
+      (let pc u32 (call @store.jGetU32 data (add.wrap afterName 12)))
+      (let hr bool (!= (load (addr data [(add.wrap afterName 16)])) 0))
+      (let _ u32 (call @store.Store.PutSpec st sid nm effs ueffs pc hr))
+      (next (add.wrap i 1) (add.wrap afterName 17))))
+  (if (> pSpecs bodyEnd) (do (ret false)))
+
+  (let pBodies usize
+    (loop [[i u32 0] [p usize pSpecs]]
+      (if (>= i bcnt) (do (break p)))
+      (if (or (>= p bodyEnd) (!= (load (addr data [p])) @store.RecKindBody)) (do (break n)))
+      (let p1 usize (add.wrap p 1))
+      (if (> (add.wrap p1 68) bodyEnd) (do (break n)))
+      (let bid (array u8 @store.HashSize) (call @store.jGetHash data p1))
+      (let sid (array u8 @store.HashSize) (call @store.jGetHash data (add.wrap p1 32)))
+      (let nlen usize (convert.wrap (call @store.jGetU32 data (add.wrap p1 64))))
+      (let nstart usize (add.wrap p1 68))
+      (let afterName usize (add.wrap nstart nlen))
+      (if (> afterName bodyEnd) (do (break n)))
+      (let nm (slice u8) (slice data nstart afterName afterName))
+      (let _ u32 (call @store.Store.PutBody st bid sid nm))
+      (next (add.wrap i 1) afterName)))
+  (if (> pBodies bodyEnd) (do (ret false)))
+
+  (let pProofs usize
+    (loop [[i u32 0] [p usize pBodies]]
+      (if (>= i pcnt) (do (break p)))
+      (if (or (>= p bodyEnd) (!= (load (addr data [p])) @store.RecKindProof)) (do (break n)))
+      (let p1 usize (add.wrap p 1))
+      (if (> (add.wrap p1 101) bodyEnd) (do (break n)))
+      (let pid (array u8 @store.HashSize) (call @store.jGetHash data p1))
+      (let sid (array u8 @store.HashSize) (call @store.jGetHash data (add.wrap p1 32)))
+      (let bid (array u8 @store.HashSize) (call @store.jGetHash data (add.wrap p1 64)))
+      (let k u32 (call @store.jGetU32 data (add.wrap p1 96)))
+      (let v u8 (load (addr data [(add.wrap p1 100)])))
+      (let _ u32 (call @store.Store.PutProof st pid sid bid k v))
+      (next (add.wrap i 1) (add.wrap p1 101))))
+  (if (> pProofs bodyEnd) (do (ret false)))
+
+  (let pEdges usize
+    (loop [[i u32 0] [p usize pProofs]]
+      (if (>= i ecnt) (do (break p)))
+      (if (or (>= p bodyEnd) (!= (load (addr data [p])) @store.RecKindEdge)) (do (break n)))
+      (let p1 usize (add.wrap p 1))
+      (if (> (add.wrap p1 97) bodyEnd) (do (break n)))
+      (let cs (array u8 @store.HashSize) (call @store.jGetHash data p1))
+      (let cb (array u8 @store.HashSize) (call @store.jGetHash data (add.wrap p1 32)))
+      (let es (array u8 @store.HashSize) (call @store.jGetHash data (add.wrap p1 64)))
+      (let k u8 (load (addr data [(add.wrap p1 96)])))
+      (let _ u32 (call @store.Store.PutEdge st cs cb es k))
+      (next (add.wrap i 1) (add.wrap p1 97))))
+
+  (ret (and (= pEdges bodyEnd) (not (load (addr st .Full))))))
