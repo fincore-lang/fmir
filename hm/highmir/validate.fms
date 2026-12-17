@@ -30,13 +30,17 @@
   (if (= op @highmir.PBool) (do (ret @highmir.TBool)))
   (if (or (= op @highmir.PU8) (or (= op @highmir.PWide) (= op @highmir.PNeg))) (do (ret @highmir.tLiteral)))
   (if (= op @highmir.PValue) (do
-    (if (or (= a 0) (>= a (load (addr g .ValueCount)))) (do
+    (if (= a 0) (do (ret @highmir.tLiteral)))
+    (if (>= a (load (addr g .ValueCount))) (do
       (call @highmir.chkFail c @highmir.EPredScope fn 0 a)
       (ret @highmir.TNone)))
     (if (!= (load (addr c .vis [a])) @highmir.visOpen) (do
       (call @highmir.chkFail c @highmir.EPredScope fn 0 a)
       (ret @highmir.TNone)))
     (ret (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g a)))))
+  (if (= op @highmir.PLen) (do
+    (if (!= a 0) (do (let _ u32 (call @highmir.chkPred c g a baseTy fn (add.wrap depth 1)))))
+    (ret @highmir.TUsize)))
   (if (= op @highmir.PNot) (do
     (let ta u32 (call @highmir.chkPred c g a baseTy fn (add.wrap depth 1)))
     (if (!= ta @highmir.TBool) (do (call @highmir.chkFail c @highmir.EPredType fn 0 0)))
@@ -123,7 +127,105 @@
   (store (addr c .openTop) mark)
   (ret))
 
-(func @highmir.chkRegion {:params [[c (ptr @highmir.Check)] [g (ptr @highmir.Graph)] [r u32] [fn u32] [inIf bool] [inLoop bool] [depth u32]] :ret u8 :effects [State]}
+; Static constant lookup for ValueID v (O(1) via Value.Def -> NConst).
+(func @highmir.chkConstVal {:params [[g (ptr @highmir.Graph)] [v u32]] :ret @highmir.FoundU64 :effects [State]}
+  (if (or (= v 0) (>= v (load (addr g .ValueCount)))) (do (ret (make 0 false))))
+  (let pv (ptr @highmir.Value) (addr g .Values [v]))
+  (let def u32 (load (addr pv .Def)))
+  (if (or (= def 0) (>= def (load (addr g .NodeCount)))) (do (ret (make 0 false))))
+  (let nd (ptr @highmir.Node) (addr g .Nodes [def]))
+  (if (!= (load (addr nd .Op)) @highmir.NConst) (do (ret (make 0 false))))
+  (let raw u64 (call @highmir.join (load (addr nd .Imm)) (load (addr nd .High))))
+  (ret (make raw true)))
+
+; Statically evaluate a refinement predicate on a constant selfVal.
+; Returns (Val, Ok): Ok=true means fully evaluated; Val=0 means violated, Val=1 means satisfied.
+(func @highmir.chkEvalPredConst {:params [[g (ptr @highmir.Graph)] [pid u32] [selfVal u64] [depth u32]] :ret @highmir.FoundU64 :effects [State]}
+  (if (or (= pid 0) (> depth @highmir.MaxDepth)) (do (ret (make 0 false))))
+  (let p (ptr @highmir.Pred) (addr g .Preds [pid]))
+  (let op u8 (load (addr p .Op)))
+  (let a u32 (load (addr p .A)))
+  (let b u32 (load (addr p .B)))
+  (let d1 u32 (add.wrap depth 1))
+  (if (= op @highmir.PSelf) (do (ret (make selfVal true))))
+  (if (or (= op @highmir.PU8) (= op @highmir.PBool)) (do (ret (make (convert.wrap a) true))))
+  (if (= op @highmir.PWide) (do (ret (make (call @highmir.join a b) true))))
+  (if (= op @highmir.PNeg) (do (ret (make (sub.wrap 0 (call @highmir.join a b)) true))))
+  (if (= op @highmir.PNot) (do
+    (let ra @highmir.FoundU64 (call @highmir.chkEvalPredConst g a selfVal d1))
+    (if (not (field ra .Ok)) (do (ret (make 0 false))))
+    (ret (make (if (= (field ra .Val) 0) (do (yield 1)) (do (yield 0))) true))))
+  (if (= op @highmir.PAnd) (do
+    (let ra @highmir.FoundU64 (call @highmir.chkEvalPredConst g a selfVal d1))
+    (if (and (field ra .Ok) (= (field ra .Val) 0)) (do (ret (make 0 true))))
+    (let rb @highmir.FoundU64 (call @highmir.chkEvalPredConst g b selfVal d1))
+    (if (and (field rb .Ok) (= (field rb .Val) 0)) (do (ret (make 0 true))))
+    (if (and (field ra .Ok) (field rb .Ok)) (do (ret (make 1 true))))
+    (ret (make 0 false))))
+  (if (= op @highmir.POr) (do
+    (let ra @highmir.FoundU64 (call @highmir.chkEvalPredConst g a selfVal d1))
+    (if (and (field ra .Ok) (!= (field ra .Val) 0)) (do (ret (make 1 true))))
+    (let rb @highmir.FoundU64 (call @highmir.chkEvalPredConst g b selfVal d1))
+    (if (and (field rb .Ok) (!= (field rb .Val) 0)) (do (ret (make 1 true))))
+    (if (and (field ra .Ok) (field rb .Ok)) (do (ret (make 0 true))))
+    (ret (make 0 false))))
+  (if (or (= op @highmir.PEq) (= op @highmir.PNe) (= op @highmir.PUlt) (= op @highmir.PUle) (= op @highmir.PSlt) (= op @highmir.PSle)) (do
+    (let ra @highmir.FoundU64 (call @highmir.chkEvalPredConst g a selfVal d1))
+    (let rb @highmir.FoundU64 (call @highmir.chkEvalPredConst g b selfVal d1))
+    (if (or (not (field ra .Ok)) (not (field rb .Ok))) (do (ret (make 0 false))))
+    (let va u64 (field ra .Val))
+    (let vb u64 (field rb .Val))
+    (let sat bool
+      (if (= op @highmir.PEq) (do (yield (= va vb)))
+        (do (if (= op @highmir.PNe) (do (yield (!= va vb)))
+          (do (if (= op @highmir.PUlt) (do (yield (< va vb)))
+            (do (if (= op @highmir.PUle) (do (yield (<= va vb)))
+              (do (let sa i64 (convert.wrap va))
+                  (let sb i64 (convert.wrap vb))
+                  (if (= op @highmir.PSlt) (do (yield (< sa sb))) (do (yield (<= sa sb)))))))))))))
+    (ret (make (if sat (do (yield 1)) (do (yield 0))) true))))
+  (ret (make 0 false)))
+
+; Static refinement check at call / perform / ret sites.
+(func @highmir.chkRefineArg {:params [[c (ptr @highmir.Check)] [g (ptr @highmir.Graph)] [wantTy u32] [argVal u32] [fn u32] [nid u32]] :effects [State]}
+  (if (< wantTy @highmir.firstType) (do (ret)))
+  (let t (ptr @highmir.Type) (addr g .Types [wantTy]))
+  (if (!= (load (addr t .Kind)) @highmir.TKRefined) (do (ret)))
+  (let cv @highmir.FoundU64 (call @highmir.chkConstVal g argVal))
+  (if (not (field cv .Ok)) (do (ret)))
+  (let base u32 (load (addr t .Elem)))
+  (let selfV u64 (call @highmir.Extend base (field cv .Val) 64))
+  (let ev @highmir.FoundU64 (call @highmir.chkEvalPredConst g (load (addr t .Pred)) selfV 0))
+  (if (and (field ev .Ok) (= (field ev .Val) 0)) (do
+    (call @highmir.chkFail c @highmir.EPredBool fn nid argVal)))
+  (ret))
+
+; Static one-shot resume counter: returns max resumes on any control-flow path in region r.
+(func @highmir.chkCountResumes {:params [[g (ptr @highmir.Graph)] [r u32] [depth u32]] :ret u32 :effects [State]}
+  (if (or (= r 0) (> depth @highmir.MaxDepth)) (do (ret 0)))
+  (let reg (ptr @highmir.Region) (addr g .Regions [r]))
+  (let first u32 (load (addr reg .First)))
+  (let total u32
+    (loop [[nid u32 first] [acc u32 0]]
+      (if (= nid 0) (do (break acc)))
+      (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+      (let op u8 (load (addr nd .Op)))
+      (let add u32
+        (if (= op @highmir.NEffResume) (do (yield 1))
+          (do (if (= op @highmir.NIf)
+            (do
+              (let tc u32 (call @highmir.chkCountResumes g (load (addr nd .Then)) (add.wrap depth 1)))
+              (let ec u32 (call @highmir.chkCountResumes g (load (addr nd .Else)) (add.wrap depth 1)))
+              (if (> tc ec) (do (yield tc)) (do (yield ec))))
+            (do (if (= op @highmir.NLoop)
+              (do
+                (let bc u32 (call @highmir.chkCountResumes g (load (addr nd .Then)) (add.wrap depth 1)))
+                (if (> bc 0) (do (yield 2)) (do (yield 0))))
+              (do (yield 0))))))))
+      (next (load (addr nd .Next)) (add.wrap acc add))))
+  (ret total))
+
+(func @highmir.chkRegion {:params [[c (ptr @highmir.Check)] [g (ptr @highmir.Graph)] [r u32] [fn u32] [inIf bool] [inLoop bool] [userEffs u64] [depth u32]] :ret u8 :effects [State]}
   (if (or (= r 0) (>= r (load (addr g .RegionCount)))) (do
     (call @highmir.chkFail c @highmir.EStructure fn 0 0)
     (ret @highmir.endNone)))
@@ -163,7 +265,8 @@
             (if (call @highmir.chkUse c g a fn nid) (do
               (let aty u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g a)))
               (let er u32 (call @highmir.Graph.Erase g rty))
-              (if (!= aty er) (do (call @highmir.chkFail c @highmir.EOperand fn nid a)))))))
+              (if (!= aty er) (do (call @highmir.chkFail c @highmir.EOperand fn nid a)))
+              (call @highmir.chkRefineArg c g rty a fn nid)))))
         (next (load (addr nd .Next)) @highmir.endAway)))
 
       (if (= op @highmir.NYield) (do
@@ -191,10 +294,10 @@
         (if (call @highmir.chkUse c g a fn nid) (do
           (if (!= (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g a)) @highmir.TBool) (do
             (call @highmir.chkFail c @highmir.EOperand fn nid a)))))
-        (let _ u8 (call @highmir.chkRegion c g (load (addr nd .Then)) fn true inLoop (add.wrap depth 1)))
+        (let _ u8 (call @highmir.chkRegion c g (load (addr nd .Then)) fn true inLoop userEffs (add.wrap depth 1)))
         (let er u32 (load (addr nd .Else)))
         (if (!= er 0) (do
-          (let _ u8 (call @highmir.chkRegion c g er fn true inLoop (add.wrap depth 1)))))
+          (let _ u8 (call @highmir.chkRegion c g er fn true inLoop userEffs (add.wrap depth 1)))))
         (call @highmir.chkOpenVal c dst)
         (next (load (addr nd .Next)) @highmir.endNone)))
 
@@ -213,9 +316,72 @@
             (if (!= it ct) (do (call @highmir.chkFail c @highmir.EOperand fn nid initV)))))
           (call @highmir.chkOpenVal c carryV)
           (next (add.wrap i 1)))
-        (let _ u8 (call @highmir.chkRegion c g (load (addr nd .Then)) fn false true (add.wrap depth 1)))
+        (let _ u8 (call @highmir.chkRegion c g (load (addr nd .Then)) fn false true userEffs (add.wrap depth 1)))
         (call @highmir.chkCloseTo c lmark)
         (call @highmir.chkOpenVal c dst)
+        (next (load (addr nd .Next)) @highmir.endNone)))
+
+      ; Algebraic effect: perform @Eff.op args...
+      (if (= op @highmir.NPerform) (do
+        (let oid u32 (load (addr nd .Callee)))
+        (if (>= oid (load (addr g .EffectOpCount)))
+          (do (call @highmir.chkFail c @highmir.ENode fn nid 0))
+          (do
+            (let opRec (ptr @highmir.EffectOp) (addr g .EffectOps [oid]))
+            (let effId u32 (load (addr opRec .EffId)))
+            (let effBit u64 (shl (const 1) effId))
+            (if (= (bit_and userEffs effBit) 0) (do
+              (call @highmir.chkFail c @highmir.EEffect fn nid 0)))
+            (let start u32 (load (addr nd .ArgStart)))
+            (let cnt u32 (load (addr nd .ArgCount)))
+            (let want u32 (load (addr opRec .ParamCount)))
+            (let pStart u32 (load (addr opRec .ParamStart)))
+            (if (!= cnt want)
+              (do (call @highmir.chkFail c @highmir.EArgCount fn nid 0))
+              (do
+                (loop [[i u32 0]]
+                  (if (>= i cnt) (do (break)))
+                  (let av u32 (load (addr g .Args [(add.wrap start i)])))
+                  (if (call @highmir.chkUse c g av fn nid) (do
+                    (let rawPTy u32 (load (addr g .Args [(add.wrap pStart i)])))
+                    (let aty u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g av)))
+                    (let pty u32 (call @highmir.Graph.Erase g rawPTy))
+                    (if (!= aty pty) (do (call @highmir.chkFail c @highmir.EOperand fn nid av)))
+                    (call @highmir.chkRefineArg c g rawPTy av fn nid)))
+                  (next (add.wrap i 1)))))))
+        (call @highmir.chkOpenVal c dst)
+        (next (load (addr nd .Next)) @highmir.endNone)))
+
+      ; Algebraic effect: handle body [@Eff (op ...) ...]
+      (if (= op @highmir.NHandle) (do
+        (let handledMask u64 (call @highmir.join (load (addr nd .Imm)) (load (addr nd .High))))
+        (let bodyEffs u64 (bit_or userEffs handledMask))
+        (let _ u8 (call @highmir.chkRegion c g (load (addr nd .Then)) fn true inLoop bodyEffs (add.wrap depth 1)))
+        (let cStart u32 (load (addr nd .ArgStart)))
+        (let cCnt u32 (load (addr nd .ArgCount)))
+        (loop [[ci u32 0]]
+          (if (>= ci cCnt) (do (break)))
+          (let cl (ptr @highmir.HandlerClause) (addr g .HandlerClauses [(add.wrap cStart ci)]))
+          (let hmark u32 (load (addr c .openTop)))
+          (let hpStart u32 (load (addr cl .ParamStart)))
+          (let hpCnt u32 (load (addr cl .ParamCount)))
+          (loop [[pi u32 0]]
+            (if (>= pi hpCnt) (do (break)))
+            (call @highmir.chkOpenVal c (load (addr g .Args [(add.wrap hpStart pi)])))
+            (next (add.wrap pi 1)))
+          (let hBody u32 (load (addr cl .Body)))
+          (let _ u8 (call @highmir.chkRegion c g hBody fn true false userEffs (add.wrap depth 1)))
+          (call @highmir.chkCloseTo c hmark)
+          (let rcnt u32 (call @highmir.chkCountResumes g hBody 0))
+          (if (> rcnt 1) (do (call @highmir.chkFail c @highmir.ELinear fn nid 0)))
+          (store (addr cl .HasResume) (= rcnt 1))
+          (next (add.wrap ci 1)))
+        (call @highmir.chkOpenVal c dst)
+        (next (load (addr nd .Next)) @highmir.endNone)))
+
+      ; Algebraic effect: resume k [val]
+      (if (= op @highmir.NEffResume) (do
+        (if (!= a 0) (do (let _ bool (call @highmir.chkUse c g a fn nid))))
         (next (load (addr nd .Next)) @highmir.endNone)))
 
       ; Direct call
@@ -224,6 +390,9 @@
         (if (>= callee (load (addr g .FuncCount)))
           (do (call @highmir.chkFail c @highmir.ENode fn nid 0))
           (do
+            (let calleeUser u64 (load (addr g .Funcs [callee] .UserEffects)))
+            (if (!= (bit_and calleeUser (bit_not userEffs)) 0) (do
+              (call @highmir.chkFail c @highmir.EEffect fn nid 0)))
             (let start u32 (load (addr nd .ArgStart)))
             (let cnt u32 (load (addr nd .ArgCount)))
             (let want u32 (load (addr g .Funcs [callee] .ParamCount)))
@@ -234,9 +403,11 @@
                   (if (>= i cnt) (do (break)))
                   (let av u32 (load (addr g .Args [(add.wrap start i)])))
                   (if (call @highmir.chkUse c g av fn nid) (do
+                    (let rawPTy u32 (call @highmir.Graph.TypeOf g (call @highmir.Graph.Param g callee i)))
                     (let aty u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g av)))
-                    (let pty u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g (call @highmir.Graph.Param g callee i))))
-                    (if (!= aty pty) (do (call @highmir.chkFail c @highmir.EOperand fn nid av)))))
+                    (let pty u32 (call @highmir.Graph.Erase g rawPTy))
+                    (if (!= aty pty) (do (call @highmir.chkFail c @highmir.EOperand fn nid av)))
+                    (call @highmir.chkRefineArg c g rawPTy av fn nid)))
                   (next (add.wrap i 1)))))))
         (call @highmir.chkOpenVal c dst)
         (next (load (addr nd .Next)) @highmir.endNone)))
@@ -320,7 +491,8 @@
       (call @highmir.chkFail c @highmir.EEffect f 0 0)))
 
     ; Check region body
-    (let _ u8 (call @highmir.chkRegion c g bodyR f false false 0))
+    (let declUser u64 (load (addr fn .UserEffects)))
+    (let _ u8 (call @highmir.chkRegion c g bodyR f false false declUser 0))
     (call @highmir.chkCloseTo c mark)
     (next (add.wrap f 1)))
 

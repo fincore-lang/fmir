@@ -23,6 +23,9 @@
   [CurRegion u32]
   [YieldTy u32]
   [BreakTy u32]
+  [ResumeNameOff usize]
+  [ResumeNameLen usize]
+  [ResumeRetTy u32]
   [LoopVarStart u32]
   [LoopVarCount u32]
   [LoopVarTy (array u32 @highmir.SParseMaxLoopVars)]
@@ -61,6 +64,8 @@
   [FuncParamTop u32]))
 
 (type @highmir.Span (struct [Off usize] [Len usize]))
+(type @highmir.EffMaskPair (struct [Core u32] [User u64]))
+(type @highmir.OpHeaderRes (struct [Cnt usize] [RetTy u32]))
 
 (func @highmir.spFail {:params [[p (ptr @highmir.SParser)]] :effects [State]}
   (if (load (addr p .OK)) (do
@@ -198,18 +203,52 @@
       (next idx)))
   (ret found))
 
-(func @highmir.spHasEffect {:params [[p (ptr @highmir.SParser)] [sp @highmir.Span]] :ret bool :effects [State]}
+(func @highmir.spFindEffect {:params [[p (ptr @highmir.SParser)] [sp @highmir.Span]] :ret @highmir.FoundU32 :effects [State]}
   (let target (slice u8) (call @highmir.spSpanSlice p sp))
   (let cnt u32 (load (addr p .EffCount)))
-  (let ok bool
+  (let found @highmir.FoundU32
     (loop [[i u32 0]]
-      (if (>= i cnt) (do (break false)))
+      (if (>= i cnt) (do (break (make 0 false))))
       (let eoff usize (load (addr p .EffOff [i])))
       (let elen usize (load (addr p .EffLen [i])))
       (let esl (slice u8) (call @highmir.spSpanSlice p (make eoff elen)))
-      (if (call @highmir.sameBytes target esl) (do (break true)))
+      (if (call @highmir.sameBytes target esl) (do (break (make i true))))
       (next (add.wrap i 1))))
-  (ret ok))
+  (ret found))
+
+(func @highmir.spHasEffect {:params [[p (ptr @highmir.SParser)] [sp @highmir.Span]] :ret bool :effects [State]}
+  (let f @highmir.FoundU32 (call @highmir.spFindEffect p sp))
+  (ret (field f .Ok)))
+
+(func @highmir.spInternName {:params [[g (ptr @highmir.Graph)] [sl (slice u8)]] :ret @highmir.Pair :effects [State]}
+  (let nl u32 (load (addr g .NameLen)))
+  (let nlw usize (convert.wrap nl))
+  (let ln usize (len sl))
+  (if (> (add.wrap nlw ln) @highmir.MaxNameBuf) (do
+    (store (addr g .Full) true)
+    (ret (make 0 0))))
+  (loop [[i usize 0]]
+    (if (>= i ln) (do (break)))
+    (store (addr g .Names [(add.wrap nlw i)]) (load (addr sl [i])))
+    (next (add.wrap i 1)))
+  (store (addr g .NameLen) (add.wrap nl (convert.wrap ln)))
+  (ret (make nl (convert.wrap ln))))
+
+(func @highmir.spFindEffectOp {:params [[g (ptr @highmir.Graph)] [effId u32] [opSl (slice u8)]] :ret @highmir.FoundU32 :effects [State]}
+  (let eff (ptr @highmir.EffectDef) (addr g .Effects [effId]))
+  (let start u32 (load (addr eff .OpStart)))
+  (let cnt u32 (load (addr eff .OpCount)))
+  (let found @highmir.FoundU32
+    (loop [[i u32 0]]
+      (if (>= i cnt) (do (break (make 0 false))))
+      (let oid u32 (add.wrap start i))
+      (let op (ptr @highmir.EffectOp) (addr g .EffectOps [oid]))
+      (let no usize (convert.wrap (load (addr op .NameOff))))
+      (let nl usize (convert.wrap (load (addr op .NameLen))))
+      (let nsl (slice u8) (slice (addr g .Names) no (add.wrap no nl) (add.wrap no nl)))
+      (if (call @highmir.sameBytes opSl nsl) (do (break (make oid true))))
+      (next (add.wrap i 1))))
+  (ret found))
 
 (func @highmir.spLookupConst {:params [[p (ptr @highmir.SParser)] [sp @highmir.Span]] :ret @highmir.FoundU32 :effects [State]}
   (let target (slice u8) (call @highmir.spSpanSlice p sp))
@@ -432,6 +471,10 @@
       (let a u32 (call @highmir.spParsePred p g baseTy (add.wrap depth 1)))
       (let _ bool (call @highmir.spEat p 41))
       (ret (call @highmir.Graph.Pred g @highmir.PNot a 0))))
+    (if (call @highmir.spAtomEq p op (text "len")) (do
+      (let a u32 (call @highmir.spParsePred p g baseTy (add.wrap depth 1)))
+      (let _ bool (call @highmir.spEat p 41))
+      (ret (call @highmir.Graph.Pred g @highmir.PLen a 0))))
     (let isSigned bool (call @highmir.IsSigned baseTy))
     (let pop u8
       (if (or (call @highmir.spAtomEq p op (text "=")) (call @highmir.spAtomEq p op (text "eq")))
@@ -812,38 +855,52 @@
                 (or (call @highmir.spAtomEq p op (text "<="))
                     (or (call @highmir.spAtomEq p op (text ">")) (call @highmir.spAtomEq p op (text ">="))))))))
   (if isTypedCmp (do
-    (let cmpA0 u32 (load (addr g .NodeCount)))
-    (let first u32 (call @highmir.spParseOperand p g 0 d1))
-    (let firstWasDefaultConst bool (and (= (load (addr g .NodeCount)) (add.wrap cmpA0 1)) (= (load (addr g .Nodes [cmpA0] .Op)) @highmir.NConst) (= (call @highmir.Graph.TypeOf g first) @highmir.TU64)))
-    (let firstTy0 u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g first)))
-    (let swap bool (or (call @highmir.spAtomEq p op (text ">")) (call @highmir.spAtomEq p op (text ">="))))
-    (let res u32
-      (loop [[prev u32 first] [acc u32 0] [curTy u32 firstTy0] [fixFirst bool firstWasDefaultConst]]
+    ; Collect all operands first so leading untyped constants like (> 20 10 u 1) adopt u's type!
+    (let vals (slice u32) (new_slice 16 16))
+    (let isDefC (slice u8) (new_slice 16 16))
+    (let cntRes @highmir.OpHeaderRes
+      (loop [[k usize 0] [knownTy u32 0]]
         (let nc u8 (call @highmir.spPeek p))
-        (if (= nc 41) (do (break acc)))
-        (if (or (= nc 0) (not (load (addr p .OK)))) (do (call @highmir.spFail p) (break 0)))
-        (let curExp u32 (if fixFirst (do (yield 0)) (do (yield curTy))))
-        (let cur u32 (call @highmir.spParseOperand p g curExp d1))
-        (let effTy u32
-          (if fixFirst
-            (do
-              (let ct u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g cur)))
-              (if (and (!= ct 0) (!= ct @highmir.TU64)) (do
-                (let pv (ptr @highmir.Value) (addr g .Values [prev]))
-                (store (addr pv .Type) ct)
-                (yield ct))
-                (do (yield curTy))))
-            (do (yield curTy))))
-        (let isSigned bool (call @highmir.IsSigned effTy))
-        (let isFlt bool (call @highmir.IsFloat effTy))
-        (let cmpOp u8
-          (if (call @highmir.spAtomEq p op (text "="))
-            (do (if isFlt (do (yield @highmir.NFEq)) (do (yield @highmir.NEq))))
-            (do (if (call @highmir.spAtomEq p op (text "!="))
-              (do (yield @highmir.NNe))
-              (do (if (or (call @highmir.spAtomEq p op (text "<")) (call @highmir.spAtomEq p op (text ">")))
-                (do (if isFlt (do (yield @highmir.NFLt)) (do (if isSigned (do (yield @highmir.NSlt)) (do (yield @highmir.NUlt))))))
-                (do (if isFlt (do (yield @highmir.NFLe)) (do (if isSigned (do (yield @highmir.NSle)) (do (yield @highmir.NUle))))))))))))
+        (if (= nc 41) (do (break (make k knownTy))))
+        (if (or (= nc 0) (>= k 16) (not (load (addr p .OK)))) (do (call @highmir.spFail p) (break (make k knownTy))))
+        (let n0 u32 (load (addr g .NodeCount)))
+        (let v u32 (call @highmir.spParseOperand p g knownTy d1))
+        (let defC bool (and (= knownTy 0) (= (load (addr g .NodeCount)) (add.wrap n0 1)) (= (load (addr g .Nodes [n0] .Op)) @highmir.NConst) (= (call @highmir.Graph.TypeOf g v) @highmir.TU64)))
+        (store (addr vals [k]) v)
+        (store (addr isDefC [k]) (if defC (do (yield 1)) (do (yield 0))))
+        (let nxtTy u32
+          (if (and (= knownTy 0) (not defC))
+            (do (yield (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g v))))
+            (do (yield knownTy))))
+        (next (add.wrap k 1) nxtTy)))
+    (let _ bool (call @highmir.spEat p 41))
+    (let cnt usize (field cntRes .Cnt))
+    (if (< cnt 2) (do (call @highmir.spFail p) (ret 0)))
+    (let commonTy u32 (if (!= (field cntRes .RetTy) 0) (do (yield (field cntRes .RetTy))) (do (yield @highmir.TU64))))
+    (if (!= commonTy @highmir.TU64) (do
+      (loop [[k usize 0]]
+        (if (>= k cnt) (do (break)))
+        (if (= (load (addr isDefC [k])) 1) (do
+          (let v u32 (load (addr vals [k])))
+          (let pv (ptr @highmir.Value) (addr g .Values [v]))
+          (store (addr pv .Type) commonTy)))
+        (next (add.wrap k 1)))))
+    (let isSigned bool (call @highmir.IsSigned commonTy))
+    (let isFlt bool (call @highmir.IsFloat commonTy))
+    (let swap bool (or (call @highmir.spAtomEq p op (text ">")) (call @highmir.spAtomEq p op (text ">="))))
+    (let cmpOp u8
+      (if (call @highmir.spAtomEq p op (text "="))
+        (do (if isFlt (do (yield @highmir.NFEq)) (do (yield @highmir.NEq))))
+        (do (if (call @highmir.spAtomEq p op (text "!="))
+          (do (yield @highmir.NNe))
+          (do (if (or (call @highmir.spAtomEq p op (text "<")) (call @highmir.spAtomEq p op (text ">")))
+            (do (if isFlt (do (yield @highmir.NFLt)) (do (if isSigned (do (yield @highmir.NSlt)) (do (yield @highmir.NUlt))))))
+            (do (if isFlt (do (yield @highmir.NFLe)) (do (if isSigned (do (yield @highmir.NSle)) (do (yield @highmir.NUle))))))))))))
+    (let res u32
+      (loop [[k usize 1] [acc u32 0]]
+        (if (>= k cnt) (do (break acc)))
+        (let prev u32 (load (addr vals [(sub.wrap k 1)])))
+        (let cur u32 (load (addr vals [k])))
         (let z @highmir.Node (zero))
         (let n1 @highmir.Node (with z .Op cmpOp))
         (let n2 @highmir.Node (if swap (do (yield (with n1 .A cur))) (do (yield (with n1 .A prev)))))
@@ -860,8 +917,7 @@
               (let a3 @highmir.Node (with a2 .B cval))
               (let anode u32 (call @highmir.Graph.add g r a3 @highmir.TBool))
               (yield (call @highmir.Graph.Result g anode)))))
-        (next cur nextAcc effTy false)))
-    (let _ bool (call @highmir.spEat p 41))
+        (next (add.wrap k 1) nextAcc)))
     (ret res)))
 
   ; field agg idx / .Name
@@ -1074,33 +1130,176 @@
       (store (addr rv .Type) expectTy)))
     (ret resV)))
 
-  ; perform @linux.Syscall.read/write fd buf/msg -> NHost (Imm = 0 or 1)
+  ; perform @Eff.op args... -> NPerform
   (if (call @highmir.spAtomEq p op (text "perform")) (do
     (let effOp @highmir.Span (call @highmir.spReadAtom p))
-    (if (call @highmir.spAtomEq p effOp (text "@linux.Syscall.write")) (do
-      (let fd u32 (call @highmir.spParseOperand p g @highmir.TU8 d1))
-      (let msg u32 (call @highmir.spParseOperand p g @highmir.TStr d1))
-      (let _ bool (call @highmir.spEat p 41))
-      (let z @highmir.Node (zero))
-      (let n1 @highmir.Node (with z .Op @highmir.NHost))
-      (let n2 @highmir.Node (with n1 .A fd))
-      (let n3 @highmir.Node (with n2 .B msg))
-      (let n4 @highmir.Node (with n3 .Imm 1))
-      (let nid u32 (call @highmir.Graph.add g r n4 @highmir.TUsize))
-      (ret (call @highmir.Graph.Result g nid))))
-    (if (call @highmir.spAtomEq p effOp (text "@linux.Syscall.read")) (do
-      (let fd u32 (call @highmir.spParseOperand p g @highmir.TU8 d1))
-      (let buf u32 (call @highmir.spParseOperand p g (call @highmir.spMakeSliceType g @highmir.TU8) d1))
-      (let _ bool (call @highmir.spEat p 41))
-      (let z @highmir.Node (zero))
-      (let n1 @highmir.Node (with z .Op @highmir.NHost))
-      (let n2 @highmir.Node (with n1 .A fd))
-      (let n3 @highmir.Node (with n2 .B buf))
-      (let n4 @highmir.Node (with n3 .Imm 0))
-      (let nid u32 (call @highmir.Graph.add g r n4 @highmir.TUsize))
-      (ret (call @highmir.Graph.Result g nid))))
-    (call @highmir.spFail p)
-    (ret 0)))
+    (let eoSl (slice u8) (call @highmir.spSpanSlice p effOp))
+    (let eoLen usize (len eoSl))
+    ; Find last '.' in @Eff.op
+    (let dotIdx usize
+      (loop [[i usize eoLen]]
+        (if (= i 0) (do (break eoLen)))
+        (let j usize (sub.wrap i 1))
+        (if (= (load (addr eoSl [j])) 46) (do (break j)))
+        (next j)))
+    (if (or (>= dotIdx eoLen) (= dotIdx 0)) (do (call @highmir.spFail p) (ret 0)))
+    (let effSpan @highmir.Span (make (field effOp .Off) dotIdx))
+    (let opNameSl (slice u8) (slice eoSl (add.wrap dotIdx 1) eoLen eoLen))
+    (let ef @highmir.FoundU32 (call @highmir.spFindEffect p effSpan))
+    (if (not (field ef .Ok)) (do (call @highmir.spFail p) (ret 0)))
+    (let of @highmir.FoundU32 (call @highmir.spFindEffectOp g (field ef .Val) opNameSl))
+    (if (not (field of .Ok)) (do (call @highmir.spFail p) (ret 0)))
+    (let oid u32 (field of .Val))
+    (let opRec (ptr @highmir.EffectOp) (addr g .EffectOps [oid]))
+    (let pStart u32 (load (addr opRec .ParamStart)))
+    (let pCnt u32 (load (addr opRec .ParamCount)))
+    (let abuf (slice u32) (new_slice @highmir.SParseMaxArgs @highmir.SParseMaxArgs))
+    (let acnt usize
+      (loop [[k usize 0]]
+        (let nc u8 (call @highmir.spPeek p))
+        (if (= nc 41) (do (break k)))
+        (if (or (= nc 0) (>= k @highmir.SParseMaxArgs)) (do (call @highmir.spFail p) (break k)))
+        (let ku u32 (convert.wrap k))
+        (let argTy u32
+          (if (< ku pCnt)
+            (do (yield (call @highmir.Graph.Erase g (load (addr g .Args [(add.wrap pStart ku)])))))
+            (do (yield 0))))
+        (let av u32 (call @highmir.spParseOperand p g argTy d1))
+        (store (addr abuf [k]) av)
+        (next (add.wrap k 1))))
+    (let _ bool (call @highmir.spEat p 41))
+    (let used (slice u32) (slice abuf 0 acnt acnt))
+    (let start u32 (call @highmir.Graph.withArgs g used))
+    (let rty u32 (if (!= expectTy 0) (do (yield expectTy)) (do (yield (load (addr opRec .Result))))))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NPerform))
+    (let n2 @highmir.Node (with n1 .Callee oid))
+    (let n3 @highmir.Node (with n2 .ArgStart start))
+    (let n4 @highmir.Node (with n3 .ArgCount (convert.wrap acnt)))
+    (let nid u32 (call @highmir.Graph.add g r n4 rty))
+    (ret (call @highmir.Graph.Result g nid))))
+
+  ; handle body [@Eff (op name [args...] k stmt...) ...] ...
+  (if (call @highmir.spAtomEq p op (text "handle")) (do
+    (let fn u32 (load (addr p .CurFunc)))
+    (let bodyR u32 (call @highmir.Graph.inside g r))
+    (let savedR u32 (load (addr p .CurRegion)))
+    (let savedYT u32 (load (addr p .YieldTy)))
+    (if (!= expectTy 0) (do (store (addr p .YieldTy) expectTy)))
+    ; Check if body is (do ...) or a single expression
+    (let bpos usize (load (addr p .Pos)))
+    (let bline u32 (load (addr p .Line)))
+    (let isDo bool
+      (if (= (call @highmir.spPeek p) 40)
+        (do
+          (let _ bool (call @highmir.spEat p 40))
+          (let bt @highmir.Span (call @highmir.spReadAtom p))
+          (let d bool (call @highmir.spAtomEq p bt (text "do")))
+          (store (addr p .Pos) bpos)
+          (store (addr p .Line) bline)
+          (yield d))
+        (do (yield false))))
+    (if isDo
+      (do (call @highmir.spParseDoBlock p g bodyR d1))
+      (do
+        (store (addr p .CurRegion) bodyR)
+        (let bv u32 (call @highmir.spParseOperand p g expectTy d1))
+        (if (!= expectTy 0) (do
+          (let yz @highmir.Node (zero))
+          (let y1 @highmir.Node (with yz .Op @highmir.NYield))
+          (let y2 @highmir.Node (with y1 .A bv))
+          (let _ u32 (call @highmir.Graph.add g bodyR y2 @highmir.TNone))))
+        (store (addr p .CurRegion) savedR)))
+    ; Parse one or more [@Eff (op ...) ...] clauses
+    (let cStart u32 (load (addr g .HandlerClauseCount)))
+    (let handledMask u64
+      (loop [[mask u64 0]]
+        (let nc u8 (call @highmir.spPeek p))
+        (if (= nc 41) (do (break mask)))
+        (if (or (!= nc 91) (not (load (addr p .OK)))) (do (call @highmir.spFail p) (break mask)))
+        (let _ bool (call @highmir.spEat p 91))
+        (let effAtom @highmir.Span (call @highmir.spReadAtom p))
+        (let ef @highmir.FoundU32 (call @highmir.spFindEffect p effAtom))
+        (if (not (field ef .Ok)) (do (call @highmir.spFail p) (break mask)))
+        (let effId u32 (field ef .Val))
+        (let nextMask u64 (bit_or mask (shl (const 1) effId)))
+        ; Parse (op opName [p0...] k stmt...) forms inside [...]
+        (loop [[oc u32 0]]
+          (let ocCh u8 (call @highmir.spPeek p))
+          (if (or (= ocCh 93) (= ocCh 0) (not (load (addr p .OK)))) (do (break)))
+          (if (not (call @highmir.spEat p 40)) (do (break)))
+          (let opKw @highmir.Span (call @highmir.spReadAtom p))
+          (if (not (call @highmir.spAtomEq p opKw (text "op"))) (do (call @highmir.spFail p) (break)))
+          (let opAtom @highmir.Span (call @highmir.spReadAtom p))
+          (let of @highmir.FoundU32 (call @highmir.spFindEffectOp g effId (call @highmir.spSpanSlice p opAtom)))
+          (if (not (field of .Ok)) (do (call @highmir.spFail p) (break)))
+          (let oid u32 (field of .Val))
+          (let opRec (ptr @highmir.EffectOp) (addr g .EffectOps [oid]))
+          (let opPStart u32 (load (addr opRec .ParamStart)))
+          (let opPCnt u32 (load (addr opRec .ParamCount)))
+          (let opRetTy u32 (load (addr opRec .Result)))
+          ; Parse [p0 p1 ...]
+          (if (not (call @highmir.spEat p 91)) (do (break)))
+          (let savedLoc u32 (load (addr p .LocalCount)))
+          (let pbuf (slice u32) (new_slice @highmir.SParseMaxArgs @highmir.SParseMaxArgs))
+          (let hpcnt usize
+            (loop [[k usize 0]]
+              (let pc u8 (call @highmir.spPeek p))
+              (if (= pc 93) (do (break k)))
+              (if (or (= pc 0) (>= k @highmir.SParseMaxArgs)) (do (call @highmir.spFail p) (break k)))
+              (let pname @highmir.Span (call @highmir.spReadAtom p))
+              (let ku u32 (convert.wrap k))
+              (let pty u32
+                (if (< ku opPCnt)
+                  (do (yield (call @highmir.Graph.Erase g (load (addr g .Args [(add.wrap opPStart ku)])))))
+                  (do (yield @highmir.TU64))))
+              (let pv u32 (call @highmir.Graph.newValue g fn pty))
+              (call @highmir.spBindLocal p pname pv)
+              (store (addr pbuf [k]) pv)
+              (next (add.wrap k 1))))
+          (let _ bool (call @highmir.spEat p 93))
+          (let pUsed (slice u32) (slice pbuf 0 hpcnt hpcnt))
+          (let argPStart u32 (call @highmir.Graph.withArgs g pUsed))
+          ; Parse continuation name k
+          (let kAtom @highmir.Span (call @highmir.spReadAtom p))
+          (let savedRO usize (load (addr p .ResumeNameOff)))
+          (let savedRL usize (load (addr p .ResumeNameLen)))
+          (let savedRR u32 (load (addr p .ResumeRetTy)))
+          (store (addr p .ResumeNameOff) (field kAtom .Off))
+          (store (addr p .ResumeNameLen) (field kAtom .Len))
+          (store (addr p .ResumeRetTy) opRetTy)
+          (let opBodyR u32 (call @highmir.Graph.inside g r))
+          (store (addr p .CurRegion) opBodyR)
+          (loop [[st u32 0]]
+            (let sc u8 (call @highmir.spPeek p))
+            (if (or (= sc 41) (= sc 0) (not (load (addr p .OK)))) (do (break)))
+            (call @highmir.spParseStmt p g d1)
+            (next (add.wrap st 1)))
+          (let _ bool (call @highmir.spEat p 41))
+          (store (addr p .CurRegion) savedR)
+          (store (addr p .LocalCount) savedLoc)
+          (store (addr p .ResumeNameOff) savedRO)
+          (store (addr p .ResumeNameLen) savedRL)
+          (store (addr p .ResumeRetTy) savedRR)
+          (let cid u32 (load (addr g .HandlerClauseCount)))
+          (if (< (convert.wrap cid) @highmir.MaxHandlerClauses) (do
+            (store (addr g .HandlerClauses [cid]) (make oid opBodyR argPStart (convert.wrap hpcnt) 0 0 false))
+            (store (addr g .HandlerClauseCount) (add.wrap cid 1))))
+          (next (add.wrap oc 1)))
+        (let _ bool (call @highmir.spEat p 93))
+        (next nextMask)))
+    (store (addr p .YieldTy) savedYT)
+    (let _ bool (call @highmir.spEat p 41))
+    (let cCnt u32 (sub.wrap (load (addr g .HandlerClauseCount)) cStart))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NHandle))
+    (let n2 @highmir.Node (with n1 .Then bodyR))
+    (let n3 @highmir.Node (with n2 .ArgStart cStart))
+    (let n4 @highmir.Node (with n3 .ArgCount cCnt))
+    (let n5 @highmir.Node (with n4 .Imm (convert.wrap handledMask)))
+    (let n6 @highmir.Node (with n5 .High (convert.wrap (shr handledMask 32))))
+    (let nid u32 (call @highmir.Graph.add g r n6 expectTy))
+    (ret (call @highmir.Graph.Result g nid))))
 
   ; call @fn args...
   (if (call @highmir.spAtomEq p op (text "call")) (do
@@ -1380,6 +1579,28 @@
     (let _ u32 (call @highmir.Graph.add g r n3 @highmir.TNone))
     (ret)))
 
+  ; (resume k [val])
+  (if (call @highmir.spAtomEq p tag (text "resume")) (do
+    (let kAtom @highmir.Span (call @highmir.spReadAtom p))
+    (let rlen usize (load (addr p .ResumeNameLen)))
+    (if (= rlen 0) (do (call @highmir.spFail p) (ret)))
+    (let expectedK (slice u8) (call @highmir.spSpanSlice p (make (load (addr p .ResumeNameOff)) rlen)))
+    (if (not (call @highmir.sameBytes (call @highmir.spSpanSlice p kAtom) expectedK)) (do
+      (call @highmir.spFail p)
+      (ret)))
+    (let rty u32 (load (addr p .ResumeRetTy)))
+    (let nc u8 (call @highmir.spPeek p))
+    (let val u32
+      (if (= nc 41)
+        (do (yield 0))
+        (do (yield (call @highmir.spParseOperand p g (call @highmir.Graph.Erase g rty) d1)))))
+    (let _ bool (call @highmir.spEat p 41))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NEffResume))
+    (let n2 @highmir.Node (with n1 .A val))
+    (let _ u32 (call @highmir.Graph.add g r n2 @highmir.TNone))
+    (ret)))
+
   ; (store ptr val)
   (if (call @highmir.spAtomEq p tag (text "store")) (do
     (let ptrV u32 (call @highmir.spParseOperand p g 0 d1))
@@ -1460,22 +1681,24 @@
       (next (add.wrap step 1))))
     (if (call @highmir.spAtomEq p kw (text ":effects")) (do
       (if (not (call @highmir.spEat p 91)) (do (break)))
-      (let mask u32
-        (loop [[acc u32 0]]
+      (let effPair @highmir.EffMaskPair
+        (loop [[acc u32 0] [uacc u64 0]]
           (let ec u8 (call @highmir.spPeek p))
-          (if (or (= ec 93) (= ec 0) (not (load (addr p .OK)))) (do (break acc)))
+          (if (or (= ec 93) (= ec 0) (not (load (addr p .OK)))) (do (break (make acc uacc))))
           (let eAtom @highmir.Span (call @highmir.spReadAtom p))
           (let eSl (slice u8) (call @highmir.spSpanSlice p eAtom))
           (if (and (> (len eSl) 0) (= (load (addr eSl [0])) 64))
             (do
-              (if (not (call @highmir.spHasEffect p eAtom)) (do (call @highmir.spFail p)))
-              (next acc))
+              (let ef @highmir.FoundU32 (call @highmir.spFindEffect p eAtom))
+              (if (not (field ef .Ok)) (do (call @highmir.spFail p) (break (make acc uacc))))
+              (next acc (bit_or uacc (shl (const 1) (field ef .Val)))))
             (do
               (let bit @highmir.FoundU32 (call @highmir.EffectBit eSl))
-              (if (not (field bit .Ok)) (do (call @highmir.spFail p) (break acc)))
-              (next (bit_or acc (field bit .Val)))))))
+              (if (not (field bit .Ok)) (do (call @highmir.spFail p) (break (make acc uacc))))
+              (next (bit_or acc (field bit .Val)) uacc)))))
       (let _ bool (call @highmir.spEat p 93))
-      (store (addr g .Funcs [fn] .Effects) mask)
+      (store (addr g .Funcs [fn] .Effects) (field effPair .Core))
+      (store (addr g .Funcs [fn] .UserEffects) (field effPair .User))
       (store (addr g .Funcs [fn] .Stated) true)
       (next (add.wrap step 1))))
     (call @highmir.spFail p)
@@ -1635,17 +1858,77 @@
       (next (add.wrap step 1))))
     (if (call @highmir.spAtomEq p tag (text "effect")) (do
       (let effAtom @highmir.Span (call @highmir.spReadAtom p))
+      (let effSl (slice u8) (call @highmir.spSpanSlice p effAtom))
+      (let isLinuxSys bool (call @highmir.spAtomEq p effAtom (text "@linux.Syscall")))
       (let ecnt u32 (load (addr p .EffCount)))
       (if (< (convert.wrap ecnt) @highmir.SParseMaxEffects) (do
         (store (addr p .EffOff [ecnt]) (field effAtom .Off))
         (store (addr p .EffLen [ecnt]) (field effAtom .Len))
         (store (addr p .EffCount) (add.wrap ecnt 1))))
+      (let effId u32 (load (addr g .EffectCount)))
+      (let opStart u32 (load (addr g .EffectOpCount)))
+      (let enPair @highmir.Pair (call @highmir.spInternName g effSl))
       (loop [[k u32 0]]
         (let nc u8 (call @highmir.spPeek p))
         (if (or (= nc 41) (= nc 0) (not (load (addr p .OK)))) (do (break)))
-        (call @highmir.spSkipForm p 1)
+        (if (not (call @highmir.spEat p 40)) (do (break)))
+        (let opTag @highmir.Span (call @highmir.spReadAtom p))
+        (if (not (call @highmir.spAtomEq p opTag (text "op"))) (do (call @highmir.spFail p) (break)))
+        (let opName @highmir.Span (call @highmir.spReadAtom p))
+        (let opSl (slice u8) (call @highmir.spSpanSlice p opName))
+        (let onPair @highmir.Pair (call @highmir.spInternName g opSl))
+        (let hostSys u32
+          (if (and isLinuxSys (call @highmir.spAtomEq p opName (text "read"))) (do (yield 1))
+            (do (if (and isLinuxSys (call @highmir.spAtomEq p opName (text "write"))) (do (yield 2)) (do (yield 0))))))
+        (let savedLoc u32 (load (addr p .LocalCount)))
+        (let pbuf (slice u32) (new_slice @highmir.SParseMaxArgs @highmir.SParseMaxArgs))
+        (let pcntRes @highmir.OpHeaderRes
+          (if (call @highmir.spEat p 123)
+            (do
+              (let res2 @highmir.OpHeaderRes
+                (loop [[pc usize 0] [rt u32 0]]
+                  (let hc u8 (call @highmir.spPeek p))
+                  (if (or (= hc 125) (= hc 0) (not (load (addr p .OK)))) (do (break (make pc rt))))
+                  (let kw @highmir.Span (call @highmir.spReadAtom p))
+                  (if (call @highmir.spAtomEq p kw (text ":params")) (do
+                    (if (not (call @highmir.spEat p 91)) (do (break (make pc rt))))
+                    (let newPc usize
+                      (loop [[pi usize pc]]
+                        (let qc u8 (call @highmir.spPeek p))
+                        (if (or (= qc 93) (= qc 0) (not (load (addr p .OK)))) (do (break pi)))
+                        (let _ bool (call @highmir.spEat p 91))
+                        (let pname @highmir.Span (call @highmir.spReadAtom p))
+                        (let pty u32 (call @highmir.spParseType p g 2))
+                        (let _ bool (call @highmir.spEat p 93))
+                        (if (< pi @highmir.SParseMaxArgs) (do (store (addr pbuf [pi]) pty)))
+                        ; Bind dummy local so dependent :ret predicates like (len msg) resolve!
+                        (call @highmir.spBindLocal p pname 0)
+                        (next (add.wrap pi 1))))
+                    (let _ bool (call @highmir.spEat p 93))
+                    (next newPc rt)))
+                  (if (call @highmir.spAtomEq p kw (text ":ret")) (do
+                    (let nrt u32 (call @highmir.spParseType p g 2))
+                    (next pc nrt)))
+                  (call @highmir.spFail p)
+                  (break (make pc rt))))
+              (let _ bool (call @highmir.spEat p 125))
+              (yield res2))
+            (do (yield (make 0 0)))))
+        (store (addr p .LocalCount) savedLoc)
+        (let _ bool (call @highmir.spEat p 41))
+        (let pcnt usize (field pcntRes .Cnt))
+        (let usedP (slice u32) (slice pbuf 0 pcnt pcnt))
+        (let pStart u32 (call @highmir.Graph.withArgs g usedP))
+        (let oid u32 (load (addr g .EffectOpCount)))
+        (if (< (convert.wrap oid) @highmir.MaxEffectOps) (do
+          (store (addr g .EffectOps [oid]) (make effId (field onPair .A) (field onPair .B) pStart (convert.wrap pcnt) (field pcntRes .RetTy) hostSys))
+          (store (addr g .EffectOpCount) (add.wrap oid 1))))
         (next (add.wrap k 1)))
       (let _ bool (call @highmir.spEat p 41))
+      (let opCnt u32 (sub.wrap (load (addr g .EffectOpCount)) opStart))
+      (if (< (convert.wrap effId) @highmir.MaxEffects) (do
+        (store (addr g .Effects [effId]) (make (field enPair .A) (field enPair .B) opStart opCnt))
+        (store (addr g .EffectCount) (add.wrap effId 1))))
       (next (add.wrap step 1))))
     ; Unknown top-level form
     (call @highmir.spFail p)

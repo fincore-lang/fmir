@@ -81,7 +81,19 @@
               (do
                 (let be u32 (call @highmir.RegionEffects g (load (addr nd .Then)) (add.wrap depth 1)))
                 (yield (bit_or acc1 be)))
-              (do
-                (yield acc1))))))
+              (do (if (= op @highmir.NHandle)
+                (do
+                  (let be u32 (call @highmir.RegionEffects g (load (addr nd .Then)) (add.wrap depth 1)))
+                  (let cStart u32 (load (addr nd .ArgStart)))
+                  (let cCnt u32 (load (addr nd .ArgCount)))
+                  (let he u32
+                    (loop [[ci u32 0] [hacc u32 (bit_or acc1 be)]]
+                      (if (>= ci cCnt) (do (break hacc)))
+                      (let cl (ptr @highmir.HandlerClause) (addr g .HandlerClauses [(add.wrap cStart ci)]))
+                      (let ce u32 (call @highmir.RegionEffects g (load (addr cl .Body)) (add.wrap depth 1)))
+                      (next (add.wrap ci 1) (bit_or hacc ce))))
+                  (yield he))
+                (do
+                  (yield acc1))))))))
       (next (load (addr nd .Next)) acc2)))
   (ret eff))

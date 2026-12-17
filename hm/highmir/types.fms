@@ -113,6 +113,8 @@
 (const @highmir.PWide u8 14)
 ; Constant -(B:A), below 0.
 (const @highmir.PNeg u8 15)
+; Length of a slice/str value in a predicate: (len x).
+(const @highmir.PLen u8 16)
 ; Node operations (Node.Op).
 ; Dst = Imm, High: the upper half.
 (const @highmir.NConst u8 1)
@@ -280,6 +282,13 @@
 (const @highmir.NStrData u8 88)
 ; Dst = address A as the address of another type; the object must have it.
 (const @highmir.NAs u8 89)
+; Algebraic effects (one-shot): perform @Eff.op, handle body [...], resume k val.
+(const @highmir.NPerform u8 90)
+(const @highmir.NHandle u8 91)
+(const @highmir.NEffResume u8 92)
+(const @highmir.MaxEffects usize 64)
+(const @highmir.MaxEffectOps usize 128)
+(const @highmir.MaxHandlerClauses usize 256)
 ; Limits of tasks and of Datalog.
 (const @highmir.MaxTasks u32 255)
 (const @highmir.MaxRules usize 1024)
@@ -686,7 +695,10 @@
 (type @highmir.FoundU64 (struct [Val u64] [Ok bool]))
 ; A function. Result is a TypeID. The parameters are the values with Local
 ; 0..ParamCount-1, at Params[FirstParam..]. Effects: see effect.fc.
-(type @highmir.Func (struct [NameOff u32] [NameLen u32] [Result u32] [Body u32] [ParamCount u32] [FirstParam u32] [ValCount u32] [Effects u32] [Stated bool] [Extern bool]))
+(type @highmir.EffectDef (struct [NameOff u32] [NameLen u32] [OpStart u32] [OpCount u32]))
+(type @highmir.EffectOp (struct [EffId u32] [NameOff u32] [NameLen u32] [ParamStart u32] [ParamCount u32] [Result u32] [HostSysno u32]))
+(type @highmir.HandlerClause (struct [OpId u32] [Body u32] [ParamStart u32] [ParamCount u32] [CapStart u32] [CapCount u32] [HasResume bool]))
+(type @highmir.Func (struct [NameOff u32] [NameLen u32] [Result u32] [Body u32] [ParamCount u32] [FirstParam u32] [ValCount u32] [Effects u32] [UserEffects u64] [Stated bool] [Extern bool]))
 ; What a graph has to know about its target. Word: bits of usize and isize (16, 32 or 64).
 ; Align: the largest alignment of a scalar, in bytes. Float: the rule of package softfloat
 ; for NaN and for a conversion outside the range.
@@ -787,7 +799,7 @@
 ; Exprs and Spellings without their names (finding 01): they are Pred, Value, Region, Rule,
 ; NameRange, Expr and Spelling. Take the address of an element as a ptr of the named type
 ; before a field step.
-(type @highmir.Graph (struct [Types (array @highmir.Type @highmir.MaxTypes)] [TypeCount u32] [Preds (array (struct u8 u32 u32) @highmir.MaxPreds)] [PredCount u32] [Values (array (struct u32 u32 u32 u32) @highmir.MaxValues)] [ValueCount u32] [Nodes (array @highmir.Node @highmir.MaxNodes)] [NodeCount u32] [Regions (array (struct u32 u32 u32 u32) @highmir.MaxRegions)] [RegionCount u32] [Funcs (array @highmir.Func @highmir.MaxFuncs)] [FuncCount u32] [Args (array u32 @ir.MaxArgs)] [ArgCount u32] [Params (array u32 @ir.MaxArgs)] [ParamCount u32] [Rules (array (struct u32 u32) @highmir.MaxRules)] [RuleCount u32] [Atoms (array @highmir.Atom @highmir.MaxAtoms)] [AtomCount u32] [Statics (array @highmir.Static @highmir.MaxStatics)] [StaticCount u32] [Consts (array @highmir.Cell @highmir.MaxConsts)] [ConstN u32] [Texts (array u8 @highmir.MaxTextBuf)] [TextLen u32] [Names (array u8 @highmir.MaxNameBuf)] [NameLen u32] [FieldOf (array u32 @highmir.MaxFuncs)] [ShapeOf (array u32 @highmir.MaxFuncs)] [FieldNames (array (struct u32 u32) @highmir.MaxFieldNames)] [FieldCount u32] [Numbers (array @highmir.Number @highmir.MaxNumbers)] [NumberCount u32] [Exprs (array (struct u8 u32 u32) @highmir.MaxExprs)] [ExprCount u32] [Spellings (array (struct u8 u32 u32) @highmir.MaxExprs)] [SpellingCount u32] [ValueNames (array @highmir.ValueName @highmir.MaxValueNames)] [ValueNameCount u32] [Comments (array @highmir.Comment @highmir.MaxComments)] [CommentCount u32] [Full bool]))
+(type @highmir.Graph (struct [Types (array @highmir.Type @highmir.MaxTypes)] [TypeCount u32] [Preds (array (struct u8 u32 u32) @highmir.MaxPreds)] [PredCount u32] [Values (array (struct u32 u32 u32 u32) @highmir.MaxValues)] [ValueCount u32] [Nodes (array @highmir.Node @highmir.MaxNodes)] [NodeCount u32] [Regions (array (struct u32 u32 u32 u32) @highmir.MaxRegions)] [RegionCount u32] [Funcs (array @highmir.Func @highmir.MaxFuncs)] [FuncCount u32] [Args (array u32 @ir.MaxArgs)] [ArgCount u32] [Params (array u32 @ir.MaxArgs)] [ParamCount u32] [Rules (array (struct u32 u32) @highmir.MaxRules)] [RuleCount u32] [Atoms (array @highmir.Atom @highmir.MaxAtoms)] [AtomCount u32] [Statics (array @highmir.Static @highmir.MaxStatics)] [StaticCount u32] [Consts (array @highmir.Cell @highmir.MaxConsts)] [ConstN u32] [Texts (array u8 @highmir.MaxTextBuf)] [TextLen u32] [Names (array u8 @highmir.MaxNameBuf)] [NameLen u32] [FieldOf (array u32 @highmir.MaxFuncs)] [ShapeOf (array u32 @highmir.MaxFuncs)] [FieldNames (array (struct u32 u32) @highmir.MaxFieldNames)] [FieldCount u32] [Numbers (array @highmir.Number @highmir.MaxNumbers)] [NumberCount u32] [Exprs (array (struct u8 u32 u32) @highmir.MaxExprs)] [ExprCount u32] [Spellings (array (struct u8 u32 u32) @highmir.MaxExprs)] [SpellingCount u32] [ValueNames (array @highmir.ValueName @highmir.MaxValueNames)] [ValueNameCount u32] [Comments (array @highmir.Comment @highmir.MaxComments)] [CommentCount u32] [Effects (array @highmir.EffectDef @highmir.MaxEffects)] [EffectCount u32] [EffectOps (array @highmir.EffectOp @highmir.MaxEffectOps)] [EffectOpCount u32] [HandlerClauses (array @highmir.HandlerClause @highmir.MaxHandlerClauses)] [HandlerClauseCount u32] [Full bool]))
 ; A change of ownership that a finished branch or a break keeps.
 (type @highmir.change (struct [v u32] [used bool] [loan (struct u32 u32 u32)] [loop u32]))
 ; A defer during lowering. flag: slots.

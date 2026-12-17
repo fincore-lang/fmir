@@ -6,6 +6,11 @@
   [ValMap (array u32 @highmir.MaxValues)]
   [FuncMap (array u32 @highmir.MaxFuncs)]
   [StaticMap (array u32 @highmir.MaxStatics)]
+  [HandlerFuncMap (array u32 @highmir.MaxHandlerClauses)]
+  [HandlerCapStart (array u32 @highmir.MaxHandlerClauses)]
+  [HandlerCapCount (array u32 @highmir.MaxHandlerClauses)]
+  [HandlerCaps (array u32 1024)]
+  [HandlerCapTop u32]
   [CurFunc u32]
   [CurBlock u32]
   [YieldSlot u32]
@@ -122,6 +127,56 @@
   (if (= op @highmir.NFLe) (do (ret @ir.CmpFLe)))
   (ret 0))
 
+; Helper: add v to st.HandlerCaps[capStart..capTop) if it is an outer value (st.ValMap[v] != 0) and not yet recorded.
+(func @highmir.lwTryCap {:params [[st (ptr @highmir.LowerState)] [v u32] [capStart u32]] :effects [State]}
+  (if (= v 0) (do (ret)))
+  (if (= (load (addr st .ValMap [v])) 0) (do (ret)))
+  (let top u32 (load (addr st .HandlerCapTop)))
+  (let exists bool
+    (loop [[i u32 capStart]]
+      (if (>= i top) (do (break false)))
+      (if (= (load (addr st .HandlerCaps [i])) v) (do (break true)))
+      (next (add.wrap i 1))))
+  (if (and (not exists) (< top 1024)) (do
+    (store (addr st .HandlerCaps [top]) v)
+    (store (addr st .HandlerCapTop) (add.wrap top 1))))
+  (ret))
+
+; Recursively collect all outer-captured High-MIR ValueIDs referenced inside region r.
+(func @highmir.lwCollectCaps {:params [[st (ptr @highmir.LowerState)] [g (ptr @highmir.Graph)] [r u32] [capStart u32] [depth u32]] :effects [State]}
+  (if (or (= r 0) (> depth @highmir.MaxDepth)) (do (ret)))
+  (let reg (ptr @highmir.Region) (addr g .Regions [r]))
+  (let first u32 (load (addr reg .First)))
+  (loop [[nid u32 first]]
+    (if (= nid 0) (do (break)))
+    (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+    (let op u8 (load (addr nd .Op)))
+    (call @highmir.lwTryCap st (load (addr nd .A)) capStart)
+    (call @highmir.lwTryCap st (load (addr nd .B)) capStart)
+    (call @highmir.lwTryCap st (load (addr nd .C)) capStart)
+    (if (or (= op @highmir.NCall) (= op @highmir.NPerform) (= op @highmir.NMake) (= op @highmir.NSlice) (= op @highmir.NAddr) (= op @highmir.NNext) (= op @highmir.NLoop) (= op @highmir.NVarGet)) (do
+      (let aStart u32 (load (addr nd .ArgStart)))
+      (let aCnt u32 (load (addr nd .ArgCount)))
+      (loop [[i u32 0]]
+        (if (>= i aCnt) (do (break)))
+        (call @highmir.lwTryCap st (load (addr g .Args [(add.wrap aStart i)])) capStart)
+        (next (add.wrap i 1)))))
+    (if (= op @highmir.NIf) (do
+      (call @highmir.lwCollectCaps st g (load (addr nd .Then)) capStart (add.wrap depth 1))
+      (call @highmir.lwCollectCaps st g (load (addr nd .Else)) capStart (add.wrap depth 1))))
+    (if (= op @highmir.NLoop) (do
+      (call @highmir.lwCollectCaps st g (load (addr nd .Then)) capStart (add.wrap depth 1))))
+    (if (= op @highmir.NHandle) (do
+      (call @highmir.lwCollectCaps st g (load (addr nd .Then)) capStart (add.wrap depth 1))
+      (let cs u32 (load (addr nd .ArgStart)))
+      (let cc u32 (load (addr nd .ArgCount)))
+      (loop [[ci u32 0]]
+        (if (>= ci cc) (do (break)))
+        (call @highmir.lwCollectCaps st g (load (addr g .HandlerClauses [(add.wrap cs ci)] .Body)) capStart (add.wrap depth 1))
+        (next (add.wrap ci 1)))))
+    (next (load (addr nd .Next))))
+  (ret))
+
 ; Lower a single region r. Returns true if the region ended with an explicit terminator
 ; (ret, yield, break, next) so the caller should not emit a fallthrough branch.
 (func @highmir.lwRegion {:params [[st (ptr @highmir.LowerState)] [g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [r u32] [depth u32]] :ret bool :effects [Alloc State]}
@@ -144,7 +199,7 @@
       (let ldstTy u32 (call @highmir.lwType g dty))
 
       ; --- Terminators ---
-      (if (= op @highmir.NRet) (do
+      (if (or (= op @highmir.NRet) (= op @highmir.NEffResume)) (do
         (if (= a 0)
           (do
             (let rv @ir.Inst (make @ir.OpReturn 0 0 0 0 0 0 0 0 0))
@@ -614,6 +669,193 @@
           (if (!= dst 0) (do (store (addr st .ValMap [dst]) lv)))))
         (next (load (addr nd .Next)))))
 
+      ; --- Algebraic Effect: perform @Eff.op args... ---
+      (if (= op @highmir.NPerform) (do
+        (let fid u32 (load (addr st .CurFunc)))
+        (let oid u32 (load (addr nd .Callee)))
+        (let opRec (ptr @highmir.EffectOp) (addr g .EffectOps [oid]))
+        (let hostSys u32 (load (addr opRec .HostSysno)))
+        (let start u32 (load (addr nd .ArgStart)))
+        (let cnt u32 (load (addr nd .ArgCount)))
+        (let effBase u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+        (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpClosureEnv 0 0 effBase @ir.TyRawPtr 0 0 0 0 0)))
+        (let slotPtr u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+        (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpFieldAddr 0 0 slotPtr @ir.TyRawPtr effBase (mul.wrap oid 64) 0 0 0)))
+        (let isAbort u32 (call @highmir.lwEmitLoad m bid @ir.TyU64 slotPtr 40))
+        (let z0 u32 (call @ir.Module.EmitConstInt m bid @ir.TyU64 0))
+        (let cAbort u32 (call @ir.Module.EmitCmp m bid @ir.CmpNe isAbort z0))
+        (let bDoAbort u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+        (let bNotAbort u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+        (let bDone u32 (call @ir.Module.AddBlock m fid @ir.HintIfMerge))
+        (let perfSlot u32 (if (!= dst 0) (do (yield (call @highmir.lwAllocSlot m bid ldstTy))) (do (yield 0))))
+        (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpCondBr 0 0 0 0 cAbort bDoAbort bNotAbort 0 0)))
+        ; Abort path: store args into slot+24+k*8, then OpLongJmp(slot+16)
+        (loop [[i u32 0]]
+          (if (or (>= i cnt) (>= i 2)) (do (break)))
+          (let av u32 (load (addr g .Args [(add.wrap start i)])))
+          (call @highmir.lwEmitStore m bDoAbort @ir.TyU64 slotPtr (load (addr st .ValMap [av])) (add.wrap 24 (mul.wrap i 8)))
+          (next (add.wrap i 1)))
+        (let jb u32 (call @highmir.lwEmitLoad m bDoAbort @ir.TyRawPtr slotPtr 16))
+        (let _ u32 (call @ir.Module.Emit m bDoAbort (make @ir.OpLongJmp 0 0 0 0 jb 0 0 0 0)))
+        ; Non-abort path: check fnPtr != 0 if hostSys != 0, else call indirect directly
+        (let fnPtr u32 (call @highmir.lwEmitLoad m bNotAbort @ir.TyRawPtr slotPtr 0))
+        (let bDoCall u32
+          (if (!= hostSys 0)
+            (do
+              (let bc u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+              (let bs u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+              (let z1 u32 (call @ir.Module.EmitConstInt m bNotAbort @ir.TyU64 0))
+              (let hasFn u32 (call @ir.Module.EmitCmp m bNotAbort @ir.CmpNe fnPtr z1))
+              (let _ u32 (call @ir.Module.Emit m bNotAbort (make @ir.OpCondBr 0 0 0 0 hasFn bc bs 0 0)))
+              ; Built-in Linux syscall fallback (hostSys 1 -> SYS_read(0), 2 -> SYS_write(1))
+              (let fdV u32 (load (addr st .ValMap [(load (addr g .Args [start]))])))
+              (let msgV u32 (load (addr st .ValMap [(load (addr g .Args [(add.wrap start 1)]))])))
+              (let dataPtr u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+              (let _ u32 (call @ir.Module.Emit m bs (make @ir.OpFatData 0 0 dataPtr @ir.TyRawPtr msgV 0 0 0 0)))
+              (let msgLen u32 (call @ir.Module.NewVal m @ir.TyU64))
+              (let _ u32 (call @ir.Module.Emit m bs (make @ir.OpFatMeta 0 0 msgLen @ir.TyU64 msgV 0 0 0 0)))
+              (let sysNo u32 (call @ir.Module.EmitConstInt m bs @ir.TyU64 (convert.wrap (sub.wrap hostSys 1))))
+              (let saStart u32 (call @ir.Module.AddArg m fdV))
+              (let _ u32 (call @ir.Module.AddArg m dataPtr))
+              (let _ u32 (call @ir.Module.AddArg m msgLen))
+              (let sv u32 (call @ir.Module.NewVal m ldstTy))
+              (let _ u32 (call @ir.Module.Emit m bs (make @ir.OpSyscall 0 0 sv ldstTy sysNo saStart 3 0 0)))
+              (if (!= dst 0) (do (call @highmir.lwEmitStore m bs ldstTy perfSlot sv 0)))
+              (call @highmir.lwEmitBr m bs bDone)
+              (yield bc))
+            (do (yield bNotAbort))))
+        ; Indirect call to lifted tail-resumptive handler: fnPtr(envPtr, args...)
+        (let envP u32 (call @highmir.lwEmitLoad m bDoCall @ir.TyRawPtr slotPtr 8))
+        (let icStart u32 (call @ir.Module.AddArg m envP))
+        (loop [[i u32 0]]
+          (if (>= i cnt) (do (break)))
+          (let av u32 (load (addr g .Args [(add.wrap start i)])))
+          (let _ u32 (call @ir.Module.AddArg m (load (addr st .ValMap [av]))))
+          (next (add.wrap i 1)))
+        (let rty u32 (if (!= dst 0) (do (yield ldstTy)) (do (yield @ir.TyVoid))))
+        (let cv u32 (if (!= dst 0) (do (yield (call @ir.Module.NewVal m ldstTy))) (do (yield 0))))
+        (let _ u32 (call @ir.Module.Emit m bDoCall (make @ir.OpCallIndirect 0 0 cv rty fnPtr icStart (add.wrap cnt 1) 0 0)))
+        (if (!= dst 0) (do (call @highmir.lwEmitStore m bDoCall ldstTy perfSlot cv 0)))
+        (call @highmir.lwEmitBr m bDoCall bDone)
+        (store (addr st .CurBlock) bDone)
+        (if (!= dst 0) (do
+          (let lv u32 (call @highmir.lwEmitLoad m bDone ldstTy perfSlot 0))
+          (store (addr st .ValMap [dst]) lv)))
+        (next (load (addr nd .Next)))))
+
+      ; --- Algebraic Effect: handle body [@Eff (op ...) ...] ---
+      (if (= op @highmir.NHandle) (do
+        (let fid u32 (load (addr st .CurFunc)))
+        (let cStart u32 (load (addr nd .ArgStart)))
+        (let cCnt u32 (load (addr nd .ArgCount)))
+        (let effBase u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+        (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpClosureEnv 0 0 effBase @ir.TyRawPtr 0 0 0 0 0)))
+        (let nc usize (convert.wrap cCnt))
+        (let savedSlots (slice u32) (new_slice nc nc))
+        (let slotPtrs (slice u32) (new_slice nc nc))
+        (let abortBlks (slice u32) (new_slice nc nc))
+        (let resSlot u32 (if (!= dst 0) (do (yield (call @highmir.lwAllocSlot m bid ldstTy))) (do (yield 0))))
+        (let bAfterBody u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+        (let bMerge u32 (call @ir.Module.AddBlock m fid @ir.HintIfMerge))
+        ; Save & install each handler clause
+        (loop [[ci u32 0]]
+          (if (>= ci cCnt) (do (break)))
+          (let cid u32 (add.wrap cStart ci))
+          (let cl (ptr @highmir.HandlerClause) (addr g .HandlerClauses [cid]))
+          (let oid u32 (load (addr cl .OpId)))
+          (let sp u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+          (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpFieldAddr 0 0 sp @ir.TyRawPtr effBase (mul.wrap oid 64) 0 0 0)))
+          (let sv u32 (call @highmir.lwAllocBytes m bid 64 false))
+          (call @highmir.lwCopyBytes m bid sv sp 64)
+          (store (addr slotPtrs [(convert.wrap ci)]) sp)
+          (store (addr savedSlots [(convert.wrap ci)]) sv)
+          (if (load (addr cl .HasResume))
+            (do
+              ; Tail-resumptive: collect outer captures, pack env, install fnPtr & envPtr
+              (let capStart u32 (load (addr st .HandlerCapTop)))
+              (call @highmir.lwCollectCaps st g (load (addr cl .Body)) capStart 0)
+              (let capCnt u32 (sub.wrap (load (addr st .HandlerCapTop)) capStart))
+              (store (addr st .HandlerCapStart [cid]) capStart)
+              (store (addr st .HandlerCapCount [cid]) capCnt)
+              (let envBytes u32 (if (> capCnt 0) (do (yield (mul.wrap capCnt 8))) (do (yield 8))))
+              (let envP u32 (call @highmir.lwAllocBytes m bid envBytes false))
+              (loop [[k u32 0]]
+                (if (>= k capCnt) (do (break)))
+                (let capV u32 (load (addr st .HandlerCaps [(add.wrap capStart k)])))
+                (call @highmir.lwEmitStore m bid @ir.TyU64 envP (load (addr st .ValMap [capV])) (mul.wrap k 8))
+                (next (add.wrap k 1)))
+              (let hfid u32 (load (addr st .HandlerFuncMap [cid])))
+              (let faddr u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+              (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpFuncAddr 0 0 faddr @ir.TyRawPtr hfid 0 0 0 0)))
+              (let z0 u32 (call @ir.Module.EmitConstInt m bid @ir.TyU64 0))
+              (call @highmir.lwEmitStore m bid @ir.TyRawPtr sp faddr 0)
+              (call @highmir.lwEmitStore m bid @ir.TyRawPtr sp envP 8)
+              (call @highmir.lwEmitStore m bid @ir.TyU64 sp z0 40)
+              (store (addr abortBlks [(convert.wrap ci)]) 0))
+            (do
+              ; Abort handler: allocate 32-byte jmpBuf, emit OpSetJmp(jb, bAbort)
+              (let jb u32 (call @highmir.lwAllocBytes m bid 32 false))
+              (let bAb u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+              (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpSetJmp 0 0 0 0 jb bAb 0 0 0)))
+              (let z0 u32 (call @ir.Module.EmitConstInt m bid @ir.TyU64 0))
+              (let one u32 (call @ir.Module.EmitConstInt m bid @ir.TyU64 1))
+              (call @highmir.lwEmitStore m bid @ir.TyU64 sp z0 0)
+              (call @highmir.lwEmitStore m bid @ir.TyRawPtr sp jb 16)
+              (call @highmir.lwEmitStore m bid @ir.TyU64 sp one 40)
+              (store (addr abortBlks [(convert.wrap ci)]) bAb)))
+          (next (add.wrap ci 1)))
+        ; Lower handle body with YieldMerge -> bAfterBody
+        (let savedYS u32 (load (addr st .YieldSlot)))
+        (let savedYM u32 (load (addr st .YieldMerge)))
+        (let savedYT u32 (load (addr st .YieldTy)))
+        (store (addr st .YieldSlot) resSlot)
+        (store (addr st .YieldMerge) bAfterBody)
+        (store (addr st .YieldTy) ldstTy)
+        (let bTerm bool (call @highmir.lwRegion st g m (load (addr nd .Then)) (add.wrap depth 1)))
+        (if (not bTerm) (do (call @highmir.lwEmitBr m (load (addr st .CurBlock)) bAfterBody)))
+        ; Normal exit: restore all saved slots and jump to bMerge
+        (loop [[ci u32 0]]
+          (if (>= ci cCnt) (do (break)))
+          (call @highmir.lwCopyBytes m bAfterBody (load (addr slotPtrs [(convert.wrap ci)])) (load (addr savedSlots [(convert.wrap ci)])) 64)
+          (next (add.wrap ci 1)))
+        (call @highmir.lwEmitBr m bAfterBody bMerge)
+        ; Abort blocks: load op args from slot+24+k*8, restore all saved slots, run abort handler -> bMerge
+        (store (addr st .YieldSlot) resSlot)
+        (store (addr st .YieldMerge) bMerge)
+        (store (addr st .YieldTy) ldstTy)
+        (loop [[ci u32 0]]
+          (if (>= ci cCnt) (do (break)))
+          (let bAb u32 (load (addr abortBlks [(convert.wrap ci)])))
+          (if (!= bAb 0) (do
+            (let cid u32 (add.wrap cStart ci))
+            (let cl (ptr @highmir.HandlerClause) (addr g .HandlerClauses [cid]))
+            (let sp u32 (load (addr slotPtrs [(convert.wrap ci)])))
+            (let hpStart u32 (load (addr cl .ParamStart)))
+            (let hpCnt u32 (load (addr cl .ParamCount)))
+            (loop [[pi u32 0]]
+              (if (>= pi hpCnt) (do (break)))
+              (let pv u32 (load (addr g .Args [(add.wrap hpStart pi)])))
+              (let pLow u32 (call @highmir.lwType g (call @highmir.Graph.TypeOf g pv)))
+              (let lv u32 (call @highmir.lwEmitLoad m bAb pLow sp (add.wrap 24 (mul.wrap pi 8))))
+              (store (addr st .ValMap [pv]) lv)
+              (next (add.wrap pi 1)))
+            (loop [[rj u32 0]]
+              (if (>= rj cCnt) (do (break)))
+              (call @highmir.lwCopyBytes m bAb (load (addr slotPtrs [(convert.wrap rj)])) (load (addr savedSlots [(convert.wrap rj)])) 64)
+              (next (add.wrap rj 1)))
+            (store (addr st .CurBlock) bAb)
+            (let aTerm bool (call @highmir.lwRegion st g m (load (addr cl .Body)) (add.wrap depth 1)))
+            (if (not aTerm) (do (call @highmir.lwEmitBr m (load (addr st .CurBlock)) bMerge)))))
+          (next (add.wrap ci 1)))
+        (store (addr st .YieldSlot) savedYS)
+        (store (addr st .YieldMerge) savedYM)
+        (store (addr st .YieldTy) savedYT)
+        (store (addr st .CurBlock) bMerge)
+        (if (!= dst 0) (do
+          (let lv u32 (call @highmir.lwEmitLoad m bMerge ldstTy resSlot 0))
+          (store (addr st .ValMap [dst]) lv)))
+        (next (load (addr nd .Next)))))
+
       ; --- Direct Call ---
       (if (= op @highmir.NCall) (do
         (let callee u32 (load (addr nd .Callee)))
@@ -802,6 +1044,29 @@
     (store (addr st .FuncMap [f]) fid)
     (next (add.wrap f 1)))
 
+  ; Pass 1b: declare lifted Low-MIR functions for tail-resumptive handler clauses
+  (let hcCnt u32 (load (addr g .HandlerClauseCount)))
+  (loop [[ci u32 0]]
+    (if (>= ci hcCnt) (do (break)))
+    (let cl (ptr @highmir.HandlerClause) (addr g .HandlerClauses [ci]))
+    (if (load (addr cl .HasResume)) (do
+      (let oid u32 (load (addr cl .OpId)))
+      (let opRec (ptr @highmir.EffectOp) (addr g .EffectOps [oid]))
+      (let opPStart u32 (load (addr opRec .ParamStart)))
+      (let opPCnt u32 (load (addr opRec .ParamCount)))
+      (let np usize (add.wrap 1 (convert.wrap opPCnt)))
+      (let ptys (slice u32) (new_slice np np))
+      (store (addr ptys [0]) @ir.TyRawPtr)
+      (loop [[i u32 0]]
+        (if (>= i opPCnt) (do (break)))
+        (let pty u32 (load (addr g .Args [(add.wrap opPStart i)])))
+        (store (addr ptys [(add.wrap 1 (convert.wrap i))]) (call @highmir.lwType g pty))
+        (next (add.wrap i 1)))
+      (let rLow u32 (call @highmir.lwType g (load (addr opRec .Result))))
+      (let hfid u32 (call @ir.Module.AddFunc m (text "__eff_h") ptys rLow))
+      (store (addr st .HandlerFuncMap [ci]) hfid)))
+    (next (add.wrap ci 1)))
+
   ; Pass 2: lower each function body
   (loop [[f u32 0]]
     (if (>= f fcnt) (do (break)))
@@ -823,5 +1088,37 @@
       (let rv @ir.Inst (make @ir.OpReturn 0 0 0 0 0 0 0 0 0))
       (let _ u32 (call @ir.Module.Emit m (load (addr st .CurBlock)) rv))))
     (next (add.wrap f 1)))
+
+  ; Pass 3: lower lifted tail-resumptive handler function bodies (contiguous blocks!)
+  (loop [[ci u32 0]]
+    (if (>= ci hcCnt) (do (break)))
+    (let cl (ptr @highmir.HandlerClause) (addr g .HandlerClauses [ci]))
+    (if (load (addr cl .HasResume)) (do
+      (let hfid u32 (load (addr st .HandlerFuncMap [ci])))
+      (let hb0 u32 (call @ir.Module.AddBlock m hfid @ir.HintNone))
+      (let envP u32 (call @ir.Module.FuncParamVal m hfid 0))
+      (let capStart u32 (load (addr st .HandlerCapStart [ci])))
+      (let capCnt u32 (load (addr st .HandlerCapCount [ci])))
+      (loop [[k u32 0]]
+        (if (>= k capCnt) (do (break)))
+        (let capV u32 (load (addr st .HandlerCaps [(add.wrap capStart k)])))
+        (let cLow u32 (call @highmir.lwType g (call @highmir.Graph.TypeOf g capV)))
+        (let lv u32 (call @highmir.lwEmitLoad m hb0 cLow envP (mul.wrap k 8)))
+        (store (addr st .ValMap [capV]) lv)
+        (next (add.wrap k 1)))
+      (let hpStart u32 (load (addr cl .ParamStart)))
+      (let hpCnt u32 (load (addr cl .ParamCount)))
+      (loop [[pi u32 0]]
+        (if (>= pi hpCnt) (do (break)))
+        (let pv u32 (load (addr g .Args [(add.wrap hpStart pi)])))
+        (store (addr st .ValMap [pv]) (call @ir.Module.FuncParamVal m hfid (add.wrap 1 pi)))
+        (next (add.wrap pi 1)))
+      (store (addr st .CurFunc) hfid)
+      (store (addr st .CurBlock) hb0)
+      (let ended bool (call @highmir.lwRegion st g m (load (addr cl .Body)) 0))
+      (if (not ended) (do
+        (let rv @ir.Inst (make @ir.OpReturn 0 0 0 0 0 0 0 0 0))
+        (let _ u32 (call @ir.Module.Emit m (load (addr st .CurBlock)) rv))))))
+    (next (add.wrap ci 1)))
 
   (ret (load (addr st .OK))))

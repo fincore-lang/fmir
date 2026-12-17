@@ -55,6 +55,9 @@
   (store (addr g .StaticCount) 0)
   (store (addr g .ConstN) 0)
   (store (addr g .TextLen) 0)
+  (store (addr g .EffectCount) 0)
+  (store (addr g .EffectOpCount) 0)
+  (store (addr g .HandlerClauseCount) 0)
   (store (addr g .Full) false)
   (ret))
 
