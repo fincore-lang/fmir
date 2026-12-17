@@ -1,0 +1,210 @@
+package highmir
+
+// The printer writes a value with one use inside the operation that uses it, when Printer.Nest is
+// set. The parser makes such a nested value again in the same place: in the region of the use and
+// just before it, the operands from left to right and each one after its own operands.
+
+const maxFoldStack usize = 65536
+
+// maxFoldHeight bounds the nesting of a printed expression; the parser takes up to 64.
+const maxFoldHeight u8 = 32
+
+// binaryOp: an operation with operands A and B, where B can be a number.
+func binaryOp(n const *Node) bool {
+	op := n.Op
+	if op >= NAdd && op <= NMul { return n.Mode != ModeNone }
+	return (op >= NUlt && op <= NOr) || (op >= NSlt && op <= NShr && op != NBnot) || (op >= NFAdd && op <= NFLe) || op == NRem
+}
+
+func unaryOp(op u8) bool { return op == NNot || op == NFConv || op == NBits || op == NRefine || op == NBnot || op == NConv }
+
+func firstPtr(g const *Graph, elem u32) u32 {
+	elem = g.Erase(elem)
+	for i := TPtrU8; i < g.TypeCount; i++ { if g.Types[i].Kind == TKPtr && g.Types[i].Elem == elem { return i } }
+	return TNone
+}
+
+// nestable: the parser makes the value of `n` inside another operation with the same type.
+func nestable(g const *Graph, n const *Node) bool {
+	ty := g.TypeOf(n.Dst)
+	op := n.Op
+	if op == NConst { return IsInt(ty) || ty == TBool }
+	if op == NLoad { return g.isPtr(g.TypeOf(n.A)) && ty == g.Unfold(g.Types[g.TypeOf(n.A)].Elem) }
+	if op == NField { return ty == g.PartType(g.TypeOf(n.A), n.Imm) }
+	if op == NAddr { return ty == firstPtr(g, g.partAddressed(n)) }
+	if op == NNot { return ty == TBool }
+	if op == NBnot { return ty == g.Erase(g.TypeOf(n.A)) }
+	if binaryOp(n) {
+		if boolResult(op) { return ty == TBool }
+		return ty == g.Erase(g.TypeOf(n.A))
+	}
+	return false
+}
+
+// Places of a number: none, the operand B of a binary operation, a step of a path.
+const (
+	litNone u8 = 0
+	litB    u8 = 1
+	litStep u8 = 2
+)
+
+// operands lists the operands of `n` in the order of the text. 0 for an operation that keeps
+// its operands as numbered values.
+func operands(g const *Graph, n const *Node, vs []u32, lit []u8) u32 {
+	op := n.Op
+	var k u32 = 0
+	if op == NIf || op == NField || unaryOp(op) || op == NRet || op == NYield || op == NBreak {
+		if n.A == 0 { return 0 }
+		vs[0] = n.A
+		lit[0] = litNone
+		return 1
+	}
+	if binaryOp(n) {
+		vs[0] = n.A
+		lit[0] = litNone
+		vs[1] = n.B
+		lit[1] = litB
+		return 2
+	}
+	if op == NWith || op == NRead || op == NElem || op == NWrite || op == NWithElem {
+		vs[0] = n.A
+		vs[1] = n.B
+		lit[0] = litNone
+		lit[1] = litNone
+		if op == NWith || op == NRead || op == NElem { return 2 }
+		vs[2] = n.C
+		lit[2] = litNone
+		return 3
+	}
+	listed := op == NCall || op == NNext || op == NMake || op == NCallInd
+	if isMemory(op) {
+		if op == NText || op == NNil || op == NNew { return 0 }
+		listed = op == NVarAddr || op == NConcat || op == NSlice || op == NAddr
+		if op != NVarAddr && op != NConcat {
+			vs[0] = n.A
+			lit[0] = litNone
+			k = 1
+		}
+		if !listed {
+			if n.B != 0 {
+				vs[1] = n.B
+				lit[1] = litNone
+				k = 2
+			}
+			return k
+		}
+	} else if op == NCallInd {
+		vs[0] = n.A
+		lit[0] = litNone
+		k = 1
+	}
+	if !listed || usize(k+n.ArgCount) > len(vs) { return 0 }
+	for i := u32(0); i < n.ArgCount; i++ {
+		vs[k] = g.Args[n.ArgStart+i]
+		lit[k] = litNone
+		if op == NAddr || op == NVarAddr { lit[k] = litStep }
+		k++
+	}
+	return k
+}
+
+func (p *Printer) use(v u32) { if usize(v) < MaxValues && p.uses[v] < 2 { p.uses[v]++ } }
+
+// countUses counts the uses of every value, up to 2. A value in a type counts as 2.
+func (p *Printer) countUses(g const *Graph) {
+	for v := u32(0); v < g.ValueCount; v++ {
+		p.uses[v] = 0
+		p.fold[v] = false
+	}
+	for id := u32(1); id < g.NodeCount; id++ {
+		n := g.Nodes[id]
+		p.use(n.A)
+		p.use(n.B)
+		p.use(n.C)
+		p.use(n.Token)
+		cnt := n.ArgCount
+		if n.Op == NLoop { cnt = 2 * n.ArgCount } else if n.Op == NCase && cnt < 2 { cnt = 2 }
+		for k := u32(0); k < cnt && n.ArgStart+k < g.ArgCount; k++ { p.use(g.Args[n.ArgStart+k]) }
+	}
+	for i := u32(1); i < g.PredCount; i++ {
+		if g.Preds[i].Op == PValue && usize(g.Preds[i].A) < MaxValues { p.uses[g.Preds[i].A] = 2 }
+	}
+	for t := u32(0); t < g.TypeCount; t++ {
+		if isToken(g.Types[t].Kind) && usize(g.Types[t].Pred) < MaxValues { p.uses[g.Types[t].Pred] = 2 }
+	}
+}
+
+// foldRegion marks the values that the printer writes inside their use. `p.stack[base:]` holds
+// the values just before the current node that can still go inside it.
+func (p *Printer) foldRegion(g const *Graph, r u32, base u32, depth u32) decreases(depth) {
+	if depth == 0 || r >= g.RegionCount { return }
+	top := base
+	var vs [64]u32
+	var lit [64]u8
+	id := g.Regions[r].First
+	for step := u32(0); step < g.NodeCount && id != 0; step++ {
+		n := g.Nodes[id]
+		k := operands(g, &n, vs[:], lit[:])
+		var h u8 = 0
+		for i := k; i > 0 && top > base; i-- {
+			v := vs[i-1]
+			if v != p.stack[top-1] { continue }
+			d := g.Nodes[g.Values[v].Def]
+			if d.Op == NConst {
+				ty := g.TypeOf(v)
+				if lit[i-1] == litB && ty != g.Erase(g.TypeOf(n.A)) { continue }
+				if lit[i-1] == litStep && ty != TUsize { continue }
+				if lit[i-1] == litNone { continue }
+			}
+			p.fold[v] = true
+			top--
+			if p.heights[top] > h { h = p.heights[top] }
+		}
+		if n.Op == NIf {
+			p.foldRegion(g, n.Then, top, depth-1)
+			p.foldRegion(g, n.Else, top, depth-1)
+		} else if n.Op == NLoop || hasBody(n.Op) {
+			p.foldRegion(g, n.Then, top, depth-1)
+			if n.Op == NCase { p.foldRegion(g, n.Else, top, depth-1) }
+		}
+		if n.Dst != 0 && p.uses[n.Dst] == 1 && usize(top) < maxFoldStack && h < maxFoldHeight && nestable(g, &n) {
+			p.stack[top] = n.Dst
+			p.heights[top] = h + 1
+			top++
+		} else {
+			top = base
+		}
+		id = n.Next
+	}
+}
+
+// expr writes a value that the printer folds: a number or (operation operands).
+func (p *Printer) expr(g const *Graph, out []byte, v u32, depth u32) decreases(depth) {
+	n := g.Nodes[g.Values[v].Def]
+	ty := g.TypeOf(v)
+	if n.Op == NConst {
+		if ty == TBool {
+			if n.Imm != 0 { p.str(out, "true") } else { p.str(out, "false") }
+		} else { p.number(out, ty, n.Const()) }
+		return
+	}
+	p.str(out, "(")
+	p.str(out, OpName(n.Op))
+	if n.Mode == ModeWrap { p.str(out, ".wrap") } else if n.Mode == ModeTrap { p.str(out, ".trap") }
+	p.str(out, " ")
+	p.valAt(g, out, n.A, depth)
+	if n.Op == NField {
+		p.str(out, ", ")
+		p.num(out, n.Imm)
+	} else if n.Op == NAddr {
+		for k := u32(0); k < n.ArgCount; k++ {
+			p.str(out, "[")
+			p.valAt(g, out, g.Args[n.ArgStart+k], depth)
+			p.str(out, "]")
+		}
+	} else if binaryOp(&n) {
+		p.str(out, ", ")
+		p.valAt(g, out, n.B, depth)
+	}
+	p.str(out, ")")
+}

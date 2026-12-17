@@ -662,25 +662,29 @@ func (p *Printer) quoted(out []byte, s const []byte) {
 	p.pos++
 }
 
-func (p *Printer) steps(g const *Graph, out []byte, n const *Node) { for k := u32(0); k < n.ArgCount; k++ { p.str(out, "["); p.val(out, g.Args[n.ArgStart+k]); p.str(out, "]") } }
+func (p *Printer) steps(g const *Graph, out []byte, n const *Node) { for k := u32(0); k < n.ArgCount; k++ { p.str(out, "["); p.val(g, out, g.Args[n.ArgStart+k]); p.str(out, "]") } }
 
 func (p *Printer) memory(g const *Graph, out []byte, n const *Node) {
 	op := n.Op
 	if op == NText { p.str(out, " "); p.quoted(out, g.TextOf(n)); return }
 	if op == NVarAddr { p.str(out, " @"); p.name(out, g.StaticName(n.Imm)); p.steps(g, out, n); return }
 	if op == NConcat { p.str(out, " ("); p.list(g, out, n.ArgStart, n.ArgCount); p.str(out, ")"); return }
-	if n.A != 0 { p.str(out, " "); p.val(out, n.A) }
+	if n.A != 0 { p.str(out, " "); p.val(g, out, n.A) }
 	if op == NAddr { p.steps(g, out, n); return }
 	if op == NSlice { p.str(out, "["); p.list(g, out, n.ArgStart, n.ArgCount); p.str(out, "]"); return }
-	if n.B != 0 { p.str(out, ", "); p.val(out, n.B) }
+	if n.B != 0 { p.str(out, ", "); p.val(g, out, n.B) }
 }
 
 // steps parses [%a][%b]...
-func (p *Parser) steps(g *Graph, t const []byte, n *Node) bool {
+func (p *Parser) steps(g *Graph, t const []byte, n *Node) bool { return p.stepsAt(g, t, n, 64) }
+
+func (p *Parser) stepsAt(g *Graph, t const []byte, n *Node, depth u32) bool decreases(depth) {
 	var path [maxSteps_]u32
 	for p.isPunct('[') && n.ArgCount < maxSteps_ {
 		p.next(t)
-		x, ok := p.value(t)
+		var x u32 = 0
+		ok := true
+		if p.tok.kind == tkNum { x, ok = p.literal(g, t, TUsize) } else { x, ok = p.valueAt(g, t, depth) }
 		if !ok || !p.want(t, ']', "expected ] after a step") { return false }
 		path[n.ArgCount] = x
 		n.ArgCount++
@@ -710,7 +714,7 @@ func (p *Parser) memory(g *Graph, t const []byte, r u32, op u8, ty u32) bool {
 		close := byte(')')
 		open := byte('(')
 		if op == NSlice {
-			x, ok := p.value(t)
+			x, ok := p.value(g, t)
 			if !ok { return false }
 			n.A = x
 			close = ']'
@@ -718,17 +722,17 @@ func (p *Parser) memory(g *Graph, t const []byte, r u32, op u8, ty u32) bool {
 		}
 		if !p.want(t, open, "expected a list of values") { return false }
 		var vs [64]u32
-		k, ok := p.values(t, vs[:], close)
+		k, ok := p.values(g, t, vs[:], close)
 		if !ok { return false }
 		n.ArgStart = g.withArgs(vs[:k])
 		n.ArgCount = u32(k)
 	} else if op != NNil && op != NNew {
-		x, ok := p.value(t)
+		x, ok := p.value(g, t)
 		if !ok { return false }
 		n.A = x
 		if op == NAddr { if !p.steps(g, t, &n) { return false } } else if op == NNewSlice || op == NStore || op == NCopy || op == NPtrAdd || op == NRawSlice || op == NRawStr {
 			if !p.want(t, ',', "expected , before the second value") { return false }
-			y, okY := p.value(t)
+			y, okY := p.value(g, t)
 			if !okY { return false }
 			n.B = y
 		}

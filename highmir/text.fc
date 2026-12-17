@@ -160,24 +160,24 @@ type Numbering struct {
 	next u32
 }
 
-func (nb *Numbering) region(g const *Graph, r u32, depth u32) decreases(depth) {
+func (nb *Numbering) region(g const *Graph, r u32, depth u32, skip const []bool) decreases(depth) {
 	if depth == 0 || r >= g.RegionCount { return }
 	id := g.Regions[r].First
 	for step := u32(0); step < g.NodeCount && id != 0; step++ {
 		n := g.Nodes[id]
-		if n.Dst != 0 { nb.Num[n.Dst] = nb.next; nb.next++ }
+		if n.Dst != 0 && (usize(n.Dst) >= len(skip) || !skip[n.Dst]) { nb.Num[n.Dst] = nb.next; nb.next++ }
 		if n.Op == NIf {
-			nb.region(g, n.Then, depth-1)
-			nb.region(g, n.Else, depth-1)
+			nb.region(g, n.Then, depth-1, skip)
+			nb.region(g, n.Else, depth-1, skip)
 		} else if n.Op == NLoop {
 			for k := u32(0); k < n.ArgCount; k++ { nb.Num[g.Args[n.ArgStart+n.ArgCount+k]] = nb.next; nb.next++ }
-			nb.region(g, n.Then, depth-1)
+			nb.region(g, n.Then, depth-1, skip)
 		} else if hasBody(n.Op) {
 			if n.Token != 0 { nb.Num[n.Token] = nb.next; nb.next++ }
-			nb.region(g, n.Then, depth-1)
+			nb.region(g, n.Then, depth-1, skip)
 			if n.Op == NCase {
 				for k := u32(0); k < 2; k++ { nb.Num[g.Args[n.ArgStart+k]] = nb.next; nb.next++ }
-				nb.region(g, n.Else, depth-1)
+				nb.region(g, n.Else, depth-1, skip)
 			}
 		}
 		id = n.Next
@@ -185,9 +185,15 @@ func (nb *Numbering) region(g const *Graph, r u32, depth u32) decreases(depth) {
 }
 
 func (nb *Numbering) function(g const *Graph, f u32) {
+	var none [1]bool
+	nb.skipping(g, f, none[:0])
+}
+
+// skipping numbers the values of `f` without those in `skip`.
+func (nb *Numbering) skipping(g const *Graph, f u32, skip const []bool) {
 	nb.next = g.Funcs[f].ParamCount
 	for k := u32(0); k < g.Funcs[f].ParamCount; k++ { nb.Num[g.Param(f, k)] = k }
-	nb.region(g, g.Funcs[f].Body, MaxDepth)
+	nb.region(g, g.Funcs[f].Body, MaxDepth, skip)
 }
 
 // RuleVars renumbers the variables of one rule by their first use.
@@ -203,9 +209,14 @@ func (rv *RuleVars) of(v u32) u32 {
 }
 
 type Printer struct {
-	nb   Numbering
-	pos  usize
-	full bool
+	Nest  bool // write a value with one use inside the operation that uses it (fold.fc)
+	nb    Numbering
+	pos   usize
+	full  bool
+	uses  [MaxValues]u8
+	fold  [MaxValues]bool
+	stack [maxFoldStack]u32
+	heights [maxFoldStack]u8
 }
 
 func (p *Printer) str(out []byte, s string) {
@@ -225,7 +236,14 @@ func (p *Printer) number(out []byte, ty u32, v u64) {
 	ir.BufAppendU64(out, &p.pos, v)
 }
 
-func (p *Printer) val(out []byte, v u32) {
+func (p *Printer) val(g const *Graph, out []byte, v u32) { p.valAt(g, out, v, MaxDepth) }
+
+func (p *Printer) valAt(g const *Graph, out []byte, v u32, depth u32) decreases(depth) {
+	if p.Nest && usize(v) < MaxValues && p.fold[v] {
+		if depth == 0 { p.full = true; return }
+		p.expr(g, out, v, depth-1)
+		return
+	}
 	p.str(out, "%")
 	p.num(out, p.nb.Num[v])
 }
@@ -234,7 +252,7 @@ func (p *Printer) pred(g const *Graph, out []byte, id u32, depth u32) decreases(
 	if depth == 0 || id == 0 || id >= g.PredCount { p.full = true; return }
 	n := g.Preds[id]
 	if n.Op == PSelf { p.str(out, "self"); return }
-	if n.Op == PValue { p.val(out, n.A); return }
+	if n.Op == PValue { p.val(g, out, n.A); return }
 	if isNumber(n.Op) { if n.Op == PNeg { p.number(out, TI64, n.Number()) } else { p.number(out, TU64, n.Number()) }; return }
 	if n.Op == PBool {
 		if n.A != 0 { p.str(out, "true") } else { p.str(out, "false") }
@@ -253,7 +271,7 @@ func (p *Printer) pred(g const *Graph, out []byte, id u32, depth u32) decreases(
 func (p *Printer) list(g const *Graph, out []byte, start u32, n u32) {
 	for k := u32(0); k < n; k++ {
 		if k > 0 { p.str(out, ", ") }
-		p.val(out, g.Args[start+k])
+		p.val(g, out, g.Args[start+k])
 	}
 }
 
@@ -342,7 +360,7 @@ func (p *Printer) ty(g const *Graph, out []byte, t u32) {
 	if isToken(k) {
 		p.str(out, tokenTypeName(k, g.Types[t].Len))
 		p.str(out, "(")
-		p.val(out, g.Types[t].Pred)
+		p.val(g, out, g.Types[t].Pred)
 		if k == TKSusp && !g.Types[t].plainTasks() { p.str(out, ", "); p.base(out, g.Types[t].Elem); p.str(out, " -> "); p.base(out, g.Types[t].Len) }
 		p.str(out, ")")
 		return
@@ -393,26 +411,26 @@ func (p *Printer) task(g const *Graph, out []byte, n const *Node, level u32, dep
 		p.str(out, " ")
 		p.num(out, n.Imm)
 		p.str(out, ", ")
-		p.val(out, n.A)
+		p.val(g, out, n.A)
 		return
 	}
 	if op == NRegion {
 		p.str(out, " ")
-		p.val(out, n.Token)
+		p.val(g, out, n.Token)
 	} else {
 		p.str(out, " ")
-		p.val(out, n.A)
+		p.val(g, out, n.A)
 	}
 	if op == NPrompt || op == NRegionBuf || op == NQueue { p.str(out, " x "); p.num(out, n.Imm) }
 	if op == NStart || op == NDefer {
 		p.str(out, ", @")
 		if p.pos+len(g.Name(n.Callee)) <= len(out) { ir.BufAppendBytes(out, &p.pos, g.Name(n.Callee)) } else { p.full = true }
 		p.str(out, "(")
-		if op == NDefer { p.val(out, n.B) } else { p.list(g, out, n.ArgStart, n.ArgCount) }
+		if op == NDefer { p.val(g, out, n.B) } else { p.list(g, out, n.ArgStart, n.ArgCount) }
 		p.str(out, ")")
 	} else {
-		if n.B != 0 { p.str(out, ", "); p.val(out, n.B) }
-		if n.C != 0 { p.str(out, ", "); p.val(out, n.C) }
+		if n.B != 0 { p.str(out, ", "); p.val(g, out, n.B) }
+		if n.C != 0 { p.str(out, ", "); p.val(g, out, n.C) }
 	}
 	if !hasBody(op) { return }
 	if op == NPrompt {
@@ -426,8 +444,8 @@ func (p *Printer) task(g const *Graph, out []byte, n const *Node, level u32, dep
 			p.str(out, ")")
 		}
 	}
-	if op == NPrompt { p.str(out, " as "); p.val(out, n.Token) }
-	if op == NCase { p.str(out, " done "); p.val(out, n.Token) }
+	if op == NPrompt { p.str(out, " as "); p.val(g, out, n.Token) }
+	if op == NCase { p.str(out, " done "); p.val(g, out, n.Token) }
 	p.str(out, " {\n")
 	p.region(g, out, n.Then, level+1, depth-1)
 	p.indent(out, level)
@@ -452,9 +470,13 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 	for at := u32(0); at < g.NodeCount && id != 0 && !p.full; at++ {
 		n := g.Nodes[id]
 		op := n.Op
+		if p.Nest && n.Dst != 0 && usize(n.Dst) < MaxValues && p.fold[n.Dst] {
+			id = n.Next
+			continue
+		}
 		p.indent(out, level)
 		if n.Dst != 0 {
-			p.val(out, n.Dst)
+			p.val(g, out, n.Dst)
 			p.str(out, ": ")
 			p.ty(g, out, g.TypeOf(n.Dst))
 			p.str(out, " = ")
@@ -476,17 +498,17 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			p.str(out, ")")
 		} else if op == NField || op == NWith {
 			p.str(out, " ")
-			p.val(out, n.A)
+			p.val(g, out, n.A)
 			p.str(out, ", ")
 			p.num(out, n.Imm)
-			if op == NWith { p.str(out, ", "); p.val(out, n.B) }
+			if op == NWith { p.str(out, ", "); p.val(g, out, n.B) }
 		} else if op == NRead || op == NWrite || op == NElem || op == NWithElem {
 			p.str(out, " ")
-			p.val(out, n.A)
+			p.val(g, out, n.A)
 			p.str(out, "[")
-			p.val(out, n.B)
+			p.val(g, out, n.B)
 			p.str(out, "]")
-			if op == NWrite || op == NWithElem { p.str(out, ", "); p.val(out, n.C) }
+			if op == NWrite || op == NWithElem { p.str(out, ", "); p.val(g, out, n.C) }
 		} else if isMemory(op) {
 			p.memory(g, out, &n)
 		} else if op == NNext {
@@ -494,7 +516,7 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			p.list(g, out, n.ArgStart, n.ArgCount)
 		} else if op == NCallInd {
 			p.str(out, " ")
-			p.val(out, n.A)
+			p.val(g, out, n.A)
 			p.str(out, "(")
 			p.list(g, out, n.ArgStart, n.ArgCount)
 			p.str(out, ")")
@@ -503,11 +525,11 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			for k := u32(0); k < n.ArgCount; k++ {
 				if k > 0 { p.str(out, ", ") }
 				v := g.Args[n.ArgStart+n.ArgCount+k]
-				p.val(out, v)
+				p.val(g, out, v)
 				p.str(out, ": ")
 				p.ty(g, out, g.TypeOf(v))
 				p.str(out, " = ")
-				p.val(out, g.Args[n.ArgStart+k])
+				p.val(g, out, g.Args[n.ArgStart+k])
 			}
 			p.str(out, ") {\n")
 			p.region(g, out, n.Then, level+1, depth-1)
@@ -525,7 +547,7 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			}
 		} else if op == NIf {
 			p.str(out, " ")
-			p.val(out, n.A)
+			p.val(g, out, n.A)
 			p.str(out, " {\n")
 			p.region(g, out, n.Then, level+1, depth-1)
 			p.indent(out, level)
@@ -537,8 +559,8 @@ func (p *Printer) region(g const *Graph, out []byte, r u32, level u32, depth u32
 			p.task(g, out, &n, level, depth-1)
 		} else {
 			if n.Mode == ModeWrap { p.str(out, ".wrap") } else if n.Mode == ModeTrap { p.str(out, ".trap") }
-			if n.A != 0 { p.str(out, " "); p.val(out, n.A) }
-			if n.B != 0 { p.str(out, ", "); p.val(out, n.B) }
+			if n.A != 0 { p.str(out, " "); p.val(g, out, n.A) }
+			if n.B != 0 { p.str(out, ", "); p.val(g, out, n.B) }
 		}
 		p.str(out, "\n")
 		id = n.Next
@@ -574,6 +596,7 @@ func nameLess(a const []byte, b const []byte) bool {
 func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	p.pos = 0
 	p.full = false
+	if p.Nest { p.countUses(g) }
 	p.typeNames(g, out)
 	for v := u32(0); v < g.StaticCount; v++ {
 		if g.Statics[v].Const { p.str(out, "const @") } else { p.str(out, "var @") }
@@ -585,14 +608,17 @@ func Print(g const *Graph, p *Printer, out []byte) (usize, bool) {
 	}
 	if g.StaticCount > 0 && g.FuncCount > 0 { p.str(out, "\n") }
 	for f := u32(0); f < g.FuncCount && !p.full; f++ {
-		p.nb.function(g, f)
+		if p.Nest {
+			p.foldRegion(g, g.Funcs[f].Body, 0, MaxDepth)
+			p.nb.skipping(g, f, p.fold[:])
+		} else { p.nb.function(g, f) }
 		if f > 0 { p.str(out, "\n") }
 		if g.Funcs[f].Extern { p.str(out, "extern @") } else { p.str(out, "func @") }
 		if p.pos+len(g.Name(f)) <= len(out) { ir.BufAppendBytes(out, &p.pos, g.Name(f)) } else { p.full = true }
 		p.str(out, "(")
 		for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
 			if k > 0 { p.str(out, ", ") }
-			p.val(out, g.Param(f, k))
+			p.val(g, out, g.Param(f, k))
 			p.str(out, ": ")
 			p.ty(g, out, g.TypeOf(g.Param(f, k)))
 		}

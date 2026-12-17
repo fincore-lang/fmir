@@ -16,7 +16,7 @@ const (
 	tkBad   u8 = 6
 	tkText  u8 = 7 // "...": the range is inside the quotes
 
-	MaxLocals usize = 4096
+	MaxLocals usize = 65536
 )
 
 type token struct {
@@ -40,6 +40,7 @@ type Parser struct {
 	fn     u32
 	locals [MaxLocals]u32 // ValueID of %N in the current function
 	count  u32
+	cur    u32 // the region of the operation: a nested expression goes there
 
 	// Calls keep the place of the callee name until all functions are known.
 	callNode [4096]u32
@@ -139,7 +140,14 @@ func (p *Parser) want(t const []byte, ch byte, why string) bool {
 	return true
 }
 
-func (p *Parser) value(t const []byte) (u32, bool) {
+func (p *Parser) value(g *Graph, t const []byte) (u32, bool) { return p.valueAt(g, t, 64) }
+
+// valueAt is a value, or a nested expression up to `depth` levels deep.
+func (p *Parser) valueAt(g *Graph, t const []byte, depth u32) (u32, bool) decreases(depth) {
+	if p.isPunct('(') {
+		if depth == 0 { return 0, p.fail("expressions are nested too deep") }
+		return p.nested(g, t, depth-1)
+	}
 	if p.tok.kind != tkVal { return 0, p.fail("expected a value, for example %0") }
 	if p.tok.num >= p.count { return 0, p.fail("value is not defined above") }
 	v := p.locals[p.tok.num]
@@ -158,7 +166,7 @@ func (p *Parser) bind(v u32) bool {
 func (p *Parser) pred(g *Graph, t const []byte, depth u32) (u32, bool) decreases(depth) {
 	if depth == 0 { return 0, p.fail("predicate is nested too deep") }
 	if p.tok.kind == tkVal {
-		v, ok := p.value(t)
+		v, ok := p.value(g, t)
 		if !ok { return 0, false }
 		return g.Pred(PValue, v, 0), true
 	}
@@ -308,7 +316,7 @@ func (p *Parser) ty(g *Graph, t const []byte) (u32, bool) {
 			if (flag == 1 && k != TKBuf) || !p.isWord(t, tokenTypeName(k, flag)) { continue }
 			p.next(t)
 			if !p.want(t, '(', "expected ( before the region or the prompt") { return 0, false }
-			v, ok := p.value(t)
+			v, ok := p.value(g, t)
 			if !ok { return 0, false }
 			how := g.Of(k, v, flag)
 			if k == TKSusp && p.isPunct(',') {
@@ -353,12 +361,12 @@ func (p *Parser) number(t const []byte) (u32, bool) {
 }
 
 // values parses `%a, %b, ...` up to `end` (')' or 0 for the end of a `next`).
-func (p *Parser) values(t const []byte, out []u32, end byte) (usize, bool) {
+func (p *Parser) values(g *Graph, t const []byte, out []u32, end byte) (usize, bool) {
 	n := usize(0)
 	for at := usize(0); at <= len(t); at++ {
 		if end != 0 && n == 0 && p.isPunct(end) { break }
-		if end == 0 && n == 0 && p.tok.kind != tkVal { return 0, true }
-		v, ok := p.value(t)
+		if end == 0 && n == 0 && p.tok.kind != tkVal && !p.isPunct('(') { return 0, true }
+		v, ok := p.value(g, t)
 		if !ok { return 0, false }
 		if n >= len(out) { return 0, p.fail("more than 64 values") }
 		out[n] = v
@@ -400,7 +408,7 @@ func (p *Parser) datalog(g *Graph, t const []byte, r u32, ty u32) bool {
 	p.next(t)
 	if !p.want(t, '(', "expected ( before the input relations") { return false }
 	var in [64]u32
-	n, ok := p.values(t, in[:32], ')')
+	n, ok := p.values(g, t, in[:32], ')')
 	if !ok { return false }
 	if !p.isWord(t, "derive") { return p.fail("expected derive") }
 	p.next(t)
@@ -457,7 +465,7 @@ func (p *Parser) loop(g *Graph, t const []byte, r u32, ty u32, depth u32) bool d
 		if !p.want(t, ':', "expected : after the carried value") { return false }
 		vt, ok := p.ty(g, t)
 		if !ok || !p.want(t, '=', "expected = before the first value") { return false }
-		x, okX := p.value(t)
+		x, okX := p.value(g, t)
 		if !okX { return false }
 		if n >= 64 { return p.fail("more than 64 carried values") }
 		inits[n] = x
@@ -497,14 +505,14 @@ func (p *Parser) task(g *Graph, t const []byte, r u32, op u8, ty u32, depth u32)
 		p.next(t)
 		k, ok := p.number(t)
 		if !ok || !p.want(t, ',', "expected , before the argument") { return false }
-		a, okA := p.value(t)
+		a, okA := p.value(g, t)
 		if !okA { return false }
 		n.Imm = k
 		n.A = a
 		return p.bind(g.value(g.add(r, n, ty)))
 	}
 	if op != NRegion {
-		a, ok := p.value(t)
+		a, ok := p.value(g, t)
 		if !ok { return false }
 		n.A = a
 	}
@@ -568,7 +576,7 @@ func (p *Parser) task(g *Graph, t const []byte, r u32, op u8, ty u32, depth u32)
 		p.next(t)
 		if !p.want(t, '(', "expected ( after the function name") { return false }
 		var vs [64]u32
-		k, ok := p.values(t, vs[:], ')')
+		k, ok := p.values(g, t, vs[:], ')')
 		if !ok { return false }
 		if op == NDefer {
 			if k != 1 { return p.fail("a deferred function has one argument") }
@@ -587,13 +595,13 @@ func (p *Parser) task(g *Graph, t const []byte, r u32, op u8, ty u32, depth u32)
 	}
 	if op == NSuspend || op == NResume || op == NDispose || op == NPut {
 		if !p.want(t, ',', "expected , between operands") { return false }
-		b, ok := p.value(t)
+		b, ok := p.value(g, t)
 		if !ok { return false }
 		n.B = b
 	}
 	if op == NResume {
 		if !p.want(t, ',', "expected , before the value") { return false }
-		c, ok := p.value(t)
+		c, ok := p.value(g, t)
 		if !ok { return false }
 		n.C = c
 	}
@@ -601,17 +609,105 @@ func (p *Parser) task(g *Graph, t const []byte, r u32, op u8, ty u32, depth u32)
 	return ty == TNone || p.bind(v)
 }
 
-func (p *Parser) binary(t const []byte) (u32, u32, bool) {
-	a, okA := p.value(t)
+func (p *Parser) binary(g *Graph, t const []byte) (u32, u32, bool) { return p.binaryAt(g, t, 64) }
+
+func (p *Parser) binaryAt(g *Graph, t const []byte, depth u32) (u32, u32, bool) decreases(depth) {
+	a, okA := p.valueAt(g, t, depth)
 	if !okA || !p.want(t, ',', "expected , between operands") { return 0, 0, false }
-	b, okB := p.value(t)
+	if p.tok.kind == tkNum || p.isWord(t, "true") || p.isWord(t, "false") { b, okB := p.literal(g, t, g.TypeOf(a)); return a, b, okB }
+	b, okB := p.valueAt(g, t, depth)
 	return a, b, okB
 }
 
-func (p *Parser) indexed(t const []byte) (u32, u32, bool) {
-	a, okA := p.value(t)
+// literal is a number, true or false as an operand: a constant of type `ty`, the type of the
+// operand beside it.
+func (p *Parser) literal(g *Graph, t const []byte, ty u32) (u32, bool) {
+	n := Node{Op: NConst}
+	ty = g.Erase(ty)
+	if p.isWord(t, "true") { n.Imm = 1 } else if p.isWord(t, "false") { n.Imm = 0 } else {
+		x := p.tok.wide
+		if p.tok.neg { x = 0 - x }
+		if !IsInt(ty) || p.tok.neg != (IsSigned(ty) && (x>>63) != 0) { return 0, p.fail("the number does not fit the type of the operand beside it") }
+		n.Imm = u32(x)
+		n.High = u32(x >> 32)
+	}
+	if (p.tok.kind == tkNum) != IsInt(ty) { return 0, p.fail("a number goes with an integer, true and false with bool") }
+	p.next(t)
+	v := g.value(g.add(p.cur, n, ty))
+	if v == 0 { return 0, p.fail("a graph table is full") }
+	return v, true
+}
+
+// nested is (operation operands): a value without a number, made in the current region before
+// the operation around it. Its type comes from the operands.
+func (p *Parser) nested(g *Graph, t const []byte, depth u32) (u32, bool) decreases(depth) {
+	p.next(t)
+	r := p.cur
+	var v u32 = 0
+	if p.isWord(t, "load") {
+		p.next(t)
+		a, ok := p.valueAt(g, t, depth)
+		if !ok { return 0, false }
+		if !g.isPtr(g.TypeOf(a)) { return 0, p.fail("load needs an address") }
+		v = g.Load(r, a)
+	} else if p.isWord(t, "addr") {
+		p.next(t)
+		a, ok := p.valueAt(g, t, depth)
+		if !ok { return 0, false }
+		n := Node{Op: NAddr, A: a}
+		if !p.stepsAt(g, t, &n, depth) { return 0, false }
+		v = g.Addr(r, a, g.Args[n.ArgStart:n.ArgStart+n.ArgCount])
+	} else if p.isWord(t, "field") {
+		p.next(t)
+		a, ok := p.valueAt(g, t, depth)
+		if !ok || !p.want(t, ',', "expected , before the field number") { return 0, false }
+		k, okK := p.number(t)
+		if !okK { return 0, false }
+		if !g.IsAggregate(g.TypeOf(a)) || k >= g.Types[g.Unfold(g.TypeOf(a))].Len { return 0, p.fail("field of a value without that part") }
+		v = g.Field(r, a, k)
+	} else if p.isWord(t, "not") || p.isWord(t, "bit_not") {
+		op := NNot
+		if p.isWord(t, "bit_not") { op = NBnot }
+		p.next(t)
+		a, ok := p.valueAt(g, t, depth)
+		if !ok { return 0, false }
+		ty := TBool
+		if op == NBnot { ty = g.Erase(g.TypeOf(a)) }
+		v = g.value(g.add(r, Node{Op: op, A: a}, ty))
+	} else {
+		var n Node
+		for k := NUlt; k <= NOr; k++ { if (k < NAdd || k > NMul) && p.isWord(t, OpName(k)) { n.Op = k } }
+		for k := NSlt; k <= NShr; k++ { if k != NBnot && p.isWord(t, OpName(k)) { n.Op = k } }
+		for k := NFAdd; k <= NFLe; k++ { if p.isWord(t, OpName(k)) { n.Op = k } }
+		if p.isWord(t, "rem") { n.Op = NRem }
+		if p.isWord(t, "add.wrap") { n.Op = NAdd; n.Mode = ModeWrap }
+		if p.isWord(t, "add.trap") { n.Op = NAdd; n.Mode = ModeTrap }
+		if p.isWord(t, "sub.wrap") { n.Op = NSub; n.Mode = ModeWrap }
+		if p.isWord(t, "sub.trap") { n.Op = NSub; n.Mode = ModeTrap }
+		if p.isWord(t, "mul.wrap") { n.Op = NMul; n.Mode = ModeWrap }
+		if p.isWord(t, "mul.trap") { n.Op = NMul; n.Mode = ModeTrap }
+		if n.Op == 0 { return 0, p.fail("this operation cannot be nested: its type does not follow from its operands") }
+		p.next(t)
+		a, b, ok := p.binaryAt(g, t, depth)
+		if !ok { return 0, false }
+		n.A = a
+		n.B = b
+		ty := g.Erase(g.TypeOf(a))
+		if boolResult(n.Op) { ty = TBool }
+		v = g.value(g.add(r, n, ty))
+	}
+	if v == 0 { return 0, p.fail("a graph table is full") }
+	if !p.want(t, ')', "expected ) after a nested expression") { return 0, false }
+	return v, true
+}
+
+// boolResult: a comparison or a logical operation.
+func boolResult(op u8) bool { return op == NEq || op == NNe || op == NUlt || op == NUle || op == NSlt || op == NSle || op == NFEq || op == NFLt || op == NFLe || op == NAnd || op == NOr }
+
+func (p *Parser) indexed(g *Graph, t const []byte) (u32, u32, bool) {
+	a, okA := p.value(g, t)
 	if !okA || !p.want(t, '[', "expected [ before the index") { return 0, 0, false }
-	b, okB := p.value(t)
+	b, okB := p.value(g, t)
 	if !okB || !p.want(t, ']', "expected ] after the index") { return 0, 0, false }
 	return a, b, true
 }
@@ -620,10 +716,10 @@ func (p *Parser) indexed(t const []byte) (u32, u32, bool) {
 func (p *Parser) call(g *Graph, t const []byte, r u32, ty u32) bool {
 	if p.isWord(t, "call_indirect") {
 		p.next(t)
-		a, ok := p.value(t)
+		a, ok := p.value(g, t)
 		if !ok || !p.want(t, '(', "expected ( after the function value") { return false }
 		var vs [64]u32
-		k, okV := p.values(t, vs[:], ')')
+		k, okV := p.values(g, t, vs[:], ')')
 		if !okV { return false }
 		v := g.value(g.add(r, Node{Op: NCallInd, A: a, ArgStart: g.withArgs(vs[:k]), ArgCount: u32(k)}, ty))
 		return ty == TNone || p.bind(v)
@@ -648,7 +744,7 @@ func (p *Parser) call(g *Graph, t const []byte, r u32, ty u32) bool {
 	cnt := usize(0)
 	for at := usize(0); at <= len(t) && !p.isPunct(')'); at++ {
 		if cnt > 0 && !p.want(t, ',', "expected , between arguments") { return false }
-		v, ok := p.value(t)
+		v, ok := p.value(g, t)
 		if !ok { return false }
 		if cnt >= 64 { return p.fail("more than 64 arguments") }
 		args[cnt] = v
@@ -669,7 +765,7 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 	if depth == 0 { return p.fail("regions are nested too deep") }
 	if p.isWord(t, "if") {
 		p.next(t)
-		c, ok := p.value(t)
+		c, ok := p.value(g, t)
 		if !ok { return false }
 		node := g.If(r, c, ty)
 		if node == 0 { return p.fail("a graph table is full") }
@@ -692,16 +788,16 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		if p.isWord(t, "next") {
 			p.next(t)
 			var vs [64]u32
-			n, ok := p.values(t, vs[:], 0)
+			n, ok := p.values(g, t, vs[:], 0)
 			if !ok { return false }
 			_ = g.add(r, Node{Op: NNext, ArgStart: g.withArgs(vs[:n]), ArgCount: u32(n)}, TNone)
 			return true
 		}
 		if p.isWord(t, "write") {
 			p.next(t)
-			a, b, ok := p.indexed(t)
+			a, b, ok := p.indexed(g, t)
 			if !ok || !p.want(t, ',', "expected , before the written value") { return false }
-			c, okC := p.value(t)
+			c, okC := p.value(g, t)
 			if okC { g.Write(r, a, b, c) }
 			return okC
 		}
@@ -710,8 +806,8 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 			if p.isWord(t, "ret") { op = NRet } else if p.isWord(t, "break") { op = NBreak }
 			p.next(t)
 			var v u32 = 0
-			if p.tok.kind == tkVal {
-				x, ok := p.value(t)
+			if p.tok.kind == tkVal || p.isPunct('(') {
+				x, ok := p.value(g, t)
 				if !ok { return false }
 				v = x
 			}
@@ -749,14 +845,14 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		p.next(t)
 		var vs [MaxParts]u32
 		if !p.want(t, '(', "expected ( before the parts") { return false }
-		k, ok := p.values(t, vs[:], ')')
+		k, ok := p.values(g, t, vs[:], ')')
 		if !ok { return false }
 		n = Node{Op: NMake, ArgStart: g.withArgs(vs[:k]), ArgCount: u32(k)}
 	} else if p.isWord(t, "field") || p.isWord(t, "with") {
 		n.Op = NField
 		if p.isWord(t, "with") { n.Op = NWith }
 		p.next(t)
-		a, ok := p.value(t)
+		a, ok := p.value(g, t)
 		if !ok || !p.want(t, ',', "expected , before the field number") { return false }
 		k, okK := p.number(t)
 		if !okK { return false }
@@ -764,7 +860,7 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		n.Imm = k
 		if n.Op == NWith {
 			if !p.want(t, ',', "expected , before the new value") { return false }
-			b, okB := p.value(t)
+			b, okB := p.value(g, t)
 			if !okB { return false }
 			n.B = b
 		}
@@ -772,13 +868,13 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		n.Op = NElem
 		if p.isWord(t, "with_elem") { n.Op = NWithElem }
 		p.next(t)
-		a, b, ok := p.indexed(t)
+		a, b, ok := p.indexed(g, t)
 		if !ok { return false }
 		n.A = a
 		n.B = b
 		if n.Op == NWithElem {
 			if !p.want(t, ',', "expected , before the new value") { return false }
-			c, okC := p.value(t)
+			c, okC := p.value(g, t)
 			if !okC { return false }
 			n.C = c
 		}
@@ -791,12 +887,12 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		if p.isWord(t, "convert.wrap") { n.Op = NConv; n.Mode = ModeWrap }
 		if p.isWord(t, "convert.trap") { n.Op = NConv; n.Mode = ModeTrap }
 		p.next(t)
-		a, ok := p.value(t)
+		a, ok := p.value(g, t)
 		if !ok { return false }
 		n.A = a
 	} else if p.isWord(t, "read") {
 		p.next(t)
-		a, b, ok := p.indexed(t)
+		a, b, ok := p.indexed(g, t)
 		if !ok { return false }
 		n = Node{Op: NRead, A: a, B: b}
 	} else {
@@ -815,7 +911,7 @@ func (p *Parser) operation(g *Graph, t const []byte, r u32, ty u32, depth u32) b
 		if p.isWord(t, "mul.trap") { n.Op = NMul; n.Mode = ModeTrap }
 		if n.Op == 0 { return p.fail("unknown operation (arithmetic needs .wrap or .trap)") }
 		p.next(t)
-		a, b, ok := p.binary(t)
+		a, b, ok := p.binary(g, t)
 		if !ok { return false }
 		n.A = a
 		n.B = b
@@ -837,6 +933,7 @@ func (p *Parser) region(g *Graph, t const []byte, r u32, depth u32) bool decreas
 			ty = x
 			if ty == TNone { return p.fail("a graph table is full") }
 		}
+		p.cur = r
 		if !p.operation(g, t, r, ty, depth-1) { return false }
 	}
 	p.next(t)

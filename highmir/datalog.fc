@@ -53,8 +53,6 @@ type Relations struct {
 
 func pack(c const *[4]u32) [4]u32 { return *c }
 
-func columnOf(t const *[4]u32, k u32) u32 { return t[k] }
-
 func sameTuple(a const *[4]u32, b const *[4]u32) bool { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] }
 
 // Clear removes all relation values.

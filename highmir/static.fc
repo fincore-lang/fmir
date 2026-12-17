@@ -133,8 +133,8 @@ func (in *Interp) static(g const *Graph, base u32, n const *Node, f u32, id u32)
 func (p *Printer) static(g const *Graph, out []byte, n const *Node) {
 	p.str(out, " @")
 	p.name(out, g.StaticName(n.Imm))
-	for k := u32(0); k < n.ArgCount; k++ { p.str(out, "["); p.val(out, g.Args[n.ArgStart+k]); p.str(out, "]") }
-	if n.Op == NVarSet { p.str(out, ", "); p.val(out, n.A) }
+	for k := u32(0); k < n.ArgCount; k++ { p.str(out, "["); p.val(g, out, g.Args[n.ArgStart+k]); p.str(out, "]") }
+	if n.Op == NVarSet { p.str(out, ", "); p.val(g, out, n.A) }
 }
 
 func (p *Printer) name(out []byte, s const []byte) { if p.pos+len(s) <= len(out) { ir.BufAppendBytes(out, &p.pos, s) } else { p.full = true } }
@@ -166,7 +166,7 @@ func (p *Parser) static(g *Graph, t const []byte, r u32, ty u32) bool {
 	var path [maxSteps_]u32
 	for p.isPunct('[') && n.ArgCount < maxSteps_ {
 		p.next(t)
-		x, ok := p.value(t)
+		x, ok := p.value(g, t)
 		if !ok || !p.want(t, ']', "expected ] after a step") { return false }
 		path[n.ArgCount] = x
 		n.ArgCount++
@@ -174,7 +174,7 @@ func (p *Parser) static(g *Graph, t const []byte, r u32, ty u32) bool {
 	n.ArgStart = g.withArgs(path[:n.ArgCount])
 	if n.Op == NVarGet { return p.bind(g.value(g.add(r, n, ty))) }
 	if !p.want(t, ',', "expected , before the new value") { return false }
-	x, ok := p.value(t)
+	x, ok := p.value(g, t)
 	if !ok { return false }
 	n.A = x
 	_ = g.add(r, n, TNone)
