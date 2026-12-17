@@ -35,6 +35,11 @@ pub const PRELUDE: []const u8 =
     \\    return .{ .ptr = @constCast(s.ptr.?), .len = s.len, .cap = s.len };
     \\}
     \\
+    \\fn fmsStrOf(s: FmsSlice(u8)) FmsStr {
+    \\    if (s.len == 0) return .{ .ptr = null, .len = 0 };
+    \\    return .{ .ptr = s.ptr.?, .len = s.len };
+    \\}
+    \\
     \\fn fmsNewSlice(comptime T: type, len_in: anytype, cap_in: anytype) FmsSlice(T) {
     \\    const len: usize = fmsConvertWrap(usize, len_in);
     \\    const cap_req: usize = fmsConvertWrap(usize, cap_in);

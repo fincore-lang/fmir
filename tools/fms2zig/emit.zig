@@ -1166,6 +1166,10 @@ pub const Emitter = struct {
                     try self.w("fmsBytesOf(");
                     try self.emitExpr(items[1], null, indent);
                     try self.w(")");
+                } else if (std.mem.eql(u8, op, "str_of")) {
+                    try self.w("fmsStrOf(");
+                    try self.emitExpr(items[1], null, indent);
+                    try self.w(")");
                 } else if (std.mem.eql(u8, op, "new")) {
                     const ety = expected_ty orelse return error.NewNeedsType;
                     const elem_ty = self.unwrapPtrType(ety) orelse return error.NewNeedsPtrType;

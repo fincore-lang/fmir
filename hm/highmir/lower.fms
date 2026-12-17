@@ -1,0 +1,604 @@
+; Self-hosted lowering from validated highmir.Graph to Low-MIR ir.Module (Linux x64).
+
+(const @highmir.MaxLowerLoopSlots usize 256)
+
+(type @highmir.LowerState (struct
+  [ValMap (array u32 @highmir.MaxValues)]
+  [FuncMap (array u32 @highmir.MaxFuncs)]
+  [CurFunc u32]
+  [CurBlock u32]
+  [YieldSlot u32]
+  [YieldMerge u32]
+  [YieldTy u32]
+  [LoopHeader u32]
+  [LoopExit u32]
+  [LoopResSlot u32]
+  [LoopResTy u32]
+  [LoopSlotStart u32]
+  [LoopSlotCount u32]
+  [LoopSlots (array u32 @highmir.MaxLowerLoopSlots)]
+  [LoopSlotTys (array u32 @highmir.MaxLowerLoopSlots)]
+  [LoopSlotTop u32]
+  [OK bool]))
+
+(func @highmir.lwType {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret u32 :effects [State]}
+  (if (= ty 0) (do (ret @ir.TyVoid)))
+  (let e u32 (call @highmir.Graph.Erase g ty))
+  (if (= e @highmir.TBool) (do (ret @ir.TyBool)))
+  (if (= e @highmir.TU8) (do (ret @ir.TyU8)))
+  (if (= e @highmir.TI8) (do (ret @ir.TyI8)))
+  (if (= e @highmir.TU16) (do (ret @ir.TyU16)))
+  (if (= e @highmir.TI16) (do (ret @ir.TyI16)))
+  (if (= e @highmir.TU32) (do (ret @ir.TyU32)))
+  (if (= e @highmir.TI32) (do (ret @ir.TyI32)))
+  (if (or (= e @highmir.TU64) (= e @highmir.TUsize)) (do (ret @ir.TyU64)))
+  (if (or (= e @highmir.TI64) (= e @highmir.TIsize)) (do (ret @ir.TyI64)))
+  (if (= e @highmir.TF32) (do (ret @ir.TyF32)))
+  (if (= e @highmir.TF64) (do (ret @ir.TyF64)))
+  (if (= e @highmir.TStr) (do (ret @ir.TyStr)))
+  (ret @ir.TyRawPtr))
+
+(func @highmir.lwIsAgg {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret bool :effects [State]}
+  (if (= ty 0) (do (ret false)))
+  (let e u32 (call @highmir.Graph.Erase g ty))
+  (if (< e @highmir.firstType) (do (ret false)))
+  (let k u8 (load (addr g .Types [e] .Kind)))
+  (ret (or (= k @highmir.TKStruct) (or (= k @highmir.TKArray) (= k @highmir.TKVec)))))
+
+(func @highmir.lwAllocBytes {:params [[m (ptr @ir.Module)] [bid u32] [nbytes u32] [zeroInit bool]] :ret u32 :effects [State]}
+  (let sz u32 (if (< nbytes 8) (do (yield 8)) (do (yield nbytes))))
+  (let arrTy u32 (call @ir.TypeTable.InternArray (addr m .Types) @ir.TyU8 sz))
+  (let p u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+  (let ins @ir.Inst (make @ir.OpAlloca 0 0 p arrTy 0 0 0 0 0))
+  (let _ u32 (call @ir.Module.Emit m bid ins))
+  (if zeroInit (do
+    (let zi @ir.Inst (make @ir.OpZeroInit 0 0 0 0 p sz 0 0 0))
+    (let _ u32 (call @ir.Module.Emit m bid zi))))
+  (ret p))
+
+(func @highmir.lwAllocSlot {:params [[m (ptr @ir.Module)] [bid u32] [lowTy u32]] :ret u32 :effects [State]}
+  (let p u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+  (let ins @ir.Inst (make @ir.OpAlloca 0 0 p lowTy 0 0 0 0 0))
+  (let _ u32 (call @ir.Module.Emit m bid ins))
+  (ret p))
+
+(func @highmir.lwEmitBr {:params [[m (ptr @ir.Module)] [bid u32] [target u32]] :effects [State]}
+  (let br @ir.Inst (make @ir.OpBr 0 0 0 0 target 0 0 0 0))
+  (let _ u32 (call @ir.Module.Emit m bid br))
+  (ret))
+
+(func @highmir.lwEmitLoad {:params [[m (ptr @ir.Module)] [bid u32] [lowTy u32] [ptrV u32] [off u32]] :ret u32 :effects [State]}
+  (let dst u32 (call @ir.Module.NewVal m lowTy))
+  (let ld @ir.Inst (make @ir.OpLoad 0 0 dst lowTy ptrV off 0 0 0))
+  (let _ u32 (call @ir.Module.Emit m bid ld))
+  (ret dst))
+
+(func @highmir.lwEmitStore {:params [[m (ptr @ir.Module)] [bid u32] [lowTy u32] [ptrV u32] [valV u32] [off u32]] :effects [State]}
+  (let st @ir.Inst (make @ir.OpStore 0 0 0 lowTy ptrV valV off 0 0))
+  (let _ u32 (call @ir.Module.Emit m bid st))
+  (ret))
+
+(func @highmir.lwCopyBytes {:params [[m (ptr @ir.Module)] [bid u32] [dstP u32] [srcP u32] [sz u32]] :effects [State]}
+  (loop [[off u32 0]]
+    (if (>= off sz) (do (break)))
+    (if (<= (add.wrap off 8) sz)
+      (do
+        (let w u32 (call @highmir.lwEmitLoad m bid @ir.TyU64 srcP off))
+        (call @highmir.lwEmitStore m bid @ir.TyU64 dstP w off)
+        (next (add.wrap off 8)))
+      (do
+        (let b u32 (call @highmir.lwEmitLoad m bid @ir.TyU8 srcP off))
+        (call @highmir.lwEmitStore m bid @ir.TyU8 dstP b off)
+        (next (add.wrap off 1)))))
+  (ret))
+
+(func @highmir.lwBinOpCode {:params [[op u8] [isSigned bool]] :ret u8}
+  (if (= op @highmir.NAdd) (do (ret @ir.BinAdd)))
+  (if (= op @highmir.NSub) (do (ret @ir.BinSub)))
+  (if (= op @highmir.NMul) (do (ret @ir.BinMul)))
+  (if (= op @highmir.NDiv) (do (if isSigned (do (ret @ir.BinSDiv)) (do (ret @ir.BinUDiv)))))
+  (if (= op @highmir.NRem) (do (if isSigned (do (ret @ir.BinSRem)) (do (ret @ir.BinURem)))))
+  (if (or (= op @highmir.NBand) (= op @highmir.NAnd)) (do (ret @ir.BinAnd)))
+  (if (or (= op @highmir.NBor) (= op @highmir.NOr)) (do (ret @ir.BinOr)))
+  (if (= op @highmir.NBxor) (do (ret @ir.BinXor)))
+  (if (= op @highmir.NShl) (do (ret @ir.BinShl)))
+  (if (= op @highmir.NShr) (do (if isSigned (do (ret @ir.BinAShr)) (do (ret @ir.BinLShr)))))
+  (if (= op @highmir.NFAdd) (do (ret @ir.BinFAdd)))
+  (if (= op @highmir.NFSub) (do (ret @ir.BinFSub)))
+  (if (= op @highmir.NFMul) (do (ret @ir.BinFMul)))
+  (if (= op @highmir.NFDiv) (do (ret @ir.BinFDiv)))
+  (ret 0))
+
+(func @highmir.lwCmpOpCode {:params [[op u8]] :ret u8}
+  (if (= op @highmir.NEq) (do (ret @ir.CmpEq)))
+  (if (= op @highmir.NNe) (do (ret @ir.CmpNe)))
+  (if (= op @highmir.NUlt) (do (ret @ir.CmpULt)))
+  (if (= op @highmir.NUle) (do (ret @ir.CmpULe)))
+  (if (= op @highmir.NSlt) (do (ret @ir.CmpSLt)))
+  (if (= op @highmir.NSle) (do (ret @ir.CmpSLe)))
+  (if (= op @highmir.NFEq) (do (ret @ir.CmpFEq)))
+  (if (= op @highmir.NFLt) (do (ret @ir.CmpFLt)))
+  (if (= op @highmir.NFLe) (do (ret @ir.CmpFLe)))
+  (ret 0))
+
+; Lower a single region r. Returns true if the region ended with an explicit terminator
+; (ret, yield, break, next) so the caller should not emit a fallthrough branch.
+(func @highmir.lwRegion {:params [[st (ptr @highmir.LowerState)] [g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [r u32] [depth u32]] :ret bool :effects [Alloc State]}
+  (if (or (= r 0) (> depth @highmir.MaxDepth)) (do (ret false)))
+  (let reg (ptr @highmir.Region) (addr g .Regions [r]))
+  (let first u32 (load (addr reg .First)))
+  (let term bool
+    (loop [[nid u32 first]]
+      (if (= nid 0) (do (break false)))
+      (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+      (let op u8 (load (addr nd .Op)))
+      (let dst u32 (load (addr nd .Dst)))
+      (let a u32 (load (addr nd .A)))
+      (let b u32 (load (addr nd .B)))
+      (let c u32 (load (addr nd .C)))
+      (let imm u32 (load (addr nd .Imm)))
+      (let high u32 (load (addr nd .High)))
+      (let bid u32 (load (addr st .CurBlock)))
+      (let dty u32 (if (!= dst 0) (do (yield (call @highmir.Graph.TypeOf g dst))) (do (yield 0))))
+      (let ldstTy u32 (call @highmir.lwType g dty))
+
+      ; --- Terminators ---
+      (if (= op @highmir.NRet) (do
+        (if (= a 0)
+          (do
+            (let rv @ir.Inst (make @ir.OpReturn 0 0 0 0 0 0 0 0 0))
+            (let _ u32 (call @ir.Module.Emit m bid rv)))
+          (do
+            (call @ir.Module.EmitRet m bid (load (addr st .ValMap [a])))))
+        (break true)))
+
+      (if (= op @highmir.NYield) (do
+        (let yslot u32 (load (addr st .YieldSlot)))
+        (if (and (!= a 0) (!= yslot 0)) (do
+          (call @highmir.lwEmitStore m bid (load (addr st .YieldTy)) yslot (load (addr st .ValMap [a])) 0)))
+        (call @highmir.lwEmitBr m bid (load (addr st .YieldMerge)))
+        (break true)))
+
+      (if (= op @highmir.NBreak) (do
+        (let lslot u32 (load (addr st .LoopResSlot)))
+        (if (and (!= a 0) (!= lslot 0)) (do
+          (call @highmir.lwEmitStore m bid (load (addr st .LoopResTy)) lslot (load (addr st .ValMap [a])) 0)))
+        (call @highmir.lwEmitBr m bid (load (addr st .LoopExit)))
+        (break true)))
+
+      (if (= op @highmir.NNext) (do
+        (let argStart u32 (load (addr nd .ArgStart)))
+        (let argCnt u32 (load (addr nd .ArgCount)))
+        (let slotStart u32 (load (addr st .LoopSlotStart)))
+        ; Store all next values into loop carry slots, then branch to header
+        (loop [[i u32 0]]
+          (if (>= i argCnt) (do (break)))
+          (let nv u32 (load (addr st .ValMap [(load (addr g .Args [(add.wrap argStart i)]))])))
+          (let sl u32 (load (addr st .LoopSlots [(add.wrap slotStart i)])))
+          (let sty u32 (load (addr st .LoopSlotTys [(add.wrap slotStart i)])))
+          (call @highmir.lwEmitStore m bid sty sl nv 0)
+          (next (add.wrap i 1)))
+        (call @highmir.lwEmitBr m bid (load (addr st .LoopHeader)))
+        (break true)))
+
+      ; --- Constants & Zero ---
+      (if (= op @highmir.NConst) (do
+        (let raw u64 (call @highmir.join imm high))
+        (let lv u32 (call @ir.Module.EmitConstInt m bid ldstTy (convert.wrap raw)))
+        (store (addr st .ValMap [dst]) lv)
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NZero) (do
+        (if (call @highmir.lwIsAgg g dty)
+          (do
+            (let sz u32 (call @highmir.TypeSize g dty 0))
+            (let p u32 (call @highmir.lwAllocBytes m bid sz true))
+            (store (addr st .ValMap [dst]) p))
+          (do
+            (let lv u32 (call @ir.Module.EmitConstInt m bid ldstTy 0))
+            (store (addr st .ValMap [dst]) lv)))
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NText) (do
+        (let off usize (convert.wrap imm))
+        (let end usize (add.wrap off (convert.wrap high)))
+        (let tsl (slice u8) (slice (addr g .Texts) off end end))
+        (let sid u32 (call @ir.StrPool.Intern (addr m .Strings) tsl))
+        (let lv u32 (call @ir.Module.NewVal m @ir.TyStr))
+        (let ins @ir.Inst (make @ir.OpConstBytes 0 0 lv @ir.TyStr sid 0 0 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid ins))
+        (store (addr st .ValMap [dst]) lv)
+        (next (load (addr nd .Next)))))
+
+      ; --- Comparisons ---
+      (let cmpOp u8 (call @highmir.lwCmpOpCode op))
+      (if (!= cmpOp 0) (do
+        (let lv u32 (call @ir.Module.EmitCmp m bid cmpOp (load (addr st .ValMap [a])) (load (addr st .ValMap [b]))))
+        (store (addr st .ValMap [dst]) lv)
+        (next (load (addr nd .Next)))))
+
+      ; --- Binary Arithmetic & Bitwise ---
+      (let aTy u32 (if (!= a 0) (do (yield (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g a)))) (do (yield 0))))
+      (let binOp u8 (call @highmir.lwBinOpCode op (call @highmir.IsSigned aTy)))
+      (if (!= binOp 0) (do
+        (let lv u32 (call @ir.Module.EmitBin m bid binOp ldstTy (load (addr st .ValMap [a])) (load (addr st .ValMap [b]))))
+        (store (addr st .ValMap [dst]) lv)
+        (next (load (addr nd .Next)))))
+
+      ; --- Unary & Conversions ---
+      (if (= op @highmir.NNot) (do
+        (let lv u32 (call @ir.Module.NewVal m @ir.TyBool))
+        (let ins @ir.Inst (make @ir.OpUnary @ir.UnNot 0 lv @ir.TyBool (load (addr st .ValMap [a])) 0 0 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid ins))
+        (store (addr st .ValMap [dst]) lv)
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NBnot) (do
+        (let lv u32 (call @ir.Module.NewVal m ldstTy))
+        (let ins @ir.Inst (make @ir.OpUnary @ir.UnBitNot 0 lv ldstTy (load (addr st .ValMap [a])) 0 0 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid ins))
+        (store (addr st .ValMap [dst]) lv)
+        (next (load (addr nd .Next)))))
+
+      (if (or (= op @highmir.NRefine) (or (= op @highmir.NBytesOf) (= op @highmir.NStrOf))) (do
+        (store (addr st .ValMap [dst]) (load (addr st .ValMap [a])))
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NConv) (do
+        (let srcBits u32 (call @highmir.Bits aTy 64))
+        (let dstBits u32 (call @highmir.Bits (call @highmir.Graph.Erase g dty) 64))
+        (let caux u8
+          (if (< dstBits srcBits)
+            (do (yield @ir.CastTrunc))
+            (do (if (> dstBits srcBits)
+              (do (if (call @highmir.IsSigned aTy) (do (yield @ir.CastSExt)) (do (yield @ir.CastZExt))))
+              (do (yield @ir.CastBitcast))))))
+        (let lv u32 (call @ir.Module.NewVal m ldstTy))
+        (let ins @ir.Inst (make @ir.OpCast caux 0 lv ldstTy (load (addr st .ValMap [a])) 0 0 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid ins))
+        (store (addr st .ValMap [dst]) lv)
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NFConv) (do
+        (let srcFlt bool (call @highmir.IsFloat aTy))
+        (let dstE u32 (call @highmir.Graph.Erase g dty))
+        (let dstFlt bool (call @highmir.IsFloat dstE))
+        (let caux u8
+          (if (and srcFlt (not dstFlt))
+            (do (if (call @highmir.IsSigned dstE) (do (yield @ir.CastFPToSI)) (do (yield @ir.CastFPToUI))))
+            (do (if (and (not srcFlt) dstFlt)
+              (do (if (call @highmir.IsSigned aTy) (do (yield @ir.CastSIToFP)) (do (yield @ir.CastUIToFP))))
+              (do (if (= dstE @highmir.TF32) (do (yield @ir.CastFPTrunc)) (do (yield @ir.CastFPExt))))))))
+        (let lv u32 (call @ir.Module.NewVal m ldstTy))
+        (let ins @ir.Inst (make @ir.OpCast caux 0 lv ldstTy (load (addr st .ValMap [a])) 0 0 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid ins))
+        (store (addr st .ValMap [dst]) lv)
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NBits) (do
+        (let lv u32 (call @ir.Module.NewVal m ldstTy))
+        (let ins @ir.Inst (make @ir.OpCast @ir.CastBitcast 0 lv ldstTy (load (addr st .ValMap [a])) 0 0 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid ins))
+        (store (addr st .ValMap [dst]) lv)
+        (next (load (addr nd .Next)))))
+
+      ; --- Memory & Slices ---
+      (if (or (= op @highmir.NNew) (= op @highmir.NAlloc)) (do
+        (let elemTy u32
+          (if (= op @highmir.NNew)
+            (do (yield (load (addr g .Types [(call @highmir.Graph.Erase g dty)] .Elem))))
+            (do (yield dty))))
+        (let sz u32 (call @highmir.TypeSize g elemTy 0))
+        (let p u32 (call @highmir.lwAllocBytes m bid sz true))
+        (store (addr st .ValMap [dst]) p)
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NNewSlice) (do
+        (let elemTy u32 (load (addr g .Types [(call @highmir.Graph.Erase g dty)] .Elem)))
+        (let elemLow u32 (call @highmir.lwType g elemTy))
+        (let lenV u32 (load (addr st .ValMap [a])))
+        (let capV u32 (load (addr st .ValMap [b])))
+        (let dataPtr u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+        (let al @ir.Inst (make @ir.OpAlloca 0 0 dataPtr elemLow 0 capV 0 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid al))
+        (let fat u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+        (let fm @ir.Inst (make @ir.OpFatMake 0 0 fat @ir.TyRawPtr dataPtr lenV capV 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid fm))
+        (store (addr st .ValMap [dst]) fat)
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NSlice) (do
+        (let start u32 (load (addr nd .ArgStart)))
+        (let loV u32 (load (addr st .ValMap [(load (addr g .Args [start]))])))
+        (let hiV u32 (load (addr st .ValMap [(load (addr g .Args [(add.wrap start 1)]))])))
+        (let stride u32 (call @highmir.ElemStride g aTy))
+        (let basePtr u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+        (let fd @ir.Inst (make @ir.OpFatData 0 0 basePtr @ir.TyRawPtr (load (addr st .ValMap [a])) 0 0 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid fd))
+        (let newPtr u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+        (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 newPtr @ir.TyRawPtr basePtr loV stride 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid ia))
+        (let newLen u32 (call @ir.Module.EmitBin m bid @ir.BinSub @ir.TyU64 hiV loV))
+        (let fat u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+        (let fm @ir.Inst (make @ir.OpFatMake 0 0 fat @ir.TyRawPtr newPtr newLen newLen 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid fm))
+        (store (addr st .ValMap [dst]) fat)
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NLoad) (do
+        (let lv u32 (call @highmir.lwEmitLoad m bid ldstTy (load (addr st .ValMap [a])) 0))
+        (store (addr st .ValMap [dst]) lv)
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NStore) (do
+        (let bLow u32 (call @highmir.lwType g (call @highmir.Graph.TypeOf g b)))
+        (call @highmir.lwEmitStore m bid bLow (load (addr st .ValMap [a])) (load (addr st .ValMap [b])) 0)
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NAddr) (do
+        (let start u32 (load (addr nd .ArgStart)))
+        (let cnt u32 (load (addr nd .ArgCount)))
+        (let curPtr u32
+          (loop [[i u32 0] [pV u32 (load (addr st .ValMap [a]))] [curTy u32 aTy]]
+            (if (>= i cnt) (do (break pV)))
+            (let idxV u32 (load (addr st .ValMap [(load (addr g .Args [(add.wrap start i)]))])))
+            (let stride u32 (call @highmir.ElemStride g curTy))
+            (let nxtPtr u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+            (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 nxtPtr @ir.TyRawPtr pV idxV stride 0 0))
+            (let _ u32 (call @ir.Module.Emit m bid ia))
+            (let nextTy u32 (if (>= curTy @highmir.firstType) (do (yield (load (addr g .Types [curTy] .Elem)))) (do (yield curTy))))
+            (next (add.wrap i 1) nxtPtr nextTy)))
+        (store (addr st .ValMap [dst]) curPtr)
+        (next (load (addr nd .Next)))))
+
+      ; --- Aggregates (make, field, with, elem, with_elem) ---
+      (if (= op @highmir.NMake) (do
+        (let sz u32 (call @highmir.TypeSize g dty 0))
+        (let p u32 (call @highmir.lwAllocBytes m bid sz true))
+        (let start u32 (load (addr nd .ArgStart)))
+        (let cnt u32 (load (addr nd .ArgCount)))
+        (let dk u8 (load (addr g .Types [(call @highmir.Graph.Erase g dty)] .Kind)))
+        (let stride u32 (call @highmir.ElemStride g dty))
+        (loop [[i u32 0]]
+          (if (>= i cnt) (do (break)))
+          (let fv u32 (load (addr g .Args [(add.wrap start i)])))
+          (let fLow u32 (call @highmir.lwType g (call @highmir.Graph.TypeOf g fv)))
+          (let off u32
+            (if (= dk @highmir.TKStruct)
+              (do (yield (call @highmir.FieldOffset g dty i)))
+              (do (yield (mul.wrap i stride)))))
+          (call @highmir.lwEmitStore m bid fLow p (load (addr st .ValMap [fv])) off)
+          (next (add.wrap i 1)))
+        (store (addr st .ValMap [dst]) p)
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NField) (do
+        ; Fat pointer length: (field str/slice 1) / (len x)
+        (let ak u8 (if (>= aTy @highmir.firstType) (do (yield (load (addr g .Types [aTy] .Kind)))) (do (yield 0))))
+        (if (or (= aTy @highmir.TStr) (or (= aTy @highmir.TBytes) (= ak @highmir.TKSlice)))
+          (do
+            (let lv u32 (call @ir.Module.NewVal m ldstTy))
+            (let fm @ir.Inst (make @ir.OpFatMeta 0 0 lv ldstTy (load (addr st .ValMap [a])) 0 0 0 0))
+            (let _ u32 (call @ir.Module.Emit m bid fm))
+            (store (addr st .ValMap [dst]) lv))
+          (do
+            (let off u32 (call @highmir.FieldOffset g aTy imm))
+            (let lv u32 (call @highmir.lwEmitLoad m bid ldstTy (load (addr st .ValMap [a])) off))
+            (store (addr st .ValMap [dst]) lv)))
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NWith) (do
+        (let sz u32 (call @highmir.TypeSize g dty 0))
+        (let p u32 (call @highmir.lwAllocBytes m bid sz false))
+        (call @highmir.lwCopyBytes m bid p (load (addr st .ValMap [a])) sz)
+        (let off u32 (call @highmir.FieldOffset g dty imm))
+        (let bLow u32 (call @highmir.lwType g (call @highmir.Graph.TypeOf g b)))
+        (call @highmir.lwEmitStore m bid bLow p (load (addr st .ValMap [b])) off)
+        (store (addr st .ValMap [dst]) p)
+        (next (load (addr nd .Next)))))
+
+      (if (or (= op @highmir.NElem) (= op @highmir.NRead)) (do
+        (let stride u32 (call @highmir.ElemStride g aTy))
+        (let ep u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+        (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 ep @ir.TyRawPtr (load (addr st .ValMap [a])) (load (addr st .ValMap [b])) stride 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid ia))
+        (let lv u32 (call @highmir.lwEmitLoad m bid ldstTy ep 0))
+        (store (addr st .ValMap [dst]) lv)
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NWithElem) (do
+        (let sz u32 (call @highmir.TypeSize g dty 0))
+        (let p u32 (call @highmir.lwAllocBytes m bid sz false))
+        (call @highmir.lwCopyBytes m bid p (load (addr st .ValMap [a])) sz)
+        (let stride u32 (call @highmir.ElemStride g dty))
+        (let ep u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+        (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 ep @ir.TyRawPtr p (load (addr st .ValMap [b])) stride 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid ia))
+        (let cLow u32 (call @highmir.lwType g (call @highmir.Graph.TypeOf g c)))
+        (call @highmir.lwEmitStore m bid cLow ep (load (addr st .ValMap [c])) 0)
+        (store (addr st .ValMap [dst]) p)
+        (next (load (addr nd .Next)))))
+
+      (if (= op @highmir.NWrite) (do
+        (let stride u32 (call @highmir.ElemStride g aTy))
+        (let ep u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+        (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 ep @ir.TyRawPtr (load (addr st .ValMap [a])) (load (addr st .ValMap [b])) stride 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid ia))
+        (let cLow u32 (call @highmir.lwType g (call @highmir.Graph.TypeOf g c)))
+        (call @highmir.lwEmitStore m bid cLow ep (load (addr st .ValMap [c])) 0)
+        (next (load (addr nd .Next)))))
+
+      ; --- Direct Call ---
+      (if (= op @highmir.NCall) (do
+        (let callee u32 (load (addr nd .Callee)))
+        (let lowCallee u32 (load (addr st .FuncMap [callee])))
+        (let start u32 (load (addr nd .ArgStart)))
+        (let cnt u32 (load (addr nd .ArgCount)))
+        (let n usize (convert.wrap cnt))
+        (let cargs (slice u32) (new_slice n n))
+        (loop [[i usize 0]]
+          (if (>= i n) (do (break)))
+          (let av u32 (load (addr g .Args [(add.wrap start (convert.wrap i))])))
+          (store (addr cargs [i]) (load (addr st .ValMap [av])))
+          (next (add.wrap i 1)))
+        (let rty u32 (if (!= dst 0) (do (yield ldstTy)) (do (yield @ir.TyVoid))))
+        (let lv u32 (call @ir.Module.EmitCall m bid lowCallee cargs rty))
+        (if (!= dst 0) (do (store (addr st .ValMap [dst]) lv)))
+        (next (load (addr nd .Next)))))
+
+      ; --- Structured Control: If ---
+      (if (= op @highmir.NIf) (do
+        (let fid u32 (load (addr st .CurFunc)))
+        (let yslot u32 (if (!= dst 0) (do (yield (call @highmir.lwAllocSlot m bid ldstTy))) (do (yield 0))))
+        (let bThen u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+        (let elseR u32 (load (addr nd .Else)))
+        (let bElse u32 (if (!= elseR 0) (do (yield (call @ir.Module.AddBlock m fid @ir.HintNone))) (do (yield 0))))
+        (let bMerge u32 (call @ir.Module.AddBlock m fid @ir.HintIfMerge))
+        (let elseTarget u32 (if (!= bElse 0) (do (yield bElse)) (do (yield bMerge))))
+        (let cbr @ir.Inst (make @ir.OpCondBr 0 0 0 0 (load (addr st .ValMap [a])) bThen elseTarget 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid cbr))
+
+        (let savedYS u32 (load (addr st .YieldSlot)))
+        (let savedYM u32 (load (addr st .YieldMerge)))
+        (let savedYT u32 (load (addr st .YieldTy)))
+        (store (addr st .YieldSlot) yslot)
+        (store (addr st .YieldMerge) bMerge)
+        (store (addr st .YieldTy) ldstTy)
+
+        (store (addr st .CurBlock) bThen)
+        (let tTerm bool (call @highmir.lwRegion st g m (load (addr nd .Then)) (add.wrap depth 1)))
+        (if (not tTerm) (do (call @highmir.lwEmitBr m (load (addr st .CurBlock)) bMerge)))
+
+        (if (!= elseR 0) (do
+          (store (addr st .CurBlock) bElse)
+          (let eTerm bool (call @highmir.lwRegion st g m elseR (add.wrap depth 1)))
+          (if (not eTerm) (do (call @highmir.lwEmitBr m (load (addr st .CurBlock)) bMerge)))))
+
+        (store (addr st .YieldSlot) savedYS)
+        (store (addr st .YieldMerge) savedYM)
+        (store (addr st .YieldTy) savedYT)
+        (store (addr st .CurBlock) bMerge)
+        (if (!= dst 0) (do
+          (let lv u32 (call @highmir.lwEmitLoad m bMerge ldstTy yslot 0))
+          (store (addr st .ValMap [dst]) lv)))
+        (next (load (addr nd .Next)))))
+
+      ; --- Structured Control: Loop ---
+      (if (= op @highmir.NLoop) (do
+        (let fid u32 (load (addr st .CurFunc)))
+        (let argStart u32 (load (addr nd .ArgStart)))
+        (let argCnt u32 (load (addr nd .ArgCount)))
+        (let slotBase u32 (load (addr st .LoopSlotTop)))
+        (store (addr st .LoopSlotTop) (add.wrap slotBase argCnt))
+        ; Allocate and initialize carry slots in current block
+        (loop [[i u32 0]]
+          (if (>= i argCnt) (do (break)))
+          (let initV u32 (load (addr g .Args [(add.wrap argStart i)])))
+          (let carryV u32 (load (addr g .Args [(add.wrap (add.wrap argStart argCnt) i)])))
+          (let cLow u32 (call @highmir.lwType g (call @highmir.Graph.TypeOf g carryV)))
+          (let sl u32 (call @highmir.lwAllocSlot m bid cLow))
+          (call @highmir.lwEmitStore m bid cLow sl (load (addr st .ValMap [initV])) 0)
+          (store (addr st .LoopSlots [(add.wrap slotBase i)]) sl)
+          (store (addr st .LoopSlotTys [(add.wrap slotBase i)]) cLow)
+          (next (add.wrap i 1)))
+        (let resSlot u32 (if (!= dst 0) (do (yield (call @highmir.lwAllocSlot m bid ldstTy))) (do (yield 0))))
+        (let bHeader u32 (call @ir.Module.AddBlock m fid @ir.HintLoopHeader))
+        (let bExit u32 (call @ir.Module.AddBlock m fid @ir.HintLoopExit))
+        (call @highmir.lwEmitBr m bid bHeader)
+
+        ; Load carry values at loop header
+        (loop [[i u32 0]]
+          (if (>= i argCnt) (do (break)))
+          (let carryV u32 (load (addr g .Args [(add.wrap (add.wrap argStart argCnt) i)])))
+          (let sl u32 (load (addr st .LoopSlots [(add.wrap slotBase i)])))
+          (let cLow u32 (load (addr st .LoopSlotTys [(add.wrap slotBase i)])))
+          (let lv u32 (call @highmir.lwEmitLoad m bHeader cLow sl 0))
+          (store (addr st .ValMap [carryV]) lv)
+          (next (add.wrap i 1)))
+
+        ; Save/restore enclosing loop context
+        (let savedLH u32 (load (addr st .LoopHeader)))
+        (let savedLE u32 (load (addr st .LoopExit)))
+        (let savedLR u32 (load (addr st .LoopResSlot)))
+        (let savedLT u32 (load (addr st .LoopResTy)))
+        (let savedLS u32 (load (addr st .LoopSlotStart)))
+        (let savedLC u32 (load (addr st .LoopSlotCount)))
+        (store (addr st .LoopHeader) bHeader)
+        (store (addr st .LoopExit) bExit)
+        (store (addr st .LoopResSlot) resSlot)
+        (store (addr st .LoopResTy) ldstTy)
+        (store (addr st .LoopSlotStart) slotBase)
+        (store (addr st .LoopSlotCount) argCnt)
+
+        (store (addr st .CurBlock) bHeader)
+        (let bTerm bool (call @highmir.lwRegion st g m (load (addr nd .Then)) (add.wrap depth 1)))
+        (if (not bTerm) (do (call @highmir.lwEmitBr m (load (addr st .CurBlock)) bHeader)))
+
+        (store (addr st .LoopHeader) savedLH)
+        (store (addr st .LoopExit) savedLE)
+        (store (addr st .LoopResSlot) savedLR)
+        (store (addr st .LoopResTy) savedLT)
+        (store (addr st .LoopSlotStart) savedLS)
+        (store (addr st .LoopSlotCount) savedLC)
+        (store (addr st .LoopSlotTop) slotBase)
+        (store (addr st .CurBlock) bExit)
+        (if (!= dst 0) (do
+          (let lv u32 (call @highmir.lwEmitLoad m bExit ldstTy resSlot 0))
+          (store (addr st .ValMap [dst]) lv)))
+        (next (load (addr nd .Next)))))
+
+      (next (load (addr nd .Next)))))
+  (ret term))
+
+; Lower validates g and lowers all functions to Low-MIR ir.Module m (Linux x64).
+(func @highmir.Lower {:params [[g (ptr @highmir.Graph)] [m (ptr @ir.Module)]] :ret bool :effects [Alloc State]}
+  (let chk (ptr @highmir.Check) (new))
+  (if (not (call @highmir.Validate chk g)) (do (ret false)))
+  (let lay @ir.TargetLayout (call @ir.LayoutX64))
+  (call @ir.Module.Reset m (text "highmir") lay)
+  (let st (ptr @highmir.LowerState) (new))
+  (store (addr st .OK) true)
+  (let fcnt u32 (load (addr g .FuncCount)))
+
+  ; Pass 1: declare all Low-MIR functions
+  (loop [[f u32 0]]
+    (if (>= f fcnt) (do (break)))
+    (let fn (ptr @highmir.Func) (addr g .Funcs [f]))
+    (let pcnt u32 (load (addr fn .ParamCount)))
+    (let np usize (convert.wrap pcnt))
+    (let ptys (slice u32) (new_slice np np))
+    (loop [[i usize 0]]
+      (if (>= i np) (do (break)))
+      (let pv u32 (call @highmir.Graph.Param g f (convert.wrap i)))
+      (let pLow u32 (call @highmir.lwType g (call @highmir.Graph.TypeOf g pv)))
+      (store (addr ptys [i]) pLow)
+      (next (add.wrap i 1)))
+    (let rLow u32 (call @highmir.lwType g (load (addr fn .Result))))
+    (let fname str (str_of (call @highmir.Graph.Name g f)))
+    (let fid u32 (call @ir.Module.AddFunc m fname ptys rLow))
+    (store (addr st .FuncMap [f]) fid)
+    (next (add.wrap f 1)))
+
+  ; Pass 2: lower each function body
+  (loop [[f u32 0]]
+    (if (>= f fcnt) (do (break)))
+    (let fn (ptr @highmir.Func) (addr g .Funcs [f]))
+    (let fid u32 (load (addr st .FuncMap [f])))
+    (let b0 u32 (call @ir.Module.AddBlock m fid @ir.HintNone))
+    (let pcnt u32 (load (addr fn .ParamCount)))
+    (loop [[i u32 0]]
+      (if (>= i pcnt) (do (break)))
+      (let pv u32 (call @highmir.Graph.Param g f i))
+      (let lpv u32 (call @ir.Module.FuncParamVal m fid i))
+      (store (addr st .ValMap [pv]) lpv)
+      (next (add.wrap i 1)))
+    (store (addr st .CurFunc) fid)
+    (store (addr st .CurBlock) b0)
+    (let bodyR u32 (load (addr fn .Body)))
+    (let ended bool (call @highmir.lwRegion st g m bodyR 0))
+    (if (not ended) (do
+      (let rv @ir.Inst (make @ir.OpReturn 0 0 0 0 0 0 0 0 0))
+      (let _ u32 (call @ir.Module.Emit m (load (addr st .CurBlock)) rv))))
+    (next (add.wrap f 1)))
+
+  (ret (load (addr st .OK))))

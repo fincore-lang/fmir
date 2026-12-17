@@ -1,0 +1,94 @@
+; End-to-end tests of self-hosted High-MIR lowering:
+; .fms text -> highmir.ParseGraph -> highmir.Validate -> highmir.Lower -> ir.Module -> eval.VM.Run.
+
+(func @lower_test.run0 {:params [[src str] [funcIdx u32]] :ret @eval.Result :effects [Alloc State]}
+  (let g (ptr @highmir.Graph) (new))
+  (let m (ptr @ir.Module) (new))
+  (let vm (ptr @eval.VM) (new))
+  (let bad @eval.Result (zero))
+  (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret bad)))
+  (if (not (call @highmir.Lower g m)) (do (ret bad)))
+  (let noArgs (slice i64) (zero))
+  (ret (call @eval.VM.Run vm m funcIdx noArgs 10000)))
+
+(func @lower_test.run1 {:params [[src str] [funcIdx u32] [arg0 i64]] :ret @eval.Result :effects [Alloc State]}
+  (let g (ptr @highmir.Graph) (new))
+  (let m (ptr @ir.Module) (new))
+  (let vm (ptr @eval.VM) (new))
+  (let bad @eval.Result (zero))
+  (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret bad)))
+  (if (not (call @highmir.Lower g m)) (do (ret bad)))
+  (let args (slice i64) (new_slice 1 1))
+  (store (addr args [0]) arg0)
+  (ret (call @eval.VM.Run vm m funcIdx args 10000)))
+
+; 1. Linux x64 layout: sizes, alignments, struct padding, array strides
+(func @test.lower.LayoutX64 {:ret u8 :effects [Alloc State]}
+  (let g (ptr @highmir.Graph) (new))
+  (call @highmir.Graph.Reset g)
+  (if (!= (call @highmir.TypeSize g @highmir.TU8 0) 1) (do (ret 1)))
+  (if (!= (call @highmir.TypeSize g @highmir.TU32 0) 4) (do (ret 2)))
+  (if (!= (call @highmir.TypeSize g @highmir.TI64 0) 8) (do (ret 3)))
+  (if (!= (call @highmir.TypeSize g @highmir.TStr 0) 16) (do (ret 4)))
+  ; Struct { u8, u64, u32 } -> offsets 0, 8, 16; size = 24, align = 8
+  (let fs (slice u32) (new_slice 3 3))
+  (store (addr fs [0]) @highmir.TU8)
+  (store (addr fs [1]) @highmir.TU64)
+  (store (addr fs [2]) @highmir.TU32)
+  (let st u32 (call @highmir.spMakeStructType g fs))
+  (if (!= (call @highmir.TypeAlign g st 0) 8) (do (ret 5)))
+  (if (!= (call @highmir.TypeSize g st 0) 24) (do (ret 6)))
+  (if (!= (call @highmir.FieldOffset g st 0) 0) (do (ret 7)))
+  (if (!= (call @highmir.FieldOffset g st 1) 8) (do (ret 8)))
+  (if (!= (call @highmir.FieldOffset g st 2) 16) (do (ret 9)))
+  ; Array [5]u32 -> size 20, stride 4
+  (let arr u32 (call @highmir.Graph.Array g @highmir.TU32 5))
+  (if (!= (call @highmir.TypeSize g arr 0) 20) (do (ret 10)))
+  (if (!= (call @highmir.ElemStride g arr) 4) (do (ret 11)))
+  (ret 0))
+
+; 2. End-to-end arithmetic & if/else branching
+(func @test.lower.ArithAndBranch {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @m.f {:params [[x i64]] :ret i64}\n  (let r i64 (if (< x 10)\n    (do (yield (add.wrap (mul.wrap x 3) 1)))\n    (do (yield (sub.wrap x 10)))))\n  (ret r))\n"))
+  (let r1 @eval.Result (call @lower_test.run1 src 0 5))
+  (if (or (not (field r1 .OK)) (!= (field r1 .IntVal) 16)) (do (ret 1)))
+  (let r2 @eval.Result (call @lower_test.run1 src 0 25))
+  (if (or (not (field r2 .OK)) (!= (field r2 .IntVal) 15)) (do (ret 2)))
+  (ret 0))
+
+; 3. End-to-end loop with carried values & break result (sum 1..n)
+(func @test.lower.LoopSum {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @m.sum {:params [[n i64]] :ret i64}\n  (let r i64 (loop [[i i64 1] [acc i64 0]]\n    (if (> i n) (do (break acc)))\n    (next (add.wrap i 1) (add.wrap acc i))))\n  (ret r))\n"))
+  (let r @eval.Result (call @lower_test.run1 src 0 10))
+  (if (or (not (field r .OK)) (!= (field r .IntVal) 55)) (do (ret 1)))
+  (ret 0))
+
+; 4. End-to-end recursive function call (fact(6) = 720)
+(func @test.lower.Recursion {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @m.fact {:params [[n i64]] :ret i64}\n  (if (<= n 1) (do (ret 1)))\n  (let sub i64 (call @m.fact (sub.wrap n 1)))\n  (ret (mul.wrap n sub)))\n"))
+  (let r @eval.Result (call @lower_test.run1 src 0 6))
+  (if (or (not (field r .OK)) (!= (field r .IntVal) 720)) (do (ret 1)))
+  (ret 0))
+
+; 5. End-to-end structs & arrays (make, field, with, elem, with_elem)
+(func @test.lower.StructAndArray {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @m.agg {:ret i64}\n  (let a i64 (const 10))\n  (let b i64 (const 20))\n  (let p (struct i64 i64) (make a b))\n  (let p2 (struct i64 i64) (with p 1 35))\n  (let arr (array i64 4) (zero))\n  (let arr2 (array i64 4) (with_elem arr 2 7))\n  (let x i64 (field p2 0))\n  (let y i64 (field p2 1))\n  (let z i64 (elem arr2 2))\n  (ret (add.wrap (add.wrap x y) z)))\n"))
+  (let r @eval.Result (call @lower_test.run0 src 0))
+  ; 10 + 35 + 7 = 52
+  (if (or (not (field r .OK)) (!= (field r .IntVal) 52)) (do (ret 1)))
+  (ret 0))
+
+; 6. End-to-end memory (new, store, load) & slices (new_slice, slice, len, text)
+(func @test.lower.MemAndSlice {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @m.mem {:ret i64 :effects [Alloc State]}\n  (let p (ptr i64) (new))\n  (let v40 i64 (const 40))\n  (store p v40)\n  (let got i64 (load p))\n  (let s (slice i64) (new_slice 8 8))\n  (let sub (slice i64) (slice s 2 6 8))\n  (let slen usize (len sub))\n  (let txt str (text \"hello\"))\n  (let tlen usize (len txt))\n  (let sum u64 (add.wrap slen tlen))\n  (ret (add.wrap got (convert.wrap sum))))\n"))
+  (let r @eval.Result (call @lower_test.run0 src 0))
+  ; 40 + 4 + 5 = 49
+  (if (or (not (field r .OK)) (!= (field r .IntVal) 49)) (do (ret 1)))
+  (ret 0))
+
+; 7. End-to-end division by zero trap -> TrapDiv0
+(func @test.lower.DivZeroTrap {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @m.div0 {:params [[x i64]] :ret i64}\n  (let z i64 (const 0))\n  (ret (div x z)))\n"))
+  (let r @eval.Result (call @lower_test.run1 src 0 7))
+  (if (and (field r .Trap) (= (field r .TrapCode) @eval.TrapDiv0)) (do (ret 0)))
+  (ret 1))

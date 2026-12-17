@@ -1,0 +1,112 @@
+; Linux x64 type layout for self-hosted High-MIR: sizes, alignments, and struct field offsets.
+
+(func @highmir.LayoutX64 {:ret @highmir.Layout}
+  (ret (make 64 8 0)))
+
+(func @highmir.alignUp32 {:params [[n u32] [a u32]] :ret u32}
+  (if (<= a 1) (do (ret n)))
+  (let mask u32 (sub.wrap a 1))
+  (ret (bit_and (add.wrap n mask) (bit_not mask))))
+
+; TypeAlign returns the alignment in bytes of High-MIR type ty on Linux x64.
+(func @highmir.TypeAlign {:params [[g (ptr @highmir.Graph)] [ty u32] [depth u32]] :ret u32 :effects [State]}
+  (if (or (= ty 0) (> depth @highmir.MaxDepth)) (do (ret 1)))
+  (let e u32 (call @highmir.Graph.Erase g ty))
+  (if (or (= e @highmir.TU8) (or (= e @highmir.TI8) (= e @highmir.TBool))) (do (ret 1)))
+  (if (or (= e @highmir.TU16) (= e @highmir.TI16)) (do (ret 2)))
+  (if (or (= e @highmir.TU32) (or (= e @highmir.TI32) (= e @highmir.TF32))) (do (ret 4)))
+  (if (or (= e @highmir.TU64) (or (= e @highmir.TI64) (or (= e @highmir.TUsize) (or (= e @highmir.TIsize) (or (= e @highmir.TF64) (or (= e @highmir.TStr) (or (= e @highmir.TBytes) (= e @highmir.TPtrU8)))))))) (do (ret 8)))
+  (let t (ptr @highmir.Type) (addr g .Types [e]))
+  (let k u8 (load (addr t .Kind)))
+  (if (or (= k @highmir.TKPtr) (or (= k @highmir.TKSlice) (or (= k @highmir.TKStr) (= k @highmir.TKFn)))) (do (ret 8)))
+  (if (or (= k @highmir.TKArray) (= k @highmir.TKVec)) (do
+    (ret (call @highmir.TypeAlign g (load (addr t .Elem)) (add.wrap depth 1)))))
+  (if (= k @highmir.TKStruct) (do
+    (let ln u32 (load (addr t .Len)))
+    (let pr u32 (load (addr t .Pred)))
+    (let maxA u32
+      (loop [[i u32 0] [best u32 1]]
+        (if (>= i ln) (do (break best)))
+        (let ft u32 (load (addr g .Args [(add.wrap pr i)])))
+        (let fa u32 (call @highmir.TypeAlign g ft (add.wrap depth 1)))
+        (let nb u32 (if (> fa best) (do (yield fa)) (do (yield best))))
+        (next (add.wrap i 1) nb)))
+    (ret maxA)))
+  (if (= k @highmir.TKNamed) (do
+    (ret (call @highmir.TypeAlign g (load (addr t .Elem)) (add.wrap depth 1)))))
+  (ret 8))
+
+; TypeSize returns the size in bytes of High-MIR type ty on Linux x64.
+(func @highmir.TypeSize {:params [[g (ptr @highmir.Graph)] [ty u32] [depth u32]] :ret u32 :effects [State]}
+  (if (or (= ty 0) (> depth @highmir.MaxDepth)) (do (ret 0)))
+  (let e u32 (call @highmir.Graph.Erase g ty))
+  (if (or (= e @highmir.TU8) (or (= e @highmir.TI8) (= e @highmir.TBool))) (do (ret 1)))
+  (if (or (= e @highmir.TU16) (= e @highmir.TI16)) (do (ret 2)))
+  (if (or (= e @highmir.TU32) (or (= e @highmir.TI32) (= e @highmir.TF32))) (do (ret 4)))
+  (if (or (= e @highmir.TU64) (or (= e @highmir.TI64) (or (= e @highmir.TUsize) (or (= e @highmir.TIsize) (or (= e @highmir.TF64) (= e @highmir.TPtrU8)))))) (do (ret 8)))
+  (if (= e @highmir.TStr) (do (ret 16)))
+  (if (= e @highmir.TBytes) (do (ret 24)))
+  (let t (ptr @highmir.Type) (addr g .Types [e]))
+  (let k u8 (load (addr t .Kind)))
+  (if (or (= k @highmir.TKPtr) (= k @highmir.TKFn)) (do (ret 8)))
+  (if (= k @highmir.TKStr) (do (ret 16)))
+  (if (= k @highmir.TKSlice) (do (ret 24)))
+  (if (or (= k @highmir.TKArray) (= k @highmir.TKVec)) (do
+    (let esz u32 (call @highmir.TypeSize g (load (addr t .Elem)) (add.wrap depth 1)))
+    (let eal u32 (call @highmir.TypeAlign g (load (addr t .Elem)) (add.wrap depth 1)))
+    (let stride u32 (call @highmir.alignUp32 esz eal))
+    (ret (mul.wrap stride (load (addr t .Len))))))
+  (if (= k @highmir.TKStruct) (do
+    (let ln u32 (load (addr t .Len)))
+    (let pr u32 (load (addr t .Pred)))
+    (let res (struct [off u32] [maxA u32])
+      (loop [[i u32 0] [off u32 0] [maxA u32 1]]
+        (if (>= i ln) (do (break (make off maxA))))
+        (let ft u32 (load (addr g .Args [(add.wrap pr i)])))
+        (let fa u32 (call @highmir.TypeAlign g ft (add.wrap depth 1)))
+        (let fs u32 (call @highmir.TypeSize g ft (add.wrap depth 1)))
+        (let aligned u32 (call @highmir.alignUp32 off fa))
+        (let na u32 (if (> fa maxA) (do (yield fa)) (do (yield maxA))))
+        (next (add.wrap i 1) (add.wrap aligned fs) na)))
+    (ret (call @highmir.alignUp32 (field res .off) (field res .maxA)))))
+  (if (= k @highmir.TKNamed) (do
+    (ret (call @highmir.TypeSize g (load (addr t .Elem)) (add.wrap depth 1)))))
+  (ret 8))
+
+; FieldOffset returns the byte offset of field idx in struct type ty on Linux x64.
+(func @highmir.FieldOffset {:params [[g (ptr @highmir.Graph)] [ty u32] [idx u32]] :ret u32 :effects [State]}
+  (let e u32 (call @highmir.Graph.Erase g ty))
+  (let t (ptr @highmir.Type) (addr g .Types [e]))
+  (let k u8 (load (addr t .Kind)))
+  (if (= k @highmir.TKNamed) (do
+    (ret (call @highmir.FieldOffset g (load (addr t .Elem)) idx))))
+  (if (!= k @highmir.TKStruct) (do (ret 0)))
+  (let ln u32 (load (addr t .Len)))
+  (let pr u32 (load (addr t .Pred)))
+  (let off u32
+    (loop [[i u32 0] [cur u32 0]]
+      (if (or (>= i ln) (> i idx)) (do (break cur)))
+      (let ft u32 (load (addr g .Args [(add.wrap pr i)])))
+      (let fa u32 (call @highmir.TypeAlign g ft 0))
+      (let aligned u32 (call @highmir.alignUp32 cur fa))
+      (if (= i idx) (do (break aligned)))
+      (let fs u32 (call @highmir.TypeSize g ft 0))
+      (next (add.wrap i 1) (add.wrap aligned fs))))
+  (ret off))
+
+; ElemStride returns the byte stride of elements of array/slice/ptr type ty.
+(func @highmir.ElemStride {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret u32 :effects [State]}
+  (let e u32 (call @highmir.Graph.Erase g ty))
+  (if (= e @highmir.TStr) (do (ret 1)))
+  (if (= e @highmir.TBytes) (do (ret 1)))
+  (if (= e @highmir.TPtrU8) (do (ret 1)))
+  (let t (ptr @highmir.Type) (addr g .Types [e]))
+  (let k u8 (load (addr t .Kind)))
+  (if (= k @highmir.TKNamed) (do
+    (ret (call @highmir.ElemStride g (load (addr t .Elem))))))
+  (if (or (= k @highmir.TKArray) (or (= k @highmir.TKVec) (or (= k @highmir.TKSlice) (= k @highmir.TKPtr)))) (do
+    (let el u32 (load (addr t .Elem)))
+    (let sz u32 (call @highmir.TypeSize g el 0))
+    (let al u32 (call @highmir.TypeAlign g el 0))
+    (ret (call @highmir.alignUp32 sz al))))
+  (ret 8))
