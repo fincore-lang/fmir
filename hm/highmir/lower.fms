@@ -5,6 +5,7 @@
 (type @highmir.LowerState (struct
   [ValMap (array u32 @highmir.MaxValues)]
   [FuncMap (array u32 @highmir.MaxFuncs)]
+  [StaticMap (array u32 @highmir.MaxStatics)]
   [CurFunc u32]
   [CurBlock u32]
   [YieldSlot u32]
@@ -189,14 +190,23 @@
         (next (load (addr nd .Next)))))
 
       (if (= op @highmir.NZero) (do
-        (if (call @highmir.lwIsAgg g dty)
+        (let dk u8 (if (>= dty @highmir.firstType) (do (yield (load (addr g .Types [(call @highmir.Graph.Erase g dty)] .Kind)))) (do (yield 0))))
+        (if (or (= dty @highmir.TStr) (or (= dty @highmir.TBytes) (= dk @highmir.TKSlice)))
           (do
-            (let sz u32 (call @highmir.TypeSize g dty 0))
-            (let p u32 (call @highmir.lwAllocBytes m bid sz true))
-            (store (addr st .ValMap [dst]) p))
+            (let z0 u32 (call @ir.Module.EmitConstInt m bid @ir.TyU64 0))
+            (let fat u32 (call @ir.Module.NewVal m ldstTy))
+            (let fm @ir.Inst (make @ir.OpFatMake 0 0 fat ldstTy z0 z0 z0 0 0))
+            (let _ u32 (call @ir.Module.Emit m bid fm))
+            (store (addr st .ValMap [dst]) fat))
           (do
-            (let lv u32 (call @ir.Module.EmitConstInt m bid ldstTy 0))
-            (store (addr st .ValMap [dst]) lv)))
+            (if (call @highmir.lwIsAgg g dty)
+              (do
+                (let sz u32 (call @highmir.TypeSize g dty 0))
+                (let p u32 (call @highmir.lwAllocBytes m bid sz true))
+                (store (addr st .ValMap [dst]) p))
+              (do
+                (let lv u32 (call @ir.Module.EmitConstInt m bid ldstTy 0))
+                (store (addr st .ValMap [dst]) lv)))))
         (next (load (addr nd .Next)))))
 
       (if (= op @highmir.NText) (do
@@ -338,8 +348,17 @@
       (if (= op @highmir.NAddr) (do
         (let start u32 (load (addr nd .ArgStart)))
         (let cnt u32 (load (addr nd .ArgCount)))
+        (let ak u8 (if (>= aTy @highmir.firstType) (do (yield (load (addr g .Types [aTy] .Kind)))) (do (yield 0))))
+        (let baseP u32
+          (if (or (= ak @highmir.TKSlice) (= aTy @highmir.TStr) (= aTy @highmir.TBytes))
+            (do
+              (let dp u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+              (let fd @ir.Inst (make @ir.OpFatData 0 0 dp @ir.TyRawPtr (load (addr st .ValMap [a])) 0 0 0 0))
+              (let _ u32 (call @ir.Module.Emit m bid fd))
+              (yield dp))
+            (do (yield (load (addr st .ValMap [a]))))))
         (let curPtr u32
-          (loop [[i u32 0] [pV u32 (load (addr st .ValMap [a]))] [curTy u32 aTy]]
+          (loop [[i u32 0] [pV u32 baseP] [curTy u32 aTy]]
             (if (>= i cnt) (do (break pV)))
             (let idxV u32 (load (addr st .ValMap [(load (addr g .Args [(add.wrap start i)]))])))
             (let stride u32 (call @highmir.ElemStride g curTy))
@@ -349,6 +368,32 @@
             (let nextTy u32 (if (>= curTy @highmir.firstType) (do (yield (load (addr g .Types [curTy] .Elem)))) (do (yield curTy))))
             (next (add.wrap i 1) nxtPtr nextTy)))
         (store (addr st .ValMap [dst]) curPtr)
+        (next (load (addr nd .Next)))))
+
+      ; --- Static Constant / Global Read (var_get) ---
+      (if (= op @highmir.NVarGet) (do
+        (let gid u32 (load (addr st .StaticMap [imm])))
+        (let gp u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+        (let ag @ir.Inst (make @ir.OpAddrGlobal 0 0 gp @ir.TyRawPtr gid 0 0 0 0))
+        (let _ u32 (call @ir.Module.Emit m bid ag))
+        (let sty u32 (load (addr g .Statics [imm] .Type)))
+        (let start u32 (load (addr nd .ArgStart)))
+        (let cnt u32 (load (addr nd .ArgCount)))
+        (let elemP u32
+          (loop [[i u32 0] [pV u32 gp] [curTy u32 sty]]
+            (if (>= i cnt) (do (break pV)))
+            (let idxV u32 (load (addr st .ValMap [(load (addr g .Args [(add.wrap start i)]))])))
+            (let stride u32 (call @highmir.ElemStride g curTy))
+            (let nxtPtr u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+            (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 nxtPtr @ir.TyRawPtr pV idxV stride 0 0))
+            (let _ u32 (call @ir.Module.Emit m bid ia))
+            (let nextTy u32 (if (>= curTy @highmir.firstType) (do (yield (load (addr g .Types [curTy] .Elem)))) (do (yield curTy))))
+            (next (add.wrap i 1) nxtPtr nextTy)))
+        (if (call @highmir.lwIsAgg g dty)
+          (do (store (addr st .ValMap [dst]) elemP))
+          (do
+            (let lv u32 (call @highmir.lwEmitLoad m bid ldstTy elemP 0))
+            (store (addr st .ValMap [dst]) lv)))
         (next (load (addr nd .Next)))))
 
       ; --- Aggregates (make, field, with, elem, with_elem) ---
@@ -362,12 +407,20 @@
         (loop [[i u32 0]]
           (if (>= i cnt) (do (break)))
           (let fv u32 (load (addr g .Args [(add.wrap start i)])))
-          (let fLow u32 (call @highmir.lwType g (call @highmir.Graph.TypeOf g fv)))
+          (let fty u32 (call @highmir.Graph.TypeOf g fv))
           (let off u32
             (if (= dk @highmir.TKStruct)
               (do (yield (call @highmir.FieldOffset g dty i)))
               (do (yield (mul.wrap i stride)))))
-          (call @highmir.lwEmitStore m bid fLow p (load (addr st .ValMap [fv])) off)
+          (if (call @highmir.lwIsAgg g fty)
+            (do
+              (let fp u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+              (let fa @ir.Inst (make @ir.OpFieldAddr 0 0 fp @ir.TyRawPtr p off 0 0 0))
+              (let _ u32 (call @ir.Module.Emit m bid fa))
+              (call @highmir.lwCopyBytes m bid fp (load (addr st .ValMap [fv])) (call @highmir.TypeSize g fty 0)))
+            (do
+              (let fLow u32 (call @highmir.lwType g fty))
+              (call @highmir.lwEmitStore m bid fLow p (load (addr st .ValMap [fv])) off)))
           (next (add.wrap i 1)))
         (store (addr st .ValMap [dst]) p)
         (next (load (addr nd .Next)))))
@@ -383,8 +436,15 @@
             (store (addr st .ValMap [dst]) lv))
           (do
             (let off u32 (call @highmir.FieldOffset g aTy imm))
-            (let lv u32 (call @highmir.lwEmitLoad m bid ldstTy (load (addr st .ValMap [a])) off))
-            (store (addr st .ValMap [dst]) lv)))
+            (if (call @highmir.lwIsAgg g dty)
+              (do
+                (let fp u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+                (let fa @ir.Inst (make @ir.OpFieldAddr 0 0 fp @ir.TyRawPtr (load (addr st .ValMap [a])) off 0 0 0))
+                (let _ u32 (call @ir.Module.Emit m bid fa))
+                (store (addr st .ValMap [dst]) fp))
+              (do
+                (let lv u32 (call @highmir.lwEmitLoad m bid ldstTy (load (addr st .ValMap [a])) off))
+                (store (addr st .ValMap [dst]) lv)))))
         (next (load (addr nd .Next)))))
 
       (if (= op @highmir.NWith) (do
@@ -392,18 +452,38 @@
         (let p u32 (call @highmir.lwAllocBytes m bid sz false))
         (call @highmir.lwCopyBytes m bid p (load (addr st .ValMap [a])) sz)
         (let off u32 (call @highmir.FieldOffset g dty imm))
-        (let bLow u32 (call @highmir.lwType g (call @highmir.Graph.TypeOf g b)))
-        (call @highmir.lwEmitStore m bid bLow p (load (addr st .ValMap [b])) off)
+        (let bty u32 (call @highmir.Graph.TypeOf g b))
+        (if (call @highmir.lwIsAgg g bty)
+          (do
+            (let fp u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+            (let fa @ir.Inst (make @ir.OpFieldAddr 0 0 fp @ir.TyRawPtr p off 0 0 0))
+            (let _ u32 (call @ir.Module.Emit m bid fa))
+            (call @highmir.lwCopyBytes m bid fp (load (addr st .ValMap [b])) (call @highmir.TypeSize g bty 0)))
+          (do
+            (let bLow u32 (call @highmir.lwType g bty))
+            (call @highmir.lwEmitStore m bid bLow p (load (addr st .ValMap [b])) off)))
         (store (addr st .ValMap [dst]) p)
         (next (load (addr nd .Next)))))
 
       (if (or (= op @highmir.NElem) (= op @highmir.NRead)) (do
         (let stride u32 (call @highmir.ElemStride g aTy))
+        (let ak u8 (if (>= aTy @highmir.firstType) (do (yield (load (addr g .Types [aTy] .Kind)))) (do (yield 0))))
+        (let baseP u32
+          (if (or (= aTy @highmir.TStr) (or (= aTy @highmir.TBytes) (= ak @highmir.TKSlice)))
+            (do
+              (let dp u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+              (let fd @ir.Inst (make @ir.OpFatData 0 0 dp @ir.TyRawPtr (load (addr st .ValMap [a])) 0 0 0 0))
+              (let _ u32 (call @ir.Module.Emit m bid fd))
+              (yield dp))
+            (do (yield (load (addr st .ValMap [a]))))))
         (let ep u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
-        (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 ep @ir.TyRawPtr (load (addr st .ValMap [a])) (load (addr st .ValMap [b])) stride 0 0))
+        (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 ep @ir.TyRawPtr baseP (load (addr st .ValMap [b])) stride 0 0))
         (let _ u32 (call @ir.Module.Emit m bid ia))
-        (let lv u32 (call @highmir.lwEmitLoad m bid ldstTy ep 0))
-        (store (addr st .ValMap [dst]) lv)
+        (if (call @highmir.lwIsAgg g dty)
+          (do (store (addr st .ValMap [dst]) ep))
+          (do
+            (let lv u32 (call @highmir.lwEmitLoad m bid ldstTy ep 0))
+            (store (addr st .ValMap [dst]) lv)))
         (next (load (addr nd .Next)))))
 
       (if (= op @highmir.NWithElem) (do
@@ -414,8 +494,12 @@
         (let ep u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
         (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 ep @ir.TyRawPtr p (load (addr st .ValMap [b])) stride 0 0))
         (let _ u32 (call @ir.Module.Emit m bid ia))
-        (let cLow u32 (call @highmir.lwType g (call @highmir.Graph.TypeOf g c)))
-        (call @highmir.lwEmitStore m bid cLow ep (load (addr st .ValMap [c])) 0)
+        (let cty u32 (call @highmir.Graph.TypeOf g c))
+        (if (call @highmir.lwIsAgg g cty)
+          (do (call @highmir.lwCopyBytes m bid ep (load (addr st .ValMap [c])) (call @highmir.TypeSize g cty 0)))
+          (do
+            (let cLow u32 (call @highmir.lwType g cty))
+            (call @highmir.lwEmitStore m bid cLow ep (load (addr st .ValMap [c])) 0)))
         (store (addr st .ValMap [dst]) p)
         (next (load (addr nd .Next)))))
 
@@ -580,6 +664,34 @@
   (let st (ptr @highmir.LowerState) (new))
   (store (addr st .OK) true)
   (let fcnt u32 (load (addr g .FuncCount)))
+
+  ; Pass 0: emit static constant tables into ir.Module globals
+  (let scnt u32 (load (addr g .StaticCount)))
+  (loop [[sid u32 0]]
+    (if (>= sid scnt) (do (break)))
+    (let srec (ptr @highmir.Static) (addr g .Statics [sid]))
+    (let sty u32 (load (addr srec .Type)))
+    (let first u32 (load (addr srec .First)))
+    (let cnt u32 (load (addr srec .Count)))
+    (let stride u32 (call @highmir.ElemStride g sty))
+    (let totalBytes usize (mul.wrap (convert.wrap cnt) (convert.wrap stride)))
+    (let arrLow u32 (call @ir.TypeTable.InternArray (addr m .Types) @ir.TyU8 (convert.wrap totalBytes)))
+    (let gid u32 (call @ir.Module.AddGlobal m (text "static") arrLow @ir.AddrConst false false))
+    (if (> totalBytes 0) (do
+      (let ibuf (slice u8) (new_slice totalBytes totalBytes))
+      (loop [[i u32 0]]
+        (if (>= i cnt) (do (break)))
+        (let cellV u64 (load (addr g .Consts [(add.wrap first i)] .V)))
+        (let base usize (mul.wrap (convert.wrap i) (convert.wrap stride)))
+        (loop [[b u32 0]]
+          (if (>= b stride) (do (break)))
+          (let sh u32 (mul.wrap b 8))
+          (store (addr ibuf [(add.wrap base (convert.wrap b))]) (convert.wrap (shr cellV sh)))
+          (next (add.wrap b 1)))
+        (next (add.wrap i 1)))
+      (let _ bool (call @ir.Module.SetGlobalInitBytes m gid ibuf))))
+    (store (addr st .StaticMap [sid]) gid)
+    (next (add.wrap sid 1)))
 
   ; Pass 1: declare all Low-MIR functions
   (loop [[f u32 0]]

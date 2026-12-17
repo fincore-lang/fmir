@@ -415,14 +415,30 @@ pub const Emitter = struct {
         try self.w("};\n");
 
         if (std.mem.eql(u8, eff.sym, "@linux.Syscall")) {
-            try self.w("fn fmsDefaultLinuxWrite(_: ?*anyopaque, fd: u8, msg: FmsStr) ");
-            if (is_abortable) try self.w("FmsAbort!");
-            try self.w("usize {\n    return fmsLinuxWrite(fd, msg);\n}\n");
+            for (eff.ops) |op| {
+                if (std.mem.eql(u8, op.op_name, "write")) {
+                    try self.w("fn fmsDefaultLinuxWrite(_: ?*anyopaque, fd: u8, msg: FmsStr) ");
+                    if (is_abortable) try self.w("FmsAbort!");
+                    try self.w("usize {\n    return fmsLinuxWrite(fd, msg);\n}\n");
+                } else if (std.mem.eql(u8, op.op_name, "read")) {
+                    try self.w("fn fmsDefaultLinuxRead(_: ?*anyopaque, fd: u8, buf: FmsSlice(u8)) ");
+                    if (is_abortable) try self.w("FmsAbort!");
+                    try self.w("usize {\n    return fmsLinuxRead(fd, buf);\n}\n");
+                }
+            }
             try self.w("var cur_H_");
             try self.writeSymRaw(eff.sym);
             try self.w(": ?H_");
             try self.writeSymRaw(eff.sym);
-            try self.w(" = .{\n    .ctx = null,\n    .op_write = &fmsDefaultLinuxWrite,\n};\n\n");
+            try self.w(" = .{\n    .ctx = null,\n");
+            for (eff.ops) |op| {
+                if (std.mem.eql(u8, op.op_name, "write")) {
+                    try self.w("    .op_write = &fmsDefaultLinuxWrite,\n");
+                } else if (std.mem.eql(u8, op.op_name, "read")) {
+                    try self.w("    .op_read = &fmsDefaultLinuxRead,\n");
+                }
+            }
+            try self.w("};\n\n");
         } else {
             try self.w("var cur_H_");
             try self.writeSymRaw(eff.sym);

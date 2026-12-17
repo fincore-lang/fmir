@@ -247,6 +247,14 @@ pub const PRELUDE: []const u8 =
     \\    return rc;
     \\}
     \\
+    \\fn fmsLinuxRead(fd: u8, buf: FmsSlice(u8)) usize {
+    \\    if (buf.len == 0) return 0;
+    \\    const p = buf.ptr orelse return 0;
+    \\    const rc = std.os.linux.read(@intCast(fd), p, buf.len);
+    \\    if (@as(isize, @bitCast(rc)) < 0) return 0;
+    \\    return rc;
+    \\}
+    \\
     \\fn fmsCmpEq(a: anytype, b: anytype) bool {
     \\    const Ta = @TypeOf(a);
     \\    const Tb = @TypeOf(b);
