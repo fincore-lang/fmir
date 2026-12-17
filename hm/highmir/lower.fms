@@ -428,6 +428,27 @@
         (call @highmir.lwEmitStore m bid cLow ep (load (addr st .ValMap [c])) 0)
         (next (load (addr nd .Next)))))
 
+      ; --- Linux Syscall (NHost Imm=1 -> SYS_write(fd, ptr, len)) ---
+      (if (= op @highmir.NHost) (do
+        (if (= imm 1) (do
+          (let fdV u32 (load (addr st .ValMap [a])))
+          (let msgV u32 (load (addr st .ValMap [b])))
+          (let dataPtr u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
+          (let fdIns @ir.Inst (make @ir.OpFatData 0 0 dataPtr @ir.TyRawPtr msgV 0 0 0 0))
+          (let _ u32 (call @ir.Module.Emit m bid fdIns))
+          (let msgLen u32 (call @ir.Module.NewVal m @ir.TyU64))
+          (let fmIns @ir.Inst (make @ir.OpFatMeta 0 0 msgLen @ir.TyU64 msgV 0 0 0 0))
+          (let _ u32 (call @ir.Module.Emit m bid fmIns))
+          (let sysNo u32 (call @ir.Module.EmitConstInt m bid @ir.TyU64 1))
+          (let argStart u32 (call @ir.Module.AddArg m fdV))
+          (let _ u32 (call @ir.Module.AddArg m dataPtr))
+          (let _ u32 (call @ir.Module.AddArg m msgLen))
+          (let lv u32 (call @ir.Module.NewVal m ldstTy))
+          (let scIns @ir.Inst (make @ir.OpSyscall 0 0 lv ldstTy sysNo argStart 3 0 0))
+          (let _ u32 (call @ir.Module.Emit m bid scIns))
+          (if (!= dst 0) (do (store (addr st .ValMap [dst]) lv)))))
+        (next (load (addr nd .Next)))))
+
       ; --- Direct Call ---
       (if (= op @highmir.NCall) (do
         (let callee u32 (load (addr nd .Callee)))

@@ -748,6 +748,23 @@
     (let nid u32 (call @highmir.Graph.add g r n4 expectTy))
     (ret (call @highmir.Graph.Result g nid))))
 
+  ; perform @linux.Syscall.write fd msg -> NHost (Imm = 1)
+  (if (call @highmir.spAtomEq p op (text "perform")) (do
+    (let effOp @highmir.Span (call @highmir.spReadAtom p))
+    (if (call @highmir.spAtomEq p effOp (text "@linux.Syscall.write")) (do
+      (let fd u32 (call @highmir.spParseOperand p g @highmir.TU8 d1))
+      (let msg u32 (call @highmir.spParseOperand p g @highmir.TStr d1))
+      (let _ bool (call @highmir.spEat p 41))
+      (let z @highmir.Node (zero))
+      (let n1 @highmir.Node (with z .Op @highmir.NHost))
+      (let n2 @highmir.Node (with n1 .A fd))
+      (let n3 @highmir.Node (with n2 .B msg))
+      (let n4 @highmir.Node (with n3 .Imm 1))
+      (let nid u32 (call @highmir.Graph.add g r n4 @highmir.TUsize))
+      (ret (call @highmir.Graph.Result g nid))))
+    (call @highmir.spFail p)
+    (ret 0)))
+
   ; call @fn args...
   (if (call @highmir.spAtomEq p op (text "call")) (do
     (let fnAtom @highmir.Span (call @highmir.spReadAtom p))
@@ -757,13 +774,18 @@
         (do (yield (slice fnSl 1 (len fnSl) (len fnSl))))
         (do (yield fnSl))))
     (let found @highmir.FoundU32 (call @highmir.Graph.FindFunc g nameSl))
+    (let callee0 u32 (if (field found .Ok) (do (yield (field found .Val))) (do (yield 0))))
     (let abuf (slice u32) (new_slice @highmir.SParseMaxArgs @highmir.SParseMaxArgs))
     (let acnt usize
       (loop [[k usize 0]]
         (let nc u8 (call @highmir.spPeek p))
         (if (= nc 41) (do (break k)))
         (if (or (= nc 0) (>= k @highmir.SParseMaxArgs)) (do (call @highmir.spFail p) (break k)))
-        (let av u32 (call @highmir.spParseOperand p g 0 d1))
+        (let argTy u32
+          (if (and (field found .Ok) (< (convert.wrap k) (load (addr g .Funcs [callee0] .ParamCount))))
+            (do (yield (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g (call @highmir.Graph.Param g callee0 (convert.wrap k))))))
+            (do (yield 0))))
+        (let av u32 (call @highmir.spParseOperand p g argTy d1))
         (store (addr abuf [k]) av)
         (next (add.wrap k 1))))
     (let _ bool (call @highmir.spEat p 41))
