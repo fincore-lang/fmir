@@ -1,37 +1,15 @@
-FINC ?= $(shell if [ -x /home/rossen/dev/fincore-lang/fincore/bin/finc ]; then echo /home/rossen/dev/fincore-lang/fincore/bin/finc; else echo finc; fi)
+ZIG ?= $(shell if command -v mise >/dev/null 2>&1; then echo "mise x zig@0.17.1 -- zig"; else echo zig; fi)
+ECOSYSTEM ?= ../ecosystem
 
-.PHONY: all build test host test-host clean
+.PHONY: all build test clean
 
 all: build test
 
 build:
-	mkdir -p bin
-	$(FINC) build -o bin/fmir .
+	$(ZIG) build-exe tools/fms2zig/main.zig -femit-bin=tools/fms2zig/fms2zig
 
 test:
-	$(FINC) test -v ./softfloat
-	$(FINC) test -v ./ir
-	$(FINC) test -v ./eval
-	$(FINC) test -v ./highmir
-	$(FINC) test -v ./highmir/ints
-	$(FINC) test -v ./highmir/wholes
-	$(FINC) test -v ./highmir/floats
-	$(FINC) test -v ./highmir/statics
-	$(FINC) test -v ./highmir/objects
-	$(FINC) test -v ./highmir/samples
-	$(FINC) test -v ./highmir/methods
-	$(FINC) test -v ./highmir/sexpr
-	$(FINC) test -v ./blake3
-	$(FINC) test -v ./store
-
-# The SQLite host is a separate module, because it needs libsqlite3.
-host:
-	mkdir -p bin
-	$(FINC) build -o bin/fmir-store ./host
-
-test-host: host
-	$(FINC) test -v ./host/sqlite
-	bash host/check_kill.sh bin/fmir-store
+	python3 $(ECOSYSTEM)/selfhost/check.py
 
 clean:
-	rm -rf bin
+	rm -rf bin tools/fms2zig/fms2zig

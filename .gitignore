@@ -1,4 +1,5 @@
 bin/
+tools/fms2zig/fms2zig
 *.o
 *.out
 *.wasm
