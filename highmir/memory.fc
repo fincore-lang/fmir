@@ -172,7 +172,7 @@ func (c *Check) storable(g const *Graph, ty u32) bool {
 		if k == TKNone || k == TKNamed { return c.fail(g, EType, 0, "a type has a name but no definition") }
 	}
 	if isPlain(ty) || k == TKPtr { return true }
-	if g.IsAggregate(ty) { return c.typeIn(g, ty, MaxObjectLeaves, maxNest) }
+	if g.IsAggregate(ty) { return c.typeIn(g, ty, MaxObjectLeaves+1, maxNest) }
 	return c.fail(g, EType, 0, "an object has numbers, bool, addresses, slices, texts, structures and array values")
 }
 

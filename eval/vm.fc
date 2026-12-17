@@ -613,7 +613,7 @@ func (vm *VM) run(m const *ir.Module, funcID u32, args const []i64, maxSteps u32
 				continue
 			}
 			addr := (vm.StackTop + 7) & ^u32(7)
-			if addr+sz >= VMRegionBase { return Result{Trap: true, TrapCode: 1, Steps: step} }
+			if addr+sz >= VMRegionBase { return Result{Trap: true, TrapCode: 5, Steps: step} } // the stack here is small
 			vm.StackTop = addr + sz
 			vm.Vals[ins.Dst] = i64(addr)
 		} else if op == ir.OpRegionEnter {

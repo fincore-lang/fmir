@@ -32,7 +32,7 @@ const (
 	SlotHeader u32 = 8 // in the pool, for each slot
 	BufHeader  u32 = 8 // in front of a buffer of a region: its length
 	MaxPayload u32 = 65535 // of a buffer of a region
-	MaxPlanned usize = 1024
+	MaxPlanned usize = 8192
 
 	uniqueMark i64 = 4294967296
 )

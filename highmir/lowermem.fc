@@ -5,17 +5,14 @@
 // header. A slice is three values and a text two, see aggregate.fc. Every place in memory comes
 // from layout.fc, so a structure has the same bytes as in Go.
 //
-// An allocation gets its storage from the plan. Without a place in the plan it goes to the heap
-// of the program, if the target has one: one large global of zeros that only grows. The heap
-// ends with a check. Nothing in it is freed, so a program that runs for long needs a plan.
+// An allocation gets its storage from the plan, and without a plan it is refused. Only when the
+// caller asks for a heap with a size (Lowering.HeapBytes), such an object goes there: one large
+// global of zeros that only grows and ends with a check. Nothing in it is freed.
 package highmir pure
 
 import (
 	"github.com/fincore-lang/fmir/ir"
 )
-
-// DefaultHeap is a heap for a hosted target: memory that nothing touches costs nothing.
-const DefaultHeap u32 = 1073741824
 
 // far is an address that is a pointer of Low-MIR and a constant distance.
 type far struct {
@@ -304,6 +301,7 @@ func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const
 	dst := g.TypeOf(n.Dst)
 	most := lw.num(m, i64(Greatest(TIsize, lw.lay.Word)))
 	if op == NNil { return m.EmitConstInt(lw.block, lowInt(TUsize, lw.lay.Word), 0), true }
+	if g.memoryTooFar(n, lw.lay) { lw.Error = "an object with more than 2 GiB has no translation"; return 0, false }
 	if op == NNew {
 		p := lw.allocate(m, pl, id, lw.num(m, i64(g.SizeIn(g.Types[dst].Elem, lw.lay))))
 		if p == 0 { lw.Error = noPlace; return 0, false }
@@ -391,6 +389,16 @@ func (lw *Lowering) memory(g const *Graph, m *ir.Module, pl const *Plan, n const
 	lw.assertTrue(m, lw.both(m, ir.BinOr, none, lw.cmp(m, ir.CmpNe, lw.address(m, a), lw.num(m, 0))), ir.AssertNotNull, "use of nil")
 	lw.assertTrue(m, lw.cmp(m, ir.CmpULe, b, most), ir.AssertNoOverflow, "size of a slice")
 	return lw.pack(m, lw.address(m, a), b, b, g.Leaves(dst))
+}
+
+// memoryTooFar: the object behind the operation is so large that a distance in it has no place in
+// an instruction.
+func (g const *Graph) memoryTooFar(n const *Node, lay Layout) bool {
+	v := n.A
+	if n.Op == NNew { v = n.Dst }
+	if v == 0 { return false }
+	k := g.KindOf(g.TypeOf(v))
+	return (k == TKPtr || k == TKSlice) && g.Types[g.TypeOf(v)].Elem != TNone && g.SizeIn(g.Types[g.TypeOf(v)].Elem, lay) > 0x7FFFFFFF
 }
 
 func (lw *Lowering) cut(g const *Graph, m *ir.Module, n const *Node) (u32, bool) {
