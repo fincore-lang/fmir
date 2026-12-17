@@ -1,0 +1,38 @@
+; Standard Linux x86-64 syscall numbers and thin wrapper functions built on (syscall ...).
+
+(const @linux.SYS_read u64 0)
+(const @linux.SYS_write u64 1)
+(const @linux.SYS_close u64 3)
+(const @linux.SYS_poll u64 7)
+(const @linux.SYS_mmap u64 9)
+(const @linux.SYS_nanosleep u64 35)
+(const @linux.SYS_exit u64 60)
+(const @linux.SYS_clock_gettime u64 228)
+(const @linux.SYS_openat u64 257)
+
+(const @linux.CLOCK_REALTIME u64 0)
+(const @linux.CLOCK_MONOTONIC u64 1)
+(const @linux.AT_FDCWD u64 18446744073709551516)
+
+(type @linux.Timespec (struct [Sec i64] [Nsec i64]))
+
+(func @linux.read {:params [[fd u64] [buf (ptr u8)] [count u64]] :ret i64 :effects [Unsafe]}
+  (ret (syscall @linux.SYS_read fd (unsafe_addr buf) count)))
+
+(func @linux.write {:params [[fd u64] [buf (ptr u8)] [count u64]] :ret i64 :effects [Unsafe]}
+  (ret (syscall @linux.SYS_write fd (unsafe_addr buf) count)))
+
+(func @linux.openat {:params [[dirfd u64] [path (ptr u8)] [flags u64] [mode u64]] :ret i64 :effects [Unsafe]}
+  (ret (syscall @linux.SYS_openat dirfd (unsafe_addr path) flags mode)))
+
+(func @linux.close {:params [[fd u64]] :ret i64 :effects [Unsafe]}
+  (ret (syscall @linux.SYS_close fd)))
+
+(func @linux.poll {:params [[fds (ptr u8)] [nfds u64] [timeoutMs i64]] :ret i64 :effects [Unsafe]}
+  (ret (syscall @linux.SYS_poll (unsafe_addr fds) nfds (convert.wrap timeoutMs))))
+
+(func @linux.nanosleep {:params [[req (ptr @linux.Timespec)] [rem (ptr @linux.Timespec)]] :ret i64 :effects [Unsafe]}
+  (ret (syscall @linux.SYS_nanosleep (unsafe_addr req) (unsafe_addr rem))))
+
+(func @linux.clock_gettime {:params [[clkId u64] [ts (ptr @linux.Timespec)]] :ret i64 :effects [Unsafe]}
+  (ret (syscall @linux.SYS_clock_gettime clkId (unsafe_addr ts))))

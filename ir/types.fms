@@ -531,7 +531,7 @@
 ; A function: BlockCount blocks from BlockStart, ParamCount parameters from ParamStart.
 ; RetVal is the merged return ValueID. CapMask is Cap*. TrustLevel is Trust*.
 ; Divergence is Div*. DecreasesVal is the ValueID of the termination measure.
-(type @ir.Func (struct [NameStr u32] [SigTypeID u32] [RetTypeID u32] [EntryBlock u32] [BlockStart u32] [BlockCount u32] [ParamStart u32] [ParamCount u32] [RetVal u32] [CapMask u32] [TrustLevel u8] [Divergence u8] [CallConv u8] [IsExport bool] [IsPure bool] [IsNoPanic bool] [IsTerminating bool] [IsGPUSafe bool] [Reachable bool] [HasDecreases bool] [DecreasesVal u32] [FileID u16] [DeclLine u32]))
+(type @ir.Func (struct [NameStr u32] [SigTypeID u32] [RetTypeID u32] [EntryBlock u32] [BlockStart u32] [BlockCount u32] [ParamStart u32] [ParamCount u32] [RetVal u32] [CapMask u32] [TrustLevel u8] [Divergence u8] [CallConv u8] [IsExport bool] [IsPure bool] [IsNoPanic bool] [IsTerminating bool] [IsGPUSafe bool] [Reachable bool] [HasDecreases bool] [DecreasesVal u32] [FileID u16] [DeclLine u32] [IsExtern bool] [ExtLibStr u32] [ExtSymStr u32]))
 ; A global variable. InitConst: 0 = zero bytes, else StrID + 1 of its initial bytes.
 (type @ir.Global (struct [NameStr u32] [TypeID u32] [AddrSpace u32] [InitConst u32] [IsMut bool] [IsExport bool]))
 ; A static pointer inside the initial bytes of a global. Kind is GReloc*.

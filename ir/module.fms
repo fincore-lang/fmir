@@ -272,7 +272,7 @@
   (let nm u32 (call @ir.StrPool.InternStr sp name))
   (let bs u32 (load (addr m .BlockCount)))
   (let pEnd u32 (load (addr m .ParamCount)))
-  (let f @ir.Func (make nm sig retType 0 bs 0 pStart (sub.wrap pEnd pStart) 0 0 @ir.TrustVerified @ir.DivUniform 0 false true true true false true false 0 0 0))
+  (let f @ir.Func (make nm sig retType 0 bs 0 pStart (sub.wrap pEnd pStart) 0 0 @ir.TrustVerified @ir.DivUniform 0 false true true true false true false 0 0 0 false 0 0))
   (store (addr m .Funcs [(convert.wrap fc)]) f)
   (ret fc))
 

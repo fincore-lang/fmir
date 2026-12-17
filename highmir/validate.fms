@@ -565,6 +565,9 @@
     (let declEff u32 (load (addr fn .Effects)))
     (if (not (call @highmir.IsCoreEffectMask declEff)) (do
       (call @highmir.chkFail c @highmir.EEffect f 0 0)))
+    (if (load (addr fn .Extern)) (do
+      (call @highmir.chkCloseTo c mark)
+      (next (add.wrap f 1))))
     (let bodyR u32 (load (addr fn .Body)))
     (let bodyEff u32 (call @highmir.RegionEffects g bodyR 0))
     (let missing u32 (bit_and bodyEff (bit_not declEff)))

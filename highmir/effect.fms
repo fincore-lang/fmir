@@ -49,6 +49,8 @@
   ; Unsafe effects
   (if (<= @highmir.NCast op @highmir.NAs) (do
     (ret @highmir.EffUnsafe)))
+  (if (and (= op @highmir.NHost) (= (load (addr n .Mode)) 1)) (do
+    (ret @highmir.EffUnsafe)))
   ; Direct call inherits callee's declared effects
   (if (= op @highmir.NCall) (do
     (let callee u32 (load (addr n .Callee)))

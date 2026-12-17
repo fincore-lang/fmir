@@ -731,7 +731,7 @@
 (type @highmir.DLRel (struct [ProgId u32] [LocalId u32] [NameOff u32] [NameLen u32] [KeyCount u32] [Lattice u8] [ValType u32] [WindowMs u64] [IsInput bool] [IsOutput bool] [Stratum u32] [AddFn u32] [InsFn u32] [HasFn u32] [GetFn u32] [CountFn u32] [PushFn u32] [RetractFn u32] [DeltaFn u32] [DeltaCountFn u32] [ColTypes (array u32 4)]))
 (type @highmir.DLAtom (struct [RelId u32] [Negated bool] [ArgCount u32] [ArgKind (array u8 4)] [ArgA (array u64 4)] [ArgB (array u64 4)] [ArgAConst (array bool 4)] [ArgBConst (array bool 4)]))
 (type @highmir.DLRule (struct [ProgId u32] [HeadAtom u32] [BodyStart u32] [BodyCount u32] [VarCount u32]))
-(type @highmir.Func (struct [NameOff u32] [NameLen u32] [Result u32] [Body u32] [ParamCount u32] [FirstParam u32] [ValCount u32] [Effects u32] [UserEffects u64] [Stated bool] [Extern bool] [DLKind u8] [DLRef u32]))
+(type @highmir.Func (struct [NameOff u32] [NameLen u32] [Result u32] [Body u32] [ParamCount u32] [FirstParam u32] [ValCount u32] [Effects u32] [UserEffects u64] [Stated bool] [Extern bool] [DLKind u8] [DLRef u32] [ExtLibOff u32] [ExtLibLen u32] [ExtSymOff u32] [ExtSymLen u32]))
 ; What a graph has to know about its target. Word: bits of usize and isize (16, 32 or 64).
 ; Align: the largest alignment of a scalar, in bytes. Float: the rule of package softfloat
 ; for NaN and for a conversion outside the range.

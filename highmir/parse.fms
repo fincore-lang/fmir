@@ -1422,6 +1422,91 @@
     (let nid u32 (call @highmir.Graph.add g r n3 rty))
     (ret (call @highmir.Graph.Result g nid))))
 
+  ; syscall nr [a1 a2 a3 a4 a5 a6] -> i64 (NHost with Mode=1)
+  (if (call @highmir.spAtomEq p op (text "syscall")) (do
+    (let nrV u32 (call @highmir.spParseOperand p g @highmir.TU64 d1))
+    (let abuf (slice u32) (new_slice 6 6))
+    (let acnt usize
+      (loop [[k usize 0]]
+        (let nc u8 (call @highmir.spPeek p))
+        (if (= nc 41) (do (break k)))
+        (if (or (= nc 0) (>= k 6)) (do (call @highmir.spFail p) (break k)))
+        (let av u32 (call @highmir.spParseOperand p g @highmir.TU64 d1))
+        (store (addr abuf [k]) av)
+        (next (add.wrap k 1))))
+    (let _ bool (call @highmir.spEat p 41))
+    (let used (slice u32) (slice abuf 0 acnt acnt))
+    (let start u32 (call @highmir.Graph.withArgs g used))
+    (let rty u32 (if (!= expectTy 0) (do (yield expectTy)) (do (yield @highmir.TI64))))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NHost))
+    (let n2 @highmir.Node (with n1 .Mode 1))
+    (let n3 @highmir.Node (with n2 .A nrV))
+    (let n4 @highmir.Node (with n3 .ArgStart start))
+    (let n5 @highmir.Node (with n4 .ArgCount (convert.wrap acnt)))
+    (let nid u32 (call @highmir.Graph.add g r n5 rty))
+    (ret (call @highmir.Graph.Result g nid))))
+
+  ; cstr "literal" -> (ptr u8) null-terminated C string in .rodata (NText with Mode=1)
+  (if (call @highmir.spAtomEq p op (text "cstr")) (do
+    (let sp @highmir.Pair (call @highmir.spReadStringToGraph p g))
+    (let _ bool (call @highmir.spEat p 41))
+    ; Append NUL byte to g.Texts
+    (let tl u32 (load (addr g .TextLen)))
+    (if (< (convert.wrap tl) @highmir.MaxTextBuf) (do
+      (store (addr g .Texts [tl]) 0)
+      (store (addr g .TextLen) (add.wrap tl 1))))
+    (let rty u32 (if (!= expectTy 0) (do (yield expectTy)) (do (yield (call @highmir.spMakePtrType g @highmir.TU8)))))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NText))
+    (let n2 @highmir.Node (with n1 .Mode 1))
+    (let n3 @highmir.Node (with n2 .Imm (field sp .A)))
+    (let n4 @highmir.Node (with n3 .High (add.wrap (field sp .B) 1)))
+    (let nid u32 (call @highmir.Graph.add g r n4 rty))
+    (ret (call @highmir.Graph.Result g nid))))
+
+  ; unsafe_addr ptr -> u64
+  (if (call @highmir.spAtomEq p op (text "unsafe_addr")) (do
+    (let a u32 (call @highmir.spParseOperand p g 0 d1))
+    (let _ bool (call @highmir.spEat p 41))
+    (let rty u32 (if (!= expectTy 0) (do (yield expectTy)) (do (yield @highmir.TU64))))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NConv))
+    (let n2 @highmir.Node (with n1 .Mode 0))
+    (let n3 @highmir.Node (with n2 .A a))
+    (let nid u32 (call @highmir.Graph.add g r n3 rty))
+    (ret (call @highmir.Graph.Result g nid))))
+
+  ; unsafe_ptr u64 -> (ptr T)
+  (if (call @highmir.spAtomEq p op (text "unsafe_ptr")) (do
+    (let a u32 (call @highmir.spParseOperand p g @highmir.TU64 d1))
+    (let _ bool (call @highmir.spEat p 41))
+    (let rty u32 (if (!= expectTy 0) (do (yield expectTy)) (do (yield (call @highmir.spMakePtrType g @highmir.TU8)))))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NConv))
+    (let n2 @highmir.Node (with n1 .Mode 0))
+    (let n3 @highmir.Node (with n2 .A a))
+    (let nid u32 (call @highmir.Graph.add g r n3 rty))
+    (ret (call @highmir.Graph.Result g nid))))
+
+  ; func_addr @fn -> u64 (address of function for C ABI callbacks)
+  (if (call @highmir.spAtomEq p op (text "func_addr")) (do
+    (let fnAtom @highmir.Span (call @highmir.spReadAtom p))
+    (let fnSl (slice u8) (call @highmir.spSpanSlice p fnAtom))
+    (let nameSl (slice u8)
+      (if (and (> (len fnSl) 0) (= (load (addr fnSl [0])) 64))
+        (do (yield (slice fnSl 1 (len fnSl) (len fnSl))))
+        (do (yield fnSl))))
+    (let _ bool (call @highmir.spEat p 41))
+    (let ff @highmir.FoundU32 (call @highmir.Graph.FindFunc g nameSl))
+    (if (not (field ff .Ok)) (do (call @highmir.spFail p) (ret 0)))
+    (let rty u32 (if (!= expectTy 0) (do (yield expectTy)) (do (yield @highmir.TU64))))
+    (let z @highmir.Node (zero))
+    (let n1 @highmir.Node (with z .Op @highmir.NFuncRef))
+    (let n2 @highmir.Node (with n1 .Callee (field ff .Val)))
+    (let nid u32 (call @highmir.Graph.add g r n2 rty))
+    (ret (call @highmir.Graph.Result g nid))))
+
   ; call @fn args...
   (if (call @highmir.spAtomEq p op (text "call")) (do
     (let fnAtom @highmir.Span (call @highmir.spReadAtom p))
@@ -1821,6 +1906,22 @@
       (store (addr g .Funcs [fn] .Effects) (field effPair .Core))
       (store (addr g .Funcs [fn] .UserEffects) (field effPair .User))
       (store (addr g .Funcs [fn] .Stated) true)
+      (next (add.wrap step 1))))
+    (if (call @highmir.spAtomEq p kw (text ":lib")) (do
+      (let sp @highmir.Pair (call @highmir.spReadStringToGraph p g))
+      (let lo usize (convert.wrap (field sp .A)))
+      (let ll usize (convert.wrap (field sp .B)))
+      (let np @highmir.Pair (call @highmir.spInternName g (slice (addr g .Texts) lo (add.wrap lo ll) (add.wrap lo ll))))
+      (store (addr g .Funcs [fn] .ExtLibOff) (field np .A))
+      (store (addr g .Funcs [fn] .ExtLibLen) (field np .B))
+      (next (add.wrap step 1))))
+    (if (call @highmir.spAtomEq p kw (text ":sym")) (do
+      (let sp @highmir.Pair (call @highmir.spReadStringToGraph p g))
+      (let so usize (convert.wrap (field sp .A)))
+      (let sl usize (convert.wrap (field sp .B)))
+      (let np @highmir.Pair (call @highmir.spInternName g (slice (addr g .Texts) so (add.wrap so sl) (add.wrap so sl))))
+      (store (addr g .Funcs [fn] .ExtSymOff) (field np .A))
+      (store (addr g .Funcs [fn] .ExtSymLen) (field np .B))
       (next (add.wrap step 1))))
     (call @highmir.spFail p)
     (break))
@@ -2324,6 +2425,15 @@
     (if (call @highmir.spAtomEq p tag (text "func")) (do
       (call @highmir.spParseFuncHeader p g)
       (next (add.wrap step 1))))
+    (if (call @highmir.spAtomEq p tag (text "extern")) (do
+      (let fnIdx u32 (load (addr g .FuncCount)))
+      (call @highmir.spParseFuncHeader p g)
+      (if (< fnIdx (load (addr g .FuncCount))) (do
+        (store (addr g .Funcs [fnIdx] .Extern) true)
+        (if (= (load (addr g .Funcs [fnIdx] .ExtSymLen)) 0) (do
+          (store (addr g .Funcs [fnIdx] .ExtSymOff) (load (addr g .Funcs [fnIdx] .NameOff)))
+          (store (addr g .Funcs [fnIdx] .ExtSymLen) (load (addr g .Funcs [fnIdx] .NameLen)))))))
+      (next (add.wrap step 1))))
     (if (call @highmir.spAtomEq p tag (text "const")) (do
       (let cAtom @highmir.Span (call @highmir.spReadAtom p))
       (let cTy u32 (call @highmir.spParseType p g 1))
@@ -2549,11 +2659,11 @@
     (call @highmir.spFail p)
     (break))
 
-  ; Pass 2: parse all function bodies (skip synthesized Datalog functions)
+  ; Pass 2: parse all function bodies (skip synthesized Datalog & extern functions)
   (let fcnt u32 (load (addr g .FuncCount)))
   (loop [[fn u32 0]]
     (if (or (>= fn fcnt) (not (load (addr p .OK)))) (do (break)))
-    (if (!= (load (addr g .Funcs [fn] .DLKind)) @highmir.DLFnNone) (do
+    (if (or (!= (load (addr g .Funcs [fn] .DLKind)) @highmir.DLFnNone) (load (addr g .Funcs [fn] .Extern))) (do
       (next (add.wrap fn 1))))
     (store (addr p .CurFunc) fn)
     (store (addr p .CurRegion) (call @highmir.Graph.Body g fn))
