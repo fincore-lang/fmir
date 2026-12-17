@@ -1,0 +1,271 @@
+; Integer types of High-MIR. A value is a 64-bit pattern: zero-extended for an unsigned
+; type, sign-extended for a signed one. usize and isize have the width of the word of a
+; target, so every function here that needs a width gets the word.
+;
+; IsInt: the type is an integer type.
+(func @highmir.IsInt {:params [[ty u32]] :ret bool}
+  (let mid bool (and (ule @highmir.TI8 ty) (ule ty @highmir.TUsize)))
+  (ret (or (or (eq ty @highmir.TU8) mid) (eq ty @highmir.TIsize))))
+
+; IsSigned: the type is a signed integer type.
+(func @highmir.IsSigned {:params [[ty u32]] :ret bool}
+  (let a bool (or (eq ty @highmir.TI8) (eq ty @highmir.TI16)))
+  (let b bool (or (eq ty @highmir.TI32) (eq ty @highmir.TI64)))
+  (ret (or (or a b) (eq ty @highmir.TIsize))))
+
+; IsUnsigned: the type can be an index, a size or a number of places of a shift.
+(func @highmir.IsUnsigned {:params [[ty u32]] :ret bool}
+  (let int bool (call @highmir.IsInt ty))
+  (let signed bool (call @highmir.IsSigned ty))
+  (ret (and int (not signed))))
+
+; Bits returns the width of an integer type, of bool or of a pattern, 0 for other types.
+(func @highmir.Bits {:params [[ty u32] [word u32]] :ret u32}
+  (if (eq ty @highmir.TBool) (do (ret 1)))
+  (if (or (eq ty @highmir.TU8) (eq ty @highmir.TI8)) (do (ret 8)))
+  (if (or (eq ty @highmir.TU16) (eq ty @highmir.TI16)) (do (ret 16)))
+  (if (or (eq ty @highmir.TU32) (eq ty @highmir.TI32)) (do (ret 32)))
+  (if (or (eq ty @highmir.TU64) (eq ty @highmir.TI64)) (do (ret 64)))
+  (if (or (eq ty @highmir.TUsize) (eq ty @highmir.TIsize)) (do (ret word)))
+  (if (eq ty @highmir.TF32) (do (ret 32)))
+  (if (eq ty @highmir.TF64) (do (ret 64)))
+  (ret 0))
+
+; SizeOf returns the bytes of one array element.
+(func @highmir.SizeOf {:params [[ty u32] [word u32]] :ret u32}
+  (let n u32 (call @highmir.Bits ty word))
+  (ret (div (add.wrap n 7) 8)))
+
+; Extend gives the pattern of the low bits of v as a value of type ty.
+(func @highmir.Extend {:params [[ty u32] [v u64] [word u32]] :ret u64}
+  (let n u32 (call @highmir.Bits ty word))
+  (let s64 u32 (const 64))
+  (if (or (eq n 0) (ule s64 n)) (do (ret v)))
+  (let s32 u32 (sub.wrap s64 n))
+  (let s u64 (convert.wrap s32))
+  (let up u64 (shl v s))
+  (let signed bool (call @highmir.IsSigned ty))
+  (if signed (do
+    (let si i64 (convert.wrap up))
+    (let sh i64 (shr si s))
+    (let back u64 (convert.wrap sh))
+    (ret back)))
+  (ret (shr up s)))
+
+; Fits: the pattern is a value of the type.
+(func @highmir.Fits {:params [[ty u32] [v u64] [word u32]] :ret bool}
+  (let e u64 (call @highmir.Extend ty v word))
+  (ret (eq e v)))
+
+; Least is the lower end of the range of a type.
+(func @highmir.Least {:params [[ty u32] [word u32]] :ret u64}
+  (let signed bool (call @highmir.IsSigned ty))
+  (if (not signed) (do (ret 0)))
+  (let n u32 (call @highmir.Bits ty word))
+  (let k32 u32 (bit_and (sub.wrap n 1) 63))
+  (let k u64 (convert.wrap k32))
+  (let one u64 (const 1))
+  (let top u64 (shl one k))
+  (let r u64 (call @highmir.Extend ty top word))
+  (ret r))
+
+; quotient divides signed 64-bit numbers. Division by 0 gives 0; the smallest number
+; divided by -1 gives itself.
+(func @highmir.quotient {:params [[a u64] [b u64]] :ret u64}
+  (if (eq b 0) (do (ret 0)))
+  (if (eq b 18446744073709551615) (do
+    (let zero u64 (const 0))
+    (ret (sub.wrap zero a))))
+  (let x i64 (convert.wrap a))
+  (let y i64 (convert.wrap b))
+  (let q i64 (div x y))
+  (let r u64 (convert.wrap q))
+  (ret r))
+
+; arithEnd extends the result r of an operation to its type: it fits when the operation
+; did not overflow and the extension keeps the value (a shift may lose bits).
+(func @highmir.arithEnd {:params [[op u8] [ty u32] [r u64] [fits bool] [word u32]] :ret @highmir.FoundU64}
+  (let v u64 (call @highmir.Extend ty r word))
+  (let ok bool (and fits (or (eq v r) (eq op @highmir.NShl))))
+  (let res @highmir.FoundU64 (make v ok))
+  (ret res))
+
+; Arith computes an integer operation and reports whether the exact result fits the type.
+; The divisor of NDiv and NRem is not 0.
+(func @highmir.Arith {:params [[op u8] [ty u32] [a u64] [b u64] [word u32]] :ret @highmir.FoundU64}
+  (let signed bool (call @highmir.IsSigned ty))
+  (let bits u32 (call @highmir.Bits ty word))
+  (let wide bool (eq bits 64))
+  (let yes bool (const true))
+  (if (eq op @highmir.NAdd) (do
+    (let r u64 (add.wrap a b))
+    (let sover bool (eq (shr (bit_and (bit_xor a r) (bit_xor b r)) 63) 0))
+    (let uover bool (ule a r))
+    (let f1 bool (if signed (do (yield sover)) (do (yield uover))))
+    (let fits bool (if wide (do (yield f1)) (do (yield yes))))
+    (let res @highmir.FoundU64 (call @highmir.arithEnd op ty r fits word))
+    (ret res)))
+  (if (eq op @highmir.NSub) (do
+    (let r2 u64 (sub.wrap a b))
+    (let sfit bool (eq (shr (bit_and (bit_xor a b) (bit_xor a r2)) 63) 0))
+    (let s2 bool (if wide (do (yield sfit)) (do (yield yes))))
+    (let fits2 bool (if signed (do (yield s2)) (do (yield (ule b a)))))
+    (let res2 @highmir.FoundU64 (call @highmir.arithEnd op ty r2 fits2 word))
+    (ret res2)))
+  (if (eq op @highmir.NMul) (do
+    (let r3 u64 (mul.wrap a b))
+    (let fits3 bool (if (and wide (ne a 0)) (do
+      (let fm bool (if (not signed) (do (yield (eq (div r3 a) b))) (do
+        (let fm2 bool (if (eq a 18446744073709551615) (do (yield (ne b 9223372036854775808))) (do
+          (let q u64 (call @highmir.quotient r3 a))
+          (yield (eq q b)))))
+        (yield fm2))))
+      (yield fm)) (do (yield yes))))
+    (let res3 @highmir.FoundU64 (call @highmir.arithEnd op ty r3 fits3 word))
+    (ret res3)))
+  (let z64 u64 (const 0))
+  (if (or (eq op @highmir.NDiv) (eq op @highmir.NRem)) (do
+    (let qs u64 (call @highmir.quotient a b))
+    (let r4 u64 (if (eq b 0) (do (yield z64)) (do
+      (let rd u64 (if signed (do
+        (let rds u64 (if (eq op @highmir.NDiv) (do (yield qs)) (do (yield (sub.wrap a (mul.wrap qs b))))))
+        (yield rds)) (do
+        (let rdu u64 (if (eq op @highmir.NDiv) (do (yield (div a b))) (do (yield (rem a b)))))
+        (yield rdu))))
+      (yield rd))))
+    (let r5 u64 (if (and signed (eq b 0)) (do
+      (let r5s u64 (if (eq op @highmir.NDiv) (do (yield z64)) (do (yield a))))
+      (yield r5s)) (do (yield r4))))
+    (let res4 @highmir.FoundU64 (call @highmir.arithEnd op ty r5 yes word))
+    (ret res4)))
+  (let allOnes u64 (const 18446744073709551615))
+  (let r6 u64 (if (eq op @highmir.NBand) (do (yield (bit_and a b))) (do
+    (let rb1 u64 (if (eq op @highmir.NBor) (do (yield (bit_or a b))) (do
+      (let rb2 u64 (if (eq op @highmir.NBxor) (do (yield (bit_xor a b))) (do
+        (let rb3 u64 (if (eq op @highmir.NShl) (do
+          (let rshl u64 (if (ult b 64) (do (yield (shl a b))) (do (yield z64))))
+          (yield rshl)) (do
+          (let rb4 u64 (if (eq op @highmir.NShr) (do
+            (let rshr u64 (if (ult b 64) (do
+              (let rshr1 u64 (if signed (do
+                (let ai i64 (convert.wrap a))
+                (let sh i64 (shr ai b))
+                (let shu u64 (convert.wrap sh))
+                (yield shu)) (do (yield (shr a b)))))
+              (yield rshr1)) (do
+              (let rshr2 u64 (if (and signed (ne (shr a 63) 0)) (do (yield allOnes)) (do (yield z64))))
+              (yield rshr2))))
+            (yield rshr)) (do (yield z64))))
+          (yield rb4))))
+        (yield rb3))))
+      (yield rb2))))
+    (yield rb1))))
+  (let res6 @highmir.FoundU64 (call @highmir.arithEnd op ty r6 yes word))
+  (ret res6))
+
+; IntName gives the name of an integer type, of f32 or of f64.
+(func @highmir.IntName {:params [[ty u32]] :ret str}
+  (if (eq ty @highmir.TF32) (do
+    (let f32 str (text "f32"))
+    (ret f32)))
+  (if (eq ty @highmir.TF64) (do
+    (let f64 str (text "f64"))
+    (ret f64)))
+  (if (eq ty @highmir.TI8) (do
+    (let i8 str (text "i8"))
+    (ret i8)))
+  (if (eq ty @highmir.TU16) (do
+    (let u16 str (text "u16"))
+    (ret u16)))
+  (if (eq ty @highmir.TI16) (do
+    (let i16 str (text "i16"))
+    (ret i16)))
+  (if (eq ty @highmir.TU32) (do
+    (let u32 str (text "u32"))
+    (ret u32)))
+  (if (eq ty @highmir.TI32) (do
+    (let i32 str (text "i32"))
+    (ret i32)))
+  (if (eq ty @highmir.TU64) (do
+    (let u64 str (text "u64"))
+    (ret u64)))
+  (if (eq ty @highmir.TI64) (do
+    (let i64 str (text "i64"))
+    (ret i64)))
+  (if (eq ty @highmir.TUsize) (do
+    (let us str (text "usize"))
+    (ret us)))
+  (if (eq ty @highmir.TIsize) (do
+    (let is str (text "isize"))
+    (ret is)))
+  (let u8 str (text "u8"))
+  (ret u8))
+
+; isNumber: the predicate node is a constant.
+(func @highmir.isNumber {:params [[op u8]] :ret bool}
+  (ret (or (or (eq op @highmir.PU8) (eq op @highmir.PWide)) (eq op @highmir.PNeg))))
+
+; isTask: the node needs Machine.
+(func @highmir.isTask {:params [[op u8]] :ret bool}
+  (ret (and (ule @highmir.NRegion op) (ule op @highmir.NHost))))
+
+; IsTask is isTask for other packages.
+(func @highmir.IsTask {:params [[op u8]] :ret bool}
+  (let r bool (call @highmir.isTask op))
+  (ret r))
+
+; isToken: the kind names a region, or depends on a region or a prompt.
+(func @highmir.isToken {:params [[k u8]] :ret bool}
+  (ret (and (ule @highmir.TKRegion k) (ule k @highmir.TKQueue))))
+
+; IsWhole is isWhole for other packages.
+(func @highmir.IsWhole {:params [[op u8]] :ret bool}
+  (let r bool (call @highmir.isWhole op))
+  (ret r))
+
+; join makes the pattern of a constant of a predicate or of a node from its halves.
+(func @highmir.join {:params [[low u32] [high u32]] :ret u64}
+  (let h u64 (convert.wrap high))
+  (let l u64 (convert.wrap low))
+  (ret (bit_or (shl h 32) l)))
+
+; kindOfInt gives the kind of a scalar type: the types after TStr have the kinds from TKI8
+; on.
+(func @highmir.kindOfInt {:params [[ty u32]] :ret u8}
+  (if (eq ty @highmir.TU8) (do (ret @highmir.TKU8)))
+  (if (eq ty @highmir.TIsize) (do (ret @highmir.TKIsize)))
+  (if (eq ty @highmir.TF32) (do (ret @highmir.TKF32)))
+  (if (eq ty @highmir.TF64) (do (ret @highmir.TKF64)))
+  (let d u8 (convert.wrap (sub.wrap ty @highmir.TI8)))
+  (ret (add.wrap d @highmir.TKI8)))
+
+; Layout.Known: the word is one that a target can have.
+(func @highmir.Layout.Known {:params [[l @highmir.Layout]] :ret bool}
+  (let w u32 (field l .Word))
+  (ret (or (or (eq w 16) (eq w 32)) (eq w 64))))
+
+; Words is the layout of a target whose largest scalar alignment is one word.
+(func @highmir.Words {:params [[bits u32]] :ret @highmir.Layout}
+  (let float u8 (const 0))
+  (let l @highmir.Layout (make bits (div bits 8) float))
+  (ret l))
+
+; Node.Const gives the constant of a node as a pattern.
+(func @highmir.Node.Const {:params [[n (ptr @highmir.Node)]] :ret u64 :effects [State]}
+  (let lo u32 (load (addr n .Imm)))
+  (let hi u32 (load (addr n .High)))
+  (let r u64 (call @highmir.join lo hi))
+  (ret r))
+
+; Pred.Number returns the constant of a predicate node.
+(func @highmir.Pred.Number {:params [[p (ptr @highmir.Pred)]] :ret u64 :effects [State]}
+  (let op u8 (load (addr p .Op)))
+  (let a u32 (load (addr p .A)))
+  (let b u32 (load (addr p .B)))
+  (let w u64 (call @highmir.join a b))
+  (if (eq op @highmir.PNeg) (do
+    (let zero u64 (const 0))
+    (ret (sub.wrap zero w))))
+  (if (eq op @highmir.PWide) (do (ret w)))
+  (let r u64 (convert.wrap a))
+  (ret r))

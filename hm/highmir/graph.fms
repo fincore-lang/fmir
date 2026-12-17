@@ -1,0 +1,463 @@
+; The builder of the graph and the plain questions about it. The builder never fails in the
+; middle: it only reports full tables (Graph.Full); all other mistakes are reported by
+; Validate.
+;
+; Graph.Reset empties the graph and writes the scalar types.
+(func @highmir.Graph.Reset {:params [[g (ptr @highmir.Graph)]] :effects [State]}
+  (let none @highmir.Type (zero))
+  (store (addr g .Types [0]) none)
+  (let u8 @highmir.Type (with none .Kind @highmir.TKU8))
+  (store (addr g .Types [@highmir.TU8]) u8)
+  (let bool @highmir.Type (with none .Kind @highmir.TKBool))
+  (store (addr g .Types [@highmir.TBool]) bool)
+  (let s1 @highmir.Type (with none .Kind @highmir.TKStr))
+  (let s2 @highmir.Type (with s1 .Elem @highmir.TU8))
+  (let two u32 (const 2))
+  (let s3 @highmir.Type (with s2 .Len two))
+  (let s4 @highmir.Type (with s3 .Excl two))
+  (let str @highmir.Type (with s4 .Pred @highmir.TPtrU8))
+  (store (addr g .Types [@highmir.TStr]) str)
+  (let p1 @highmir.Type (with none .Kind @highmir.TKPtr))
+  (let ptr @highmir.Type (with p1 .Elem @highmir.TU8))
+  (store (addr g .Types [@highmir.TPtrU8]) ptr)
+  (let ti8 u32 (const @highmir.TI8))
+  (loop [[t u32 ti8]]
+    (if (ult @highmir.TUsize t) (do (break)))
+    (let k u8 (call @highmir.kindOfInt t))
+    (let tk @highmir.Type (with none .Kind k))
+    (store (addr g .Types [t]) tk)
+    (next (add.wrap t 1)))
+  (let tBytes @highmir.Type (with none .Kind @highmir.TKBytes))
+  (store (addr g .Types [@highmir.TBytes]) tBytes)
+  (let tIsize @highmir.Type (with none .Kind @highmir.TKIsize))
+  (store (addr g .Types [@highmir.TIsize]) tIsize)
+  (let tF32 @highmir.Type (with none .Kind @highmir.TKF32))
+  (store (addr g .Types [@highmir.TF32]) tF32)
+  (let tF64 @highmir.Type (with none .Kind @highmir.TKF64))
+  (store (addr g .Types [@highmir.TF64]) tF64)
+  (store (addr g .TypeCount) @highmir.firstType)
+  (store (addr g .RuleCount) 0)
+  (store (addr g .AtomCount) 0)
+  (store (addr g .PredCount) 1)
+  (store (addr g .ValueCount) 1)
+  (store (addr g .NodeCount) 1)
+  (store (addr g .RegionCount) 1)
+  (store (addr g .FuncCount) 0)
+  (store (addr g .ArgCount) 0)
+  (store (addr g .ParamCount) 0)
+  (store (addr g .NameLen) 0)
+  (store (addr g .FieldCount) 0)
+  (store (addr g .NumberCount) 0)
+  (store (addr g .ExprCount) 1)
+  (store (addr g .SpellingCount) 0)
+  (store (addr g .ValueNameCount) 0)
+  (store (addr g .CommentCount) 0)
+  (store (addr g .StaticCount) 0)
+  (store (addr g .ConstN) 0)
+  (store (addr g .TextLen) 0)
+  (store (addr g .Full) false)
+  (ret))
+
+; Graph.KindOf gives the kind of a type, TKNone for a TypeID outside the table.
+(func @highmir.Graph.KindOf {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret u8 :effects [State]}
+  (let n u32 (load (addr g .TypeCount)))
+  (if (ule n ty) (do (ret @highmir.TKNone)))
+  (let k u8 (load (addr g .Types [ty] .Kind)))
+  (ret k))
+
+; Graph.Erase returns the representation type: a refined type has the representation of
+; its base.
+(func @highmir.Graph.Erase {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret u32 :effects [State]}
+  (let k u8 (call @highmir.Graph.KindOf g ty))
+  (if (eq k @highmir.TKRefined) (do
+    (let e u32 (load (addr g .Types [ty] .Elem)))
+    (ret e)))
+  (ret ty))
+
+; Graph.TypeOf gives the type of a value, TNone for no value.
+(func @highmir.Graph.TypeOf {:params [[g (ptr @highmir.Graph)] [v u32]] :ret u32 :effects [State]}
+  (let n u32 (load (addr g .ValueCount)))
+  (if (or (eq v 0) (ule n v)) (do (ret @highmir.TNone)))
+  (let pv (ptr @highmir.Value) (addr g .Values [v]))
+  (let t u32 (load (addr pv .Type)))
+  (ret t))
+
+; Graph.addType appends a type and returns its TypeID, TNone when the table is full.
+(func @highmir.Graph.addType {:params [[g (ptr @highmir.Graph)] [t @highmir.Type]] :ret u32 :effects [State]}
+  (let n u32 (load (addr g .TypeCount)))
+  (if (ule @highmir.MaxTypes (convert.wrap n)) (do
+    (store (addr g .Full) true)
+    (ret @highmir.TNone)))
+  (store (addr g .Types [n]) t)
+  (store (addr g .FieldOf [n]) 0)
+  (store (addr g .ShapeOf [n]) 0)
+  (store (addr g .TypeCount) (add.wrap n 1))
+  (ret n))
+
+; Graph.findType returns the first added type equal to t in the fields that same names,
+; 0 when there is none. same: bit 0 = Elem, bit 1 = Len, bit 2 = Pred, bit 3 = Excl.
+(func @highmir.Graph.findType {:params [[g (ptr @highmir.Graph)] [t @highmir.Type] [same u32]] :ret u32 :effects [State]}
+  (let n u32 (load (addr g .TypeCount)))
+  (let kind u8 (field t .Kind))
+  (let zero u32 (const 0))
+  (let first u32 (const @highmir.firstType))
+  (let found u32 (loop [[i u32 first]]
+    (if (ule n i) (do (break zero)))
+    (let o @highmir.Type (load (addr g .Types [i])))
+    (let k bool (eq (field o .Kind) kind))
+    (let e bool (or (eq (bit_and same 1) 0) (eq (field o .Elem) (field t .Elem))))
+    (let l bool (or (eq (bit_and same 2) 0) (eq (field o .Len) (field t .Len))))
+    (let p bool (or (eq (bit_and same 4) 0) (eq (field o .Pred) (field t .Pred))))
+    (let x bool (or (eq (bit_and same 8) 0) (eq (field o .Excl) (field t .Excl))))
+    (if (and (and k e) (and (and l p) x)) (do (break i)))
+    (next (add.wrap i 1))))
+  (ret found))
+
+; Graph.Array returns the type [n]elem.
+(func @highmir.Graph.Array {:params [[g (ptr @highmir.Graph)] [elem u32] [n u32]] :ret u32 :effects [State]}
+  (let z @highmir.Type (zero))
+  (let a @highmir.Type (with z .Kind @highmir.TKArray))
+  (let b @highmir.Type (with a .Elem elem))
+  (let t @highmir.Type (with b .Len n))
+  (let same u32 (const 3))
+  (let found u32 (call @highmir.Graph.findType g t same))
+  (if (ne found 0) (do (ret found)))
+  (let r u32 (call @highmir.Graph.addType g t))
+  (ret r))
+
+; Graph.Rel returns the type of relations with arity columns.
+(func @highmir.Graph.Rel {:params [[g (ptr @highmir.Graph)] [arity u32]] :ret u32 :effects [State]}
+  (let z @highmir.Type (zero))
+  (let a @highmir.Type (with z .Kind @highmir.TKRel))
+  (let t @highmir.Type (with a .Len arity))
+  (let same u32 (const 2))
+  (let found u32 (call @highmir.Graph.findType g t same))
+  (if (ne found 0) (do (ret found)))
+  (let r u32 (call @highmir.Graph.addType g t))
+  (ret r))
+
+; Graph.tasksOf returns the token type of kind with all its fields.
+(func @highmir.Graph.tasksOf {:params [[g (ptr @highmir.Graph)] [kind u8] [region u32] [req u32] [back u32] [out u32]] :ret u32 :effects [State]}
+  (let z @highmir.Type (zero))
+  (let a @highmir.Type (with z .Kind kind))
+  (let b @highmir.Type (with a .Pred region))
+  (let c @highmir.Type (with b .Elem req))
+  (let d @highmir.Type (with c .Len back))
+  (let t @highmir.Type (with d .Excl out))
+  (let same u32 (const 15))
+  (let found u32 (call @highmir.Graph.findType g t same))
+  (if (ne found 0) (do (ret found)))
+  (let r u32 (call @highmir.Graph.addType g t))
+  (ret r))
+
+; Graph.Refine builds {v: base | pred(v)}.
+(func @highmir.Graph.Refine {:params [[g (ptr @highmir.Graph)] [base u32] [pred u32]] :ret u32 :effects [State]}
+  (let z @highmir.Type (zero))
+  (let a @highmir.Type (with z .Kind @highmir.TKRefined))
+  (let b @highmir.Type (with a .Elem base))
+  (let t @highmir.Type (with b .Pred pred))
+  (let r u32 (call @highmir.Graph.addType g t))
+  (ret r))
+
+; Graph.Body gives the body region of a function, 0 for no function.
+(func @highmir.Graph.Body {:params [[g (ptr @highmir.Graph)] [f u32]] :ret u32 :effects [State]}
+  (let n u32 (load (addr g .FuncCount)))
+  (if (ule n f) (do (ret 0)))
+  (let b u32 (load (addr g .Funcs [f] .Body)))
+  (ret b))
+
+; Graph.Then and Graph.Else give the regions of a node.
+(func @highmir.Graph.Then {:params [[g (ptr @highmir.Graph)] [node u32]] :ret u32 :effects [State]}
+  (let r u32 (load (addr g .Nodes [node] .Then)))
+  (ret r))
+
+(func @highmir.Graph.Else {:params [[g (ptr @highmir.Graph)] [node u32]] :ret u32 :effects [State]}
+  (let r u32 (load (addr g .Nodes [node] .Else)))
+  (ret r))
+
+; Graph.Result gives the value that a node defines.
+(func @highmir.Graph.Result {:params [[g (ptr @highmir.Graph)] [node u32]] :ret u32 :effects [State]}
+  (let r u32 (load (addr g .Nodes [node] .Dst)))
+  (ret r))
+
+; Graph.value gives the value that a node defines, 0 for no node.
+(func @highmir.Graph.value {:params [[g (ptr @highmir.Graph)] [node u32]] :ret u32 :effects [State]}
+  (if (eq node 0) (do (ret 0)))
+  (let r u32 (load (addr g .Nodes [node] .Dst)))
+  (ret r))
+
+; Graph.Name gives the name of a function, empty for no function.
+(func @highmir.Graph.Name {:params [[g (ptr @highmir.Graph)] [f u32]] :ret (slice u8) :effects [State]}
+  (let names (ptr (array u8 @highmir.MaxNameBuf)) (addr g .Names))
+  (let n u32 (load (addr g .FuncCount)))
+  (let zero usize (const 0))
+  (if (ule n f) (do
+    (let empty (slice u8) (slice names zero zero zero))
+    (ret empty)))
+  (let v0 u32 (load (addr g .Funcs [f] .NameOff)))
+  (let o usize (convert.wrap v0))
+  (let v1 u32 (load (addr g .Funcs [f] .NameLen)))
+  (let l usize (convert.wrap v1))
+  (let end usize (add.wrap o l))
+  (let s (slice u8) (slice names o end end))
+  (ret s))
+
+; sameBytes: a and b have the same bytes.
+(func @highmir.sameBytes {:params [[a (slice u8)] [b (slice u8)]] :ret bool :effects [State]}
+  (let n usize (field a 1))
+  (let m usize (field b 1))
+  (if (ne n m) (do (ret false)))
+  (let start usize (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let same bool (loop [[i usize start]]
+    (if (ule n i) (do (break yes)))
+    (let x u8 (load (addr a [i])))
+    (let y u8 (load (addr b [i])))
+    (if (ne x y) (do (break no)))
+    (next (add.wrap i 1))))
+  (ret same))
+
+; Graph.FindFunc finds the function with this name.
+(func @highmir.Graph.FindFunc {:params [[g (ptr @highmir.Graph)] [name (slice u8)]] :ret @highmir.FoundU32 :effects [State]}
+  (let n u32 (load (addr g .FuncCount)))
+  (let start u32 (const 0))
+  (let r @highmir.FoundU32 (loop [[f u32 start]]
+    (if (ule n f) (do
+      (let no @highmir.FoundU32 (make start false))
+      (break no)))
+    (let fname (slice u8) (call @highmir.Graph.Name g f))
+    (let same bool (call @highmir.sameBytes fname name))
+    (if same (do
+      (let yes @highmir.FoundU32 (make f true))
+      (break yes)))
+    (next (add.wrap f 1))))
+  (ret r))
+
+; Graph.newRegion adds an empty region of function f, 0 when the table is full.
+(func @highmir.Graph.newRegion {:params [[g (ptr @highmir.Graph)] [f u32]] :ret u32 :effects [State]}
+  (let n u32 (load (addr g .RegionCount)))
+  (if (ule @highmir.MaxRegions (convert.wrap n)) (do
+    (store (addr g .Full) true)
+    (ret 0)))
+  (let r (struct u32 u32 u32 u32) (make f 0 0 0))
+  (store (addr g .Regions [n]) r)
+  (store (addr g .RegionCount) (add.wrap n 1))
+  (ret n))
+
+; Graph.inside adds a region of the function of r inside r.
+(func @highmir.Graph.inside {:params [[g (ptr @highmir.Graph)] [r u32]] :ret u32 :effects [State]}
+  (let pr (ptr @highmir.Region) (addr g .Regions [r]))
+  (let f u32 (load (addr pr .Func)))
+  (let q u32 (call @highmir.Graph.newRegion g f))
+  (if (ne q 0) (do
+    (let pq (ptr @highmir.Region) (addr g .Regions [q]))
+    (store (addr pq .Up) r)))
+  (ret q))
+
+; Graph.newValue adds a value of type ty to function f, 0 when it cannot.
+(func @highmir.Graph.newValue {:params [[g (ptr @highmir.Graph)] [f u32] [ty u32]] :ret u32 :effects [State]}
+  (let n u32 (load (addr g .ValueCount)))
+  (let fc u32 (load (addr g .FuncCount)))
+  (if (or (ule @highmir.MaxValues (convert.wrap n)) (ule fc f)) (do
+    (store (addr g .Full) true)
+    (ret 0)))
+  (let pf (ptr @highmir.Func) (addr g .Funcs [f]))
+  (let local u32 (load (addr pf .ValCount)))
+  (let z u32 (const 0))
+  (let v (struct u32 u32 u32 u32) (make ty f local z))
+  (store (addr g .Values [n]) v)
+  (store (addr pf .ValCount) (add.wrap local 1))
+  (store (addr g .ValueCount) (add.wrap n 1))
+  (ret n))
+
+; Graph.add appends n to region r. With ty != TNone the node defines a value of that type.
+(func @highmir.Graph.add {:params [[g (ptr @highmir.Graph)] [r u32] [n @highmir.Node] [ty u32]] :ret u32 :effects [State]}
+  (let rc u32 (load (addr g .RegionCount)))
+  (let nc u32 (load (addr g .NodeCount)))
+  (if (or (or (eq r 0) (ule rc r)) (ule @highmir.MaxNodes (convert.wrap nc))) (do
+    (store (addr g .Full) true)
+    (ret 0)))
+  (let pr (ptr @highmir.Region) (addr g .Regions [r]))
+  (let dst u32 (if (ne ty @highmir.TNone) (do
+    (let f u32 (load (addr pr .Func)))
+    (let v u32 (call @highmir.Graph.newValue g f ty))
+    (yield v)) (do (yield (field n .Dst)))))
+  (if (and (ne ty @highmir.TNone) (eq dst 0)) (do (ret 0)))
+  (let n1 @highmir.Node (with n .Dst dst))
+  (let n2 @highmir.Node (with n1 .In r))
+  (store (addr g .Nodes [nc]) n2)
+  (store (addr g .NodeCount) (add.wrap nc 1))
+  (if (ne dst 0) (do
+    (let pv (ptr @highmir.Value) (addr g .Values [dst]))
+    (store (addr pv .Def) nc)))
+  (let last u32 (load (addr pr .Last)))
+  (if (eq last 0) (do
+    (store (addr pr .First) nc)) (do
+    (store (addr g .Nodes [last] .Next) nc)))
+  (store (addr pr .Last) nc)
+  (ret nc))
+
+; Graph.AddParam adds a parameter of type ty to function f.
+(func @highmir.Graph.AddParam {:params [[g (ptr @highmir.Graph)] [f u32] [ty u32]] :ret u32 :effects [State]}
+  (let pc u32 (load (addr g .ParamCount)))
+  (if (ule @highmir.MaxArgs (convert.wrap pc)) (do
+    (store (addr g .Full) true)
+    (ret 0)))
+  (let v u32 (call @highmir.Graph.newValue g f ty))
+  (if (eq v 0) (do (ret 0)))
+  (store (addr g .Params [pc]) v)
+  (store (addr g .ParamCount) (add.wrap pc 1))
+  (let pf (ptr @highmir.Func) (addr g .Funcs [f]))
+  (let v0 (ptr u32) (addr pf .ParamCount))
+  (let v1 u32 (load (addr pf .ParamCount)))
+  (store v0 (add.wrap v1 1))
+  (ret v))
+
+; Graph.AddRule adds one rule: the head atom and then the body atoms.
+(func @highmir.Graph.AddRule {:params [[g (ptr @highmir.Graph)] [atoms (slice @highmir.Atom)]] :effects [State]}
+  (let rc u32 (load (addr g .RuleCount)))
+  (let ac u32 (load (addr g .AtomCount)))
+  (let n usize (field atoms 1))
+  (let acw usize (convert.wrap ac))
+  (if (or (ule @highmir.MaxRules (convert.wrap rc)) (ult @highmir.MaxAtoms (add.wrap acw n))) (do
+    (store (addr g .Full) true)
+    (ret)))
+  (let count u32 (convert.wrap n))
+  (let rule (struct u32 u32) (make ac count))
+  (store (addr g .Rules [rc]) rule)
+  (store (addr g .RuleCount) (add.wrap rc 1))
+  (let start usize (const 0))
+  (loop [[i usize start]]
+    (if (ule n i) (do (break)))
+    (let at u32 (load (addr g .AtomCount)))
+    (let a @highmir.Atom (load (addr atoms [i])))
+    (store (addr g .Atoms [at]) a)
+    (store (addr g .AtomCount) (add.wrap at 1))
+    (next (add.wrap i 1)))
+  (ret))
+
+; Graph.IsConst: the value is the result of NConst.
+(func @highmir.Graph.IsConst {:params [[g (ptr @highmir.Graph)] [v u32]] :ret bool :effects [State]}
+  (let n u32 (load (addr g .ValueCount)))
+  (if (or (eq v 0) (ule n v)) (do (ret false)))
+  (let pv (ptr @highmir.Value) (addr g .Values [v]))
+  (let d u32 (load (addr pv .Def)))
+  (if (eq d 0) (do (ret false)))
+  (let op u8 (load (addr g .Nodes [d] .Op)))
+  (ret (eq op @highmir.NConst)))
+
+; Graph.NewFunc starts a function. Add its parameters before its body.
+(func @highmir.Graph.NewFunc {:params [[g (ptr @highmir.Graph)] [name (slice u8)]] :ret u32 :effects [State]}
+  (let f u32 (load (addr g .FuncCount)))
+  (let nl u32 (load (addr g .NameLen)))
+  (let len usize (field name 1))
+  (let nlw usize (convert.wrap nl))
+  (if (or (ule @highmir.MaxFuncs (convert.wrap f)) (ult @highmir.MaxNameBuf (add.wrap nlw len))) (do
+    (store (addr g .Full) true)
+    (ret 0)))
+  (store (addr g .FuncCount) (add.wrap f 1))
+  (let z @highmir.Func (zero))
+  (let len32 u32 (convert.wrap len))
+  (let pc u32 (load (addr g .ParamCount)))
+  (let a @highmir.Func (with z .NameOff nl))
+  (let b @highmir.Func (with a .NameLen len32))
+  (let c @highmir.Func (with b .FirstParam pc))
+  (store (addr g .Funcs [f]) c)
+  (let start usize (const 0))
+  (loop [[i usize start]]
+    (if (ule len i) (do (break)))
+    (let ch u8 (load (addr name [i])))
+    (store (addr g .Names [(add.wrap nlw i)]) ch)
+    (next (add.wrap i 1)))
+  (store (addr g .NameLen) (add.wrap nl len32))
+  (let body u32 (call @highmir.Graph.newRegion g f))
+  (store (addr g .Funcs [f] .Body) body)
+  (ret f))
+
+; Graph.Param gives parameter i of function f, 0 for none.
+(func @highmir.Graph.Param {:params [[g (ptr @highmir.Graph)] [f u32] [i u32]] :ret u32 :effects [State]}
+  (let n u32 (load (addr g .FuncCount)))
+  (if (ule n f) (do (ret 0)))
+  (let pf (ptr @highmir.Func) (addr g .Funcs [f]))
+  (let v0 u32 (load (addr pf .ParamCount)))
+  (if (ule v0 i) (do (ret 0)))
+  (let first u32 (load (addr pf .FirstParam)))
+  (let v u32 (load (addr g .Params [(add.wrap first i)])))
+  (ret v))
+
+; Graph.Pred adds a predicate node: PSelf, PValue(v), PU8(k), PBool(k), or an operation on
+; predicates.
+(func @highmir.Graph.Pred {:params [[g (ptr @highmir.Graph)] [op u8] [a u32] [b u32]] :ret u32 :effects [State]}
+  (let n u32 (load (addr g .PredCount)))
+  (if (ule @highmir.MaxPreds (convert.wrap n)) (do
+    (store (addr g .Full) true)
+    (ret 0)))
+  (let p (struct u8 u32 u32) (make op a b))
+  (store (addr g .Preds [n]) p)
+  (store (addr g .PredCount) (add.wrap n 1))
+  (ret n))
+
+; Graph.PredInt is an integer constant in a predicate. neg gives the number -v.
+(func @highmir.Graph.PredInt {:params [[g (ptr @highmir.Graph)] [v u64] [neg bool]] :ret u32 :effects [State]}
+  (let lo u32 (convert.wrap v))
+  (let hi u32 (convert.wrap (shr v 32)))
+  (let pNeg u8 (const @highmir.PNeg))
+  (let pWide u8 (const @highmir.PWide))
+  (let pU8 u8 (const @highmir.PU8))
+  (let op u8 (if neg (do (yield pNeg)) (do
+    (let op2 u8 (if (ne hi 0) (do (yield pWide)) (do (yield pU8))))
+    (yield op2))))
+  (let z32 u32 (const 0))
+  (let b u32 (if (eq op @highmir.PU8) (do (yield z32)) (do (yield hi))))
+  (let r u32 (call @highmir.Graph.Pred g op lo b))
+  (ret r))
+
+; Graph.promptOf returns the type of the prompt of a step, a task or a queue.
+(func @highmir.Graph.promptOf {:params [[g (ptr @highmir.Graph)] [v u32]] :ret @highmir.Type :effects [State]}
+  (let t u32 (call @highmir.Graph.TypeOf g v))
+  (let token u32 (load (addr g .Types [t] .Pred)))
+  (let pt u32 (call @highmir.Graph.TypeOf g token))
+  (let r @highmir.Type (load (addr g .Types [pt])))
+  (ret r))
+
+; Graph.SetResult sets the result type of function f.
+(func @highmir.Graph.SetResult {:params [[g (ptr @highmir.Graph)] [f u32] [ty u32]] :effects [State]}
+  (let n u32 (load (addr g .FuncCount)))
+  (if (ult f n) (do
+    (store (addr g .Funcs [f] .Result) ty)))
+  (ret))
+
+; Graph.withArgs copies args and returns their start.
+(func @highmir.Graph.withArgs {:params [[g (ptr @highmir.Graph)] [args (slice u32)]] :ret u32 :effects [State]}
+  (let start u32 (load (addr g .ArgCount)))
+  (let n usize (field args 1))
+  (let sw usize (convert.wrap start))
+  (if (ult @highmir.MaxArgs (add.wrap sw n)) (do
+    (store (addr g .Full) true)
+    (ret start)))
+  (let zero usize (const 0))
+  (loop [[i usize zero]]
+    (if (ule n i) (do (break)))
+    (let a u32 (load (addr args [i])))
+    (store (addr g .Args [(add.wrap sw i)]) a)
+    (next (add.wrap i 1)))
+  (let n32 u32 (convert.wrap n))
+  (store (addr g .ArgCount) (add.wrap start n32))
+  (ret start))
+
+; hasBody: the node has one region that runs in line, with a token.
+(func @highmir.hasBody {:params [[op u8]] :ret bool}
+  (ret (or (or (eq op @highmir.NRegion) (eq op @highmir.NPrompt)) (eq op @highmir.NCase))))
+
+; Type.plainTasks: the tasks of the token type request and get u8, and end with u8.
+(func @highmir.Type.plainTasks {:params [[t (ptr @highmir.Type)]] :ret bool :effects [State]}
+  (let v0 u32 (load (addr t .Elem)))
+  (let e bool (eq v0 @highmir.TU8))
+  (let v1 u32 (load (addr t .Len)))
+  (let l bool (eq v1 @highmir.TU8))
+  (let v2 u8 (load (addr t .Kind)))
+  (let v3 bool (eq v2 @highmir.TKSusp))
+  (let v4 u32 (load (addr t .Excl)))
+  (let k bool (or v3 (eq v4 @highmir.TU8)))
+  (ret (and (and e l) k)))

@@ -1,4 +1,0 @@
-// A test that makes the chain check every function of the files.
-func @test.highmir1.Chain() -> u8 {
-  ret 0
-}

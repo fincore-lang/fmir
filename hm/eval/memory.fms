@@ -1,0 +1,260 @@
+; VM.Reset prepares the machine for a run of module m: empty stack, regions and heap, the
+; globals in place with their initial bytes and the addresses in them.
+(func @eval.VM.Reset {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)]] :effects [State]}
+  (let z32 u32 (const 0))
+  (let zsize usize (const 0))
+  (let zbyte u8 (const 0))
+  (store (addr vm .FrameDepth) zsize)
+  (store (addr vm .OutN) z32)
+  (store (addr vm .SaveTop) z32)
+  (store (addr vm .StackTop) @eval.VMStackBase)
+  (store (addr vm .RegionTop) @eval.VMRegionBase)
+  (store (addr vm .RegionDepth) zsize)
+  (store (addr vm .HeapTop) @eval.VMHeapBase)
+  (store (addr vm .HeapCount) zsize)
+  (let heapEnd usize (convert.wrap @eval.VMHeapEnd))
+  (loop [[i usize zsize]]
+    (if (ule heapEnd i) (do (break)))
+    (store (addr vm .Mem [i]) zbyte)
+    (next (add.wrap i 1)))
+  (let v0 u32 (load (addr vm .bigTop)))
+  (let oldTop usize (convert.wrap v0))
+  (loop [[j usize heapEnd]]
+    (if (or (ule oldTop j) (ule @eval.VMMaxMem j)) (do (break)))
+    (store (addr vm .Mem [j]) zbyte)
+    (next (add.wrap j 1)))
+  (store (addr vm .bigTop) @eval.VMHeapEnd)
+  (let strCount u32 (load (addr m .Strings .StrCount)))
+  (loop [[s u32 z32]]
+    (let si usize (convert.wrap s))
+    (if (or (ule strCount s) (ule @ir.MaxStrs si)) (do (break)))
+    (store (addr vm .strAt [s]) z32)
+    (next (add.wrap s 1)))
+  (loop [[f usize zsize]]
+    (if (ule @eval.VMMaxFibers f) (do (break)))
+    (let fib (ptr @eval.Fiber) (addr vm .fibers [f]))
+    (store (addr fib .used) false)
+    (next (add.wrap f 1)))
+  (store (addr vm .cur) z32)
+  (store (addr vm .cut) false)
+  (store (addr vm .lost) false)
+  (store (addr vm .Far) false)
+  (store (addr vm .strTop) z32)
+  (let globalCount u32 (load (addr m .GlobalCount)))
+  (let gbase u32 (const @eval.VMGlobBase))
+  (let maxMem u32 (convert.wrap @eval.VMMaxMem))
+  (let text u32 (convert.wrap @eval.VMText))
+  (loop [[gi u32 z32] [gcur u32 gbase]]
+    (if (ule globalCount gi) (do (break)))
+    (let g (ptr @ir.Global) (addr m .Globals [gi]))
+    (let v1 (ptr (struct (array @ir.Ty @ir.MaxTypes) (array u32 @ir.TypeHashSize) u32 (array @ir.FieldDef @ir.MaxFields) u32 (array u32 @ir.TypeHashSize) u32 @ir.TargetLayout bool)) (addr m .Types))
+    (let v2 u32 (load (addr g .TypeID)))
+    (let size u32 (call @ir.TypeTable.SizeOf v1 v2))
+    (let sz u32 (if (ult size @eval.MinSlot) (do (yield @eval.MinSlot)) (do (yield size))))
+    (let at u32 (bit_and (add.wrap gcur @eval.Align8Add) @eval.Align8Mask))
+    (if (ult @eval.VMStackBase (add.wrap at sz)) (do
+      ; A global beyond the memory starts at VMMaxMem: its first use says nothing (Far).
+      (store (addr vm .GlobAddrs [gi]) maxMem)
+      (let big u32 (load (addr vm .bigTop)))
+      (let bigw usize (convert.wrap big))
+      (let bigEnd usize (add.wrap bigw (convert.wrap sz)))
+      (let cut bool (load (addr vm .cut)))
+      (let twoTexts usize (add.wrap bigw (mul.wrap @eval.VMText 2)))
+      (if (ule bigEnd @eval.VMMaxMem) (do
+        (store (addr vm .GlobAddrs [gi]) big)
+        (store (addr vm .bigTop) (bit_and (add.wrap (add.wrap big sz) @eval.Align8Add) @eval.Align8Mask))) (do
+        (if (and (not cut) (ule twoTexts @eval.VMMaxMem)) (do
+          ; First room for the constant texts, then what is left for the global.
+          (let cutAt u32 (add.wrap big text))
+          (store (addr vm .cut) true)
+          (store (addr vm .strTop) big)
+          (store (addr vm .GlobAddrs [gi]) cutAt)
+          (store (addr vm .cutAt) cutAt)
+          (store (addr vm .bigTop) maxMem)))
+        (yield)))
+      (let v3 u32 (load (addr vm .GlobAddrs [gi])))
+      (if (eq v3 maxMem) (do
+        (store (addr vm .lost) true)))
+      (next (add.wrap gi 1) at)))
+    (store (addr vm .GlobAddrs [gi]) at)
+    (next (add.wrap gi 1) (add.wrap at sz)))
+  ; Initial bytes, then the addresses in them.
+  (loop [[ii u32 z32]]
+    (if (ule globalCount ii) (do (break)))
+    (let ig (ptr @ir.Global) (addr m .Globals [ii]))
+    (let init u32 (load (addr ig .InitConst)))
+    (let iat u32 (load (addr vm .GlobAddrs [ii])))
+    (let iatw usize (convert.wrap iat))
+    (if (or (or (eq init 0) (ule strCount (sub.wrap init 1))) (ule @eval.VMMaxMem iatw)) (do (next (add.wrap ii 1))))
+    (let bytes (slice u8) (call @ir.StrPool.Slice (addr m .Strings) (sub.wrap init 1)))
+    (let n usize (field bytes 1))
+    (loop [[k usize zsize]]
+      (let to usize (add.wrap iatw k))
+      (if (or (ule n k) (ule @eval.VMMaxMem to)) (do (break)))
+      (let v4 (ptr u8) (addr vm .Mem [to]))
+      (let v5 u8 (load (addr bytes [k])))
+      (store v4 v5)
+      (next (add.wrap k 1)))
+    (next (add.wrap ii 1)))
+  (let relocCount u32 (load (addr m .GlobalRelocCount)))
+  (let zero64 i64 (const 0))
+  (loop [[ri u32 z32]]
+    (if (ule relocCount ri) (do (break)))
+    (let r (ptr @ir.GlobalReloc) (addr m .GlobalRelocs [ri]))
+    (let gid u32 (load (addr r .GlobalID)))
+    (if (ule globalCount gid) (do (next (add.wrap ri 1))))
+    (let kind u8 (load (addr r .Kind)))
+    (let target u32 (load (addr r .Target)))
+    (let addend i64 (load (addr r .Addend)))
+    (let v i64 (if (and (eq kind @ir.GRelocGlobal) (ult target globalCount)) (do
+      (let v6 u32 (load (addr vm .GlobAddrs [target])))
+      (let ga i64 (convert.wrap v6))
+      (yield (add.wrap ga addend))) (do
+      (let fv i64 (if (eq kind @ir.GRelocFunc) (do
+        (let fa i64 (add.wrap @eval.VMFuncBase (convert.wrap target)))
+        (yield (add.wrap fa addend))) (do
+        (let sv i64 (if (and (eq kind @ir.GRelocStr) (ult target strCount)) (do
+          (let ta u32 (call @eval.VM.textAt vm m target))
+          (let tw i64 (convert.wrap ta))
+          (yield (add.wrap tw addend))) (do (yield zero64))))
+        (yield sv))))
+      (yield fv))))
+    (let nbytes u8 (load (addr r .Bytes)))
+    (let eight u32 (const @eval.WordBytes))
+    (let wide u32 (convert.wrap nbytes))
+    (let nb u32 (if (ne nbytes 0) (do (yield wide)) (do (yield eight))))
+    (let v7 u32 (load (addr vm .GlobAddrs [gid])))
+    (let v8 u32 (load (addr r .Offset)))
+    (let place u32 (add.wrap v7 v8))
+    (let pattern u64 (convert.wrap v))
+    (let written bool (call @eval.VM.writeU64 vm place nb pattern))
+    (next (add.wrap ri 1)))
+  (ret))
+
+; VM.textAt places constant text id in memory once and gives its address, 0 when there is no
+; room.
+(func @eval.VM.textAt {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [id u32]] :ret u32 :effects [State]}
+  (let known u32 (load (addr vm .strAt [id])))
+  (if (ne known 0) (do (ret known)))
+  (let text (slice u8) (call @ir.StrPool.Slice (addr m .Strings) id))
+  (let n usize (field text 1))
+  (let cut bool (load (addr vm .cut)))
+  (let big u32 (load (addr vm .bigTop)))
+  (let strTop u32 (load (addr vm .strTop)))
+  (let at u32 (if cut (do (yield strTop)) (do (yield big))))
+  (let n32 u32 (convert.wrap n))
+  (let end u32 (bit_and (add.wrap (add.wrap at n32) @eval.Align8Add) @eval.Align8Mask))
+  (let endw usize (convert.wrap end))
+  (let v0 bool (ult @eval.VMMaxMem endw))
+  (let v1 u32 (load (addr vm .cutAt)))
+  (if (or v0 (and cut (ult v1 end))) (do (ret 0)))
+  (store (addr vm .strAt [id]) at)
+  (let atw usize (convert.wrap at))
+  (let zsize usize (const 0))
+  (loop [[k usize zsize]]
+    (if (ule n k) (do (break)))
+    (let v2 (ptr u8) (addr vm .Mem [(add.wrap atw k)]))
+    (let v3 u8 (load (addr text [k])))
+    (store v2 v3)
+    (next (add.wrap k 1)))
+  (if cut (do
+    (store (addr vm .strTop) end)) (do
+    (store (addr vm .bigTop) end)))
+  (ret at))
+
+; VM.outside says if sz bytes at addr are outside the memory or in the guard page. An access
+; behind the end, when a global is cut or lost, sets Far.
+(func @eval.VM.outside {:params [[vm (ptr @eval.VM)] [addr u32] [sz u32]] :ret bool :effects [State]}
+  (let addrw usize (convert.wrap addr))
+  (let end usize (add.wrap addrw (convert.wrap sz)))
+  (let behind bool (ult @eval.VMMaxMem end))
+  (if (or (ult addr @eval.VMGlobBase) behind) (do
+    (let v0 bool (load (addr vm .cut)))
+    (let v1 bool (load (addr vm .lost)))
+    (let far bool (or v0 v1))
+    (if (and far behind) (do
+      (store (addr vm .Far) true)))
+    (ret true)))
+  (ret false))
+
+; VM.heapLive says if an access of sz bytes at addr may go on. Outside the heap it may. In the
+; heap the first object that holds all bytes must be alive; else it is a use after free.
+(func @eval.VM.heapLive {:params [[vm (ptr @eval.VM)] [addr u32] [sz u32]] :ret bool :effects [State]}
+  (if (or (ult addr @eval.VMHeapBase) (ule @eval.VMHeapEnd addr)) (do (ret true)))
+  (let count usize (load (addr vm .HeapCount)))
+  (let zsize usize (const 0))
+  (let no bool (const false))
+  (let live bool (loop [[i usize zsize]]
+    (if (ule count i) (do (break no)))
+    (let o (ptr @eval.HeapObj) (addr vm .HeapObjs [i]))
+    (let start u32 (load (addr o .Addr)))
+    (let v0 u32 (load (addr o .Size)))
+    (let end u32 (add.wrap start v0))
+    (if (and (ule start addr) (ule (add.wrap addr sz) end)) (do
+      (let v1 bool (load (addr o .Alive)))
+      (break v1)))
+    (next (add.wrap i 1))))
+  (ret live))
+
+; VM.readU64 reads sz bytes (at most 8) at addr, little endian.
+(func @eval.VM.readU64 {:params [[vm (ptr @eval.VM)] [addr u32] [sz u32]] :ret @eval.Word :effects [State]}
+  (let zero u64 (const 0))
+  (let fail @eval.Word (make zero false))
+  (let out bool (call @eval.VM.outside vm addr sz))
+  (if out (do (ret fail)))
+  (let live bool (call @eval.VM.heapLive vm addr sz))
+  (if (not live) (do (ret fail)))
+  (let z32 u32 (const 0))
+  (let v u64 (loop [[i u32 z32] [acc u64 zero]]
+    (if (or (ule sz i) (ule @eval.WordBytes i)) (do (break acc)))
+    (let v0 u8 (load (addr vm .Mem [(add.wrap addr i)])))
+    (let b u64 (convert.wrap v0))
+    (let places u64 (convert.wrap (mul.wrap i @eval.ByteBits)))
+    (next (add.wrap i 1) (bit_or acc (shl b places)))))
+  (let w @eval.Word (make v true))
+  (ret w))
+
+; VM.writeU64 writes the low sz bytes (at most 8) of v at addr, little endian.
+(func @eval.VM.writeU64 {:params [[vm (ptr @eval.VM)] [addr u32] [sz u32] [v u64]] :ret bool :effects [State]}
+  (let out bool (call @eval.VM.outside vm addr sz))
+  (if out (do (ret false)))
+  (let live bool (call @eval.VM.heapLive vm addr sz))
+  (if (not live) (do (ret false)))
+  (let z32 u32 (const 0))
+  (loop [[i u32 z32]]
+    (if (or (ule sz i) (ule @eval.WordBytes i)) (do (break)))
+    (let places u64 (convert.wrap (mul.wrap i @eval.ByteBits)))
+    (let b u8 (convert.wrap (shr v places)))
+    (store (addr vm .Mem [(add.wrap addr i)]) b)
+    (next (add.wrap i 1)))
+  (ret true))
+
+; VM.findHeapObj gives the first heap object that holds addr.
+(func @eval.VM.findHeapObj {:params [[vm (ptr @eval.VM)] [addr u32]] :ret @eval.HeapHit :effects [State]}
+  (let count usize (load (addr vm .HeapCount)))
+  (let zsize usize (const 0))
+  (let none @eval.HeapHit (make zsize false))
+  (let hit @eval.HeapHit (loop [[i usize zsize]]
+    (if (ule count i) (do (break none)))
+    (let o (ptr @eval.HeapObj) (addr vm .HeapObjs [i]))
+    (let start u32 (load (addr o .Addr)))
+    (let v0 u32 (load (addr o .Size)))
+    (let end u32 (add.wrap start v0))
+    (if (and (ule start addr) (ult addr end)) (do
+      (let found @eval.HeapHit (make i true))
+      (break found)))
+    (next (add.wrap i 1))))
+  (ret hit))
+
+; VM.liveHeapCount counts the heap objects that are alive; above 0 at the end is a leak.
+(func @eval.VM.liveHeapCount {:params [[vm (ptr @eval.VM)]] :ret u32 :effects [State]}
+  (let count usize (load (addr vm .HeapCount)))
+  (let zsize usize (const 0))
+  (let z32 u32 (const 0))
+  (let live u32 (loop [[i usize zsize] [c u32 z32]]
+    (if (ule count i) (do (break c)))
+    (let o (ptr @eval.HeapObj) (addr vm .HeapObjs [i]))
+    (let v0 bool (load (addr o .Alive)))
+    (let more u32 (if v0 (do (yield (add.wrap c 1))) (do (yield c))))
+    (next (add.wrap i 1) more)))
+  (ret live))

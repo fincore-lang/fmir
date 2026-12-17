@@ -1,0 +1,201 @@
+; fnv1a32 is the 32-bit FNV-1a hash of b.
+(func @ir.fnv1a32 {:params [[b (slice u8)]] :ret u32 :effects [State]}
+  (let n usize (field b 1))
+  (let start usize (const 0))
+  (let basis u32 (const @ir.Fnv32Basis))
+  (let h u32 (loop [[i usize start] [acc u32 basis]]
+    (if (ule n i) (do (break acc)))
+    (let c u8 (load (addr b [i])))
+    (let x u32 (bit_xor acc (convert.wrap c)))
+    (next (add.wrap i 1) (mul.wrap x @ir.Fnv32Prime))))
+  (ret h))
+
+; Fnv1a64 is the 64-bit FNV-1a hash of b.
+(func @ir.Fnv1a64 {:params [[b (slice u8)]] :ret u64 :effects [State]}
+  (let n usize (field b 1))
+  (let start usize (const 0))
+  (let basis u64 (const @ir.Fnv64Basis))
+  (let h u64 (loop [[i usize start] [acc u64 basis]]
+    (if (ule n i) (do (break acc)))
+    (let c u8 (load (addr b [i])))
+    (let x u64 (bit_xor acc (convert.wrap c)))
+    (next (add.wrap i 1) (mul.wrap x @ir.Fnv64Prime))))
+  (ret h))
+
+; HashMix64 mixes v into the hash h with one FNV-1a step.
+(func @ir.HashMix64 {:params [[h u64] [v u64]] :ret u64}
+  (ret (mul.wrap (bit_xor h v) @ir.Fnv64Prime)))
+
+; BytesEq says if a and b have the same bytes.
+(func @ir.BytesEq {:params [[a (slice u8)] [b (slice u8)]] :ret bool :effects [State]}
+  (let n usize (field a 1))
+  (let m usize (field b 1))
+  (if (ne n m) (do (ret false)))
+  (let start usize (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let same bool (loop [[i usize start]]
+    (if (ule n i) (do (break yes)))
+    (let x u8 (load (addr a [i])))
+    (let y u8 (load (addr b [i])))
+    (if (ne x y) (do (break no)))
+    (next (add.wrap i 1))))
+  (ret same))
+
+; BytesEqStr says if a has the bytes of the text s. A text cannot be read byte by byte,
+; so its bytes go to a new slice of the same length (see findings/04 for why not in pieces).
+(func @ir.BytesEqStr {:params [[a (slice u8)] [s str]] :ret bool :effects [Alloc State]}
+  (let n usize (field a 1))
+  (let m usize (field s 1))
+  (if (ne n m) (do (ret false)))
+  (let cap usize (const 4096))
+  (if (ult cap n) (do (ret false)))
+  (let buf (slice u8) (new_slice cap cap))
+  (let got usize (copy buf s))
+  (let z usize (const 0))
+  (let tmp (slice u8) (slice buf z n n))
+  (let eq bool (call @ir.BytesEq a tmp))
+  (ret eq))
+
+; StrPool.Reset empties the pool. StrID 0 stays the empty string.
+(func @ir.StrPool.Reset {:params [[p (ptr @ir.StrPool)]] :effects [State]}
+  (let one u32 (const 1))
+  (let zero u32 (const 0))
+  (let none usize (const 0))
+  (store (addr p .StrCount) one)
+  (store (addr p .StrOff [0]) zero)
+  (store (addr p .StrLen [0]) zero)
+  (store (addr p .StrUsed) none)
+  (store (addr p .StrOverflow) false)
+  (let done usize (loop [[i usize none]]
+    (if (ule @ir.StrHashSize i) (do (break i)))
+    (store (addr p .StrHash [i]) zero)
+    (next (add.wrap i 1))))
+  (store (addr p .FileCount) zero)
+  (store (addr p .DiagCount) zero)
+  (store (addr p .DiagUsed) none)
+  (ret))
+
+; StrPool.Slice gives the bytes of string id. An unknown id, 0 included, gives no bytes.
+(func @ir.StrPool.Slice {:params [[p (ptr @ir.StrPool)] [id u32]] :ret (slice u8) :effects [State]}
+  (let zero usize (const 0))
+  (let empty (slice u8) (slice (addr p .StrData) zero zero zero))
+  (let count u32 (load (addr p .StrCount)))
+  (if (or (eq id 0) (ule count id)) (do (ret empty)))
+  (let k usize (convert.wrap id))
+  (let v0 u32 (load (addr p .StrOff [k])))
+  (let off usize (convert.wrap v0))
+  (let v1 u32 (load (addr p .StrLen [k])))
+  (let len usize (convert.wrap v1))
+  (let end usize (add.wrap off len))
+  (if (ult @ir.MaxStrBytes end) (do (ret empty)))
+  (let s (slice u8) (slice (addr p .StrData) off end end))
+  (ret s))
+
+; StrPool.Intern gives the StrID of the bytes b, and adds them when they are new.
+; Empty bytes give 0. A full pool sets StrOverflow and gives 0.
+(func @ir.StrPool.Intern {:params [[p (ptr @ir.StrPool)] [b (slice u8)]] :ret u32 :effects [State]}
+  (let n usize (field b 1))
+  (if (eq n 0) (do (ret 0)))
+  (let h u32 (call @ir.fnv1a32 b))
+  (let hw usize (convert.wrap h))
+  (let slot usize (bit_and hw @ir.StrHashMask))
+  (let start usize (const 0))
+  (let zero u32 (const 0))
+  (let id u32 (loop [[step usize start]]
+    (if (ule @ir.StrHashSize step) (do
+      (store (addr p .StrOverflow) true)
+      (break zero)))
+    (let idx usize (bit_and (add.wrap slot step) @ir.StrHashMask))
+    (let existing u32 (load (addr p .StrHash [idx])))
+    (if (eq existing 0) (do
+      (let count u32 (load (addr p .StrCount)))
+      (let used usize (load (addr p .StrUsed)))
+      (let end usize (add.wrap used n))
+      (if (or (ule @ir.MaxStrs (convert.wrap count)) (ult @ir.MaxStrBytes end)) (do
+        (store (addr p .StrOverflow) true)
+        (break zero)))
+      (store (addr p .StrCount) (add.wrap count 1))
+      (let dst (slice u8) (slice (addr p .StrData) used end end))
+      (let copied usize (copy dst b))
+      (let k usize (convert.wrap count))
+      (store (addr p .StrOff [k]) (convert.wrap used))
+      (store (addr p .StrLen [k]) (convert.wrap n))
+      (store (addr p .StrUsed) end)
+      (store (addr p .StrHash [idx]) count)
+      (break count)))
+    (let have (slice u8) (call @ir.StrPool.Slice p existing))
+    (let same bool (call @ir.BytesEq have b))
+    (if same (do (break existing)))
+    (next (add.wrap step 1))))
+  (ret id))
+
+; StrPool.InternStr gives the StrID of the text s, see StrPool.Intern. The bytes go first
+; to the free end of StrData, so no other memory is used.
+(func @ir.StrPool.InternStr {:params [[p (ptr @ir.StrPool)] [s str]] :ret u32 :effects [State]}
+  (let n usize (field s 1))
+  (if (eq n 0) (do (ret 0)))
+  (let used usize (load (addr p .StrUsed)))
+  (let end usize (add.wrap used n))
+  (if (ult @ir.MaxStrBytes end) (do
+    (store (addr p .StrOverflow) true)
+    (ret 0)))
+  (let tail (slice u8) (slice (addr p .StrData) used end end))
+  (let copied usize (copy tail s))
+  (let id u32 (call @ir.StrPool.Intern p tail))
+  (ret id))
+
+; BufAppendByte writes c at pos in buf and moves pos, when buf has room.
+(func @ir.BufAppendByte {:params [[buf (slice u8)] [pos (ptr usize)] [c u8]] :effects [State]}
+  (let p usize (load pos))
+  (let n usize (field buf 1))
+  (if (ult p n) (do
+    (store (addr buf [p]) c)
+    (store pos (add.wrap p 1))))
+  (ret))
+
+; BufAppendBytes writes src at pos in buf and moves pos, as far as buf has room.
+(func @ir.BufAppendBytes {:params [[buf (slice u8)] [pos (ptr usize)] [src (slice u8)]] :effects [State]}
+  (let n usize (field src 1))
+  (let room usize (field buf 1))
+  (let start usize (const 0))
+  (let done usize (loop [[i usize start]]
+    (if (ule n i) (do (break i)))
+    (let p usize (load pos))
+    (if (ule room p) (do (break i)))
+    (let c u8 (load (addr src [i])))
+    (store (addr buf [p]) c)
+    (store pos (add.wrap p 1))
+    (next (add.wrap i 1))))
+  (ret))
+
+; BufAppendStr writes the text s at pos in buf and moves pos, as far as buf has room.
+; The copy takes at most the length of the free part of buf.
+(func @ir.BufAppendStr {:params [[buf (slice u8)] [pos (ptr usize)] [s str]] :effects [State]}
+  (let room usize (field buf 1))
+  (let p usize (load pos))
+  (if (ule room p) (do (ret)))
+  (let dst (slice u8) (slice buf p room room))
+  (let copied usize (copy dst s))
+  (store pos (add.wrap p copied))
+  (ret))
+
+; BufAppendU64 writes v in decimal at pos in buf and moves pos, as far as buf has room.
+; The digits are found from the last one, so the loop counts them first and then writes
+; each one at its place from a power of ten.
+(func @ir.BufAppendU64 {:params [[buf (slice u8)] [pos (ptr usize)] [v u64]] :effects [State]}
+  (let zero u8 (const 48))
+  (if (eq v 0) (do
+    (call @ir.BufAppendByte buf pos zero)
+    (ret)))
+  (let one u64 (const 1))
+  (let top u64 (loop [[p u64 one]]
+    (if (ult (div v p) 10) (do (break p)))
+    (next (mul.wrap p 10))))
+  (let last u64 (loop [[q u64 top]]
+    (if (eq q 0) (do (break q)))
+    (let d u64 (rem (div v q) 10))
+    (let c u8 (add.wrap zero (convert.wrap d)))
+    (call @ir.BufAppendByte buf pos c)
+    (next (div q 10))))
+  (ret))

@@ -1,10 +1,11 @@
 // Standalone fMIR Trusted Kernel CLI (`main.fc`).
-// Commands: fmir version | fmir dump | fmir validate | fmir run | fmir samples
-package main with Stdio, Env
+// Commands: fmir version | fmir dump | fmir validate | fmir run | fmir samples | fmir fmt-v2
+package main with Stdio, Env, FS
 
 import (
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/highmir"
 	"github.com/fincore-lang/fmir/highmir/samples"
 )
 
@@ -58,12 +59,98 @@ func buildDemoModule(m *ir.Module) {
 	m.EmitRet(mb, res)
 }
 
-func main() error with Stdio, Env {
+func main() error with Stdio, Env, FS {
 	cmd := ""
 	if Env.ArgsCount() >= 2 {
 		cmd = Env.Arg(1)
 	}
 	cb := const []byte(cmd)
+	if ir.BytesEqStr(cb, "fmt-v2") {
+		// Usage: fmir fmt-v2 [dep1 dep2 ...] <in.hmir> <out.hmir>
+		// Parses deps (if any) to record prefix counts, then parses deps + in.hmir,
+		// prints only in.hmir in v2 S-expression View=true format, verifies semantic
+		// equality via highmir.Equal, and writes out.hmir.
+		argc := Env.ArgsCount()
+		if argc < 4 {
+			_ = Stdio.WriteStderr(const []byte("Usage: fmir fmt-v2 [deps...] <in.hmir> <out.hmir>\n"))
+			return ErrIO
+		}
+		inPath := Env.Arg(argc - 2)
+		outPath := Env.Arg(argc - 1)
+		region cv {
+			depBuf := cv.Alloc[[4194304]byte]()
+			allBuf := cv.Alloc[[4194304]byte]()
+			outBuf := cv.Alloc[[4194304]byte]()
+			v2AllBuf := cv.Alloc[[4194304]byte]()
+			gDep := cv.Alloc[highmir.Graph]()
+			gAll := cv.Alloc[highmir.Graph]()
+			gV2 := cv.Alloc[highmir.Graph]()
+			pa := cv.Alloc[highmir.Parser]()
+			pr := cv.Alloc[highmir.Printer]()
+			cmp := cv.Alloc[highmir.Comparer]()
+			depLen := usize(0)
+			for i := usize(2); i+2 < argc; i++ {
+				n, rerr := FS.ReadFileInto(Env.Arg(i), depBuf[depLen:])
+				if rerr != nil { _ = Stdio.WriteStderr(const []byte("fmir fmt-v2: cannot read dep\n")); return ErrIO }
+				depLen += n
+				if depLen < len(depBuf) { depBuf[depLen] = '\n'; depLen++ }
+			}
+			var n0 u32 = 0
+			var t0 u32 = 0
+			var s0 u32 = 0
+			var f0 u32 = 0
+			if depLen > 0 {
+				if !highmir.Parse(depBuf[:depLen], gDep, pa) {
+					_ = Stdio.WriteStderr(cv.Fmt("fmir fmt-v2: dep parse error line %d: %s\n", u64(pa.Line), string(pa.Message())))
+					return ErrIO
+				}
+				n0 = gDep.NumberCount
+				t0 = gDep.TypeCount
+				s0 = gDep.StaticCount
+				f0 = gDep.FuncCount
+			}
+			allLen := copy(allBuf[:], depBuf[:depLen])
+			inN, ierr := FS.ReadFileInto(inPath, allBuf[allLen:])
+			if ierr != nil { _ = Stdio.WriteStderr(const []byte("fmir fmt-v2: cannot read input\n")); return ErrIO }
+			allLen += inN
+			if !highmir.Parse(allBuf[:allLen], gAll, pa) {
+				_ = Stdio.WriteStderr(cv.Fmt("fmir fmt-v2: parse error %s:%d: %s\n", inPath, u64(pa.Line), string(pa.Message())))
+				return ErrIO
+			}
+			pr.View = true
+			outN, okP := highmir.PrintSexprFrom(gAll, pr, outBuf[:], n0, t0, s0, f0)
+			if !okP { _ = Stdio.WriteStderr(const []byte("fmir fmt-v2: output buffer full\n")); return ErrIO }
+			// Verify round-trip: depBuf + outBuf parses into an Equal graph.
+			// Note: if depBuf is v1 and outBuf is v2, verify on full PrintSexpr of gAll if depLen > 0,
+			// or direct if depBuf is already v2 (or empty).
+			if depLen == 0 || (depBuf[0] == '(' || depBuf[0] == ';') {
+				v2Len := copy(v2AllBuf[:], depBuf[:depLen])
+				v2Len += copy(v2AllBuf[v2Len:], outBuf[:outN])
+				if !highmir.Parse(v2AllBuf[:v2Len], gV2, pa) {
+					_ = Stdio.WriteStderr(cv.Fmt("fmir fmt-v2: v2 re-parse error %s:%d: %s\n", inPath, u64(pa.Line), string(pa.Message())))
+					return ErrIO
+				}
+				if !highmir.Equal(gAll, gV2, cmp) {
+					pr.View = false
+					nA, _ := highmir.Print(gAll, pr, allBuf[:])
+					nB, _ := highmir.Print(gV2, pr, v2AllBuf[:])
+					k := usize(0)
+					for k < nA && k < nB && allBuf[k] == v2AllBuf[k] { k++ }
+					lo := usize(0)
+					if k > 80 { lo = k - 80 }
+					hiA := k + 120; if hiA > nA { hiA = nA }
+					hiB := k + 120; if hiB > nB { hiB = nB }
+					_ = Stdio.WriteStderr(cv.Fmt("fmir fmt-v2: semantic mismatch on %s at byte %d\n--- WANT ---\n%s\n--- GOT ---\n%s\n", inPath, u64(k), string(allBuf[lo:hiA]), string(v2AllBuf[lo:hiB])))
+					return ErrIO
+				}
+			}
+			if werr := FS.WriteFile(outPath, outBuf[:outN]); werr != nil {
+				_ = Stdio.WriteStderr(const []byte("fmir fmt-v2: cannot write output\n"))
+				return ErrIO
+			}
+		}
+		return nil
+	}
 	if ir.BytesEqStr(cb, "version") {
 		_ = Stdio.WriteStdout(const []byte("fmir v0.3.7 (Universal Proof-Carrying Zero-GC MIR Trusted Kernel)\n"))
 		return nil

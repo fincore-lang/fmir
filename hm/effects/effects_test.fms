@@ -1,0 +1,156 @@
+; Tests for typed comparisons, (len x), refinement types, and one-shot algebraic effects.
+
+(effect @eff.Counter
+  (op inc {:params [[delta u32]] :ret u32}))
+
+(effect @eff.Fail
+  (op fail {:params [[code u32]] :ret u32}))
+
+(effect @eff.OuterFail
+  (op stop {:params [[code u32]] :ret u32}))
+
+(type @eff.Box (struct [Val u32]))
+
+; Helper with refinement on both param and return
+(func @eff.doubleInRange
+  {:params [[x (refine u32 (<= 1 self 100))]]
+   :ret    (refine u32 (<= 2 self 200))}
+  (ret (mul.wrap x 2)))
+
+; Helper performing @eff.Counter.inc twice
+(func @eff.bumpTwice
+  {:ret u32 :effects [@eff.Counter]}
+  (let a u32 (perform @eff.Counter.inc 3))
+  (let b u32 (perform @eff.Counter.inc 4))
+  (ret (add.wrap a b)))
+
+; Helper that aborts when x == 0
+(func @eff.checkedDiv
+  {:params [[a u32] [b u32]]
+   :ret    u32
+   :effects [@eff.Fail]}
+  (if (= b 0) (do
+    (let never u32 (perform @eff.Fail.fail 42))
+    (ret never)))
+  (ret (div a b)))
+
+; Deeper call chain for abort unwinding
+(func @eff.deepCheckedDiv
+  {:params [[a u32] [b u32]]
+   :ret    u32
+   :effects [@eff.Fail]}
+  (let q u32 (call @eff.checkedDiv a b))
+  (ret (add.wrap q 100)))
+
+; Nested abort propagation (inner catches @eff.Fail, outer catches @eff.OuterFail)
+(func @eff.triggerOuter
+  {:ret u32 :effects [@eff.OuterFail]}
+  (let x u32 (perform @eff.OuterFail.stop 77))
+  (ret x))
+
+; 1. Typed comparisons (unsigned, signed, float) + n-ary chained comparisons
+(func @test.effects.TypedAndChainedCmp
+  {:ret u8}
+  (let u u32 (const 5))
+  (if (not (<= 1 u 10)) (do (ret 1)))
+  (if (<= 1 u 4) (do (ret 2)))
+  (if (not (< 1 u 10 20)) (do (ret 3)))
+  (if (not (> 20 10 u 1)) (do (ret 4)))
+  (if (not (>= 5 u 5 1)) (do (ret 5)))
+  (if (not (= u 5 5)) (do (ret 6)))
+  (if (!= u 5) (do (ret 7)))
+  ; Signed comparison: -3 < 0 < 5
+  (let neg i32 (const -3))
+  (let pos i32 (const 5))
+  (if (not (< neg 0 pos)) (do (ret 8)))
+  (if (< pos neg) (do (ret 9)))
+  ; Refinement function check
+  (let d u32 (call @eff.doubleInRange 25))
+  (if (!= d 50) (do (ret 10)))
+  (ret 0))
+
+; 2. (len x) on str and (slice u8)
+(func @test.effects.LenOp
+  {:ret u8 :effects [Alloc State]}
+  (let s str (text "fincore"))
+  (if (!= (len s) 7) (do (ret 1)))
+  (let b (slice u8) (new_slice 12 16))
+  (if (!= (len b) 12) (do (ret 2)))
+  (let sub (slice u8) (slice b 2 9 12))
+  (if (!= (len sub) 7) (do (ret 3)))
+  (ret 0))
+
+; 3. Tail-resumptive handler with captured mutable state
+(func @test.effects.TailResumptive
+  {:ret u8 :effects [Alloc State]}
+  (let box (ptr @eff.Box) (new))
+  (let res u32
+    (handle
+      (call @eff.bumpTwice)
+      [@eff.Counter
+        (op inc [delta] k
+          (let cur u32 (load (addr box .Val)))
+          (let nxt u32 (add.wrap cur delta))
+          (store (addr box .Val) nxt)
+          (resume k nxt))]))
+  ; First inc: 0+3=3, second inc: 3+4=7, bumpTwice returns 3+7=10
+  (if (!= res 10) (do (ret 1)))
+  (if (!= (load (addr box .Val)) 7) (do (ret 2)))
+  (ret 0))
+
+; 4. Nested handle blocks (inner shadows outer, outer restored after inner exits)
+(func @test.effects.NestedHandle
+  {:ret u8}
+  (let res u32
+    (handle
+      (do
+        (let a u32 (perform @eff.Counter.inc 1))
+        (let b u32
+          (handle
+            (perform @eff.Counter.inc 1)
+            [@eff.Counter
+              (op inc [delta] k
+                (resume k (mul.wrap delta 100)))]))
+        (let c u32 (perform @eff.Counter.inc 1))
+        (yield (add.wrap (add.wrap a b) c)))
+      [@eff.Counter
+        (op inc [delta] k
+          (resume k (mul.wrap delta 10)))]))
+  ; a = 10, b = 100, c = 10 -> 120
+  (if (!= res 120) (do (ret 1)))
+  (ret 0))
+
+; 5. Abort handler (no resume) unwinding across multiple call frames
+(func @test.effects.AbortHandler
+  {:ret u8}
+  (let ok u32
+    (handle
+      (call @eff.deepCheckedDiv 20 4)
+      [@eff.Fail
+        (op fail [code] k
+          (yield (add.wrap code 1000)))]))
+  (if (!= ok 105) (do (ret 1)))
+  (let aborted u32
+    (handle
+      (call @eff.deepCheckedDiv 20 0)
+      [@eff.Fail
+        (op fail [code] k
+          (yield (add.wrap code 1000)))]))
+  (if (!= aborted 1042) (do (ret 2)))
+  (ret 0))
+
+; 6. Outer abort propagates cleanly through an inner abort handler for a different effect
+(func @test.effects.NestedAbortPropagation
+  {:ret u8}
+  (let res u32
+    (handle
+      (handle
+        (call @eff.triggerOuter)
+        [@eff.Fail
+          (op fail [code] k
+            (yield 999))])
+      [@eff.OuterFail
+        (op stop [code] k
+          (yield code))]))
+  (if (!= res 77) (do (ret 1)))
+  (ret 0))

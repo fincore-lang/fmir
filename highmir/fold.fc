@@ -193,7 +193,7 @@ func (p *Printer) foldRegion(g const *Graph, r u32, base u32, depth u32) decreas
 			p.foldRegion(g, n.Then, top, depth-1)
 			if n.Op == NCase { p.foldRegion(g, n.Else, top, depth-1) }
 		}
-		if n.Dst != 0 && p.uses[n.Dst] == 1 && p.vname[n.Dst] == 0 && usize(top) < maxFoldStack && h < maxFoldHeight && (nestable(g, &n) || n.Op == NMake || (n.Op == NConv && n.Mode != ModeNone && IsInt(g.TypeOf(n.Dst)))) {
+		if n.Dst != 0 && p.uses[n.Dst] == 1 && p.vname[n.Dst] == 0 && usize(top) < maxFoldStack && h < maxFoldHeight && !(p.FlatLoad && n.Op == NLoad) && (nestable(g, &n) || n.Op == NMake || (n.Op == NConv && n.Mode != ModeNone && IsInt(g.TypeOf(n.Dst)))) {
 			p.stack[top] = n.Dst
 			p.heights[top] = h + 1
 			top++

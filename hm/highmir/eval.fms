@@ -1,0 +1,191 @@
+; Interpreter helpers and isBoolOrInt (highmir#0).
+(func @highmir.isBoolOrInt {:params [[ty u32]] :ret bool}
+  (if (eq ty @highmir.TBool) (do (ret true)))
+  (let isI bool (call @highmir.IsInt ty))
+  (ret isI))
+
+(func @highmir.boolU64 {:params [[b bool]] :ret u64}
+  (let one u64 (const 1))
+  (let zero u64 (const 0))
+  (let r u64 (if b (do (yield one)) (do (yield zero))))
+  (ret r))
+
+(func @highmir.Trace.add {:params [[t (ptr @highmir.Trace)] [v u64]] :ret bool :effects [State]}
+  (let n u32 (load (addr t .N)))
+  (let nw usize (convert.wrap n))
+  (if (ule @highmir.TraceWords nw) (do (ret false)))
+  (store (addr t .W [nw]) v)
+  (store (addr t .N) (add.wrap n 1))
+  (ret true))
+
+(func @highmir.Interp.stop {:params [[in (ptr @highmir.Interp)] [status u8] [trap u8] [fn u32] [node u32]] :ret bool :effects [State]}
+  (let cur u8 (load (addr in .status)))
+  (if (eq cur @highmir.RunOk) (do
+    (store (addr in .status) status)
+    (store (addr in .trap) trap)
+    (store (addr in .fn) fn)
+    (store (addr in .node) node)))
+  (ret false))
+
+(func @highmir.Interp.element {:params [[in (ptr @highmir.Interp)] [ty u32] [at u64]] :ret u64 :effects [State]}
+  (let word u32 (load (addr in .lay .Word)))
+  (let sz u32 (call @highmir.SizeOf ty word))
+  (let z32 u32 (const 0))
+  (let z64 u64 (const 0))
+  (let atw usize (convert.wrap at))
+  (let v u64 (loop [[k u32 z32] [acc u64 z64]]
+    (if (ule sz k) (do (break acc)))
+    (let kw usize (convert.wrap k))
+    (let b u8 (load (addr in .mem [(add.wrap atw kw)])))
+    (let b64 u64 (convert.wrap b))
+    (let sh u64 (convert.wrap (mul.wrap k 8)))
+    (let nextAcc u64 (bit_or acc (shl b64 sh)))
+    (next (add.wrap k 1) nextAcc)))
+  (let res u64 (call @highmir.Extend ty v word))
+  (ret res))
+
+(func @highmir.Interp.setElement {:params [[in (ptr @highmir.Interp)] [ty u32] [at u64] [v u64]] :effects [State]}
+  (let word u32 (load (addr in .lay .Word)))
+  (let sz u32 (call @highmir.SizeOf ty word))
+  (let z32 u32 (const 0))
+  (let atw usize (convert.wrap at))
+  (loop [[k u32 z32]]
+    (if (ule sz k) (do (break)))
+    (let kw usize (convert.wrap k))
+    (let sh u64 (convert.wrap (mul.wrap k 8)))
+    (let byte u8 (convert.wrap (shr v sh)))
+    (store (addr in .mem [(add.wrap atw kw)]) byte)
+    (next (add.wrap k 1)))
+  (let eff u32 (load (addr in .effects)))
+  (store (addr in .effects) (add.wrap eff 1))
+  (ret))
+
+(func @highmir.Interp.fits {:params [[in (ptr @highmir.Interp)] [g (ptr @highmir.Graph)] [ty u32] [f u32]] :ret bool :effects [State]}
+  (let tp (ptr @highmir.Type) (addr g .Types [(convert.wrap ty)]))
+  (let tLen u32 (load (addr tp .Len)))
+  (let tElem u32 (load (addr tp .Elem)))
+  (let tPred u32 (load (addr tp .Pred)))
+  (let fp (ptr @highmir.Func) (addr g .Funcs [(convert.wrap f)]))
+  (let fParams u32 (load (addr fp .ParamCount)))
+  (if (ne tLen fParams) (do (ret false)))
+  (let fRes u32 (load (addr fp .Result)))
+  (let fResErased u32 (call @highmir.Graph.Erase g fRes))
+  (if (ne tElem fResErased) (do (ret false)))
+  (let z32 u32 (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let ok bool (loop [[k u32 z32]]
+    (if (ule tLen k) (do (break yes)))
+    (let want u32 (load (addr g .Args [(convert.wrap (add.wrap tPred k))])))
+    (let pv u32 (call @highmir.Graph.Param g f k))
+    (let pty u32 (call @highmir.Graph.TypeOf g pv))
+    (let got u32 (call @highmir.Graph.Erase g pty))
+    (if (ne want got) (do (break no)))
+    (next (add.wrap k 1))))
+  (ret ok))
+
+(func @highmir.Interp.lent {:params [[in (ptr @highmir.Interp)] [g (ptr @highmir.Graph)] [n (ptr @highmir.Node)] [top u32] [f u32] [id u32]] :ret bool :effects [State]}
+  (let z64 u64 (const 0))
+  (store (addr in .inParts) z64)
+  (let argc u32 (load (addr n .ArgCount)))
+  (let argStart u32 (load (addr n .ArgStart)))
+  (let callee u32 (load (addr n .Callee)))
+  (let z32 u32 (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let one64 u64 (const 1))
+  (let ok bool (loop [[k u32 z32]]
+    (let k1 u32 (add.wrap k 1))
+    (if (ule argc k1) (do (break yes)))
+    (let pv u32 (call @highmir.Graph.Param g callee k))
+    (let pty u32 (call @highmir.Graph.TypeOf g pv))
+    (if (ne pty @highmir.TBytes) (do (next k1)))
+    (let av u32 (load (addr g .Args [(convert.wrap (add.wrap argStart k))])))
+    (let x u32 (call @highmir.Graph.TypeOf g av))
+    (let xk u8 (call @highmir.Graph.KindOf g x))
+    (let room u64 (if (eq xk @highmir.TKArray) (do
+      (let xp (ptr @highmir.Type) (addr g .Types [(convert.wrap x)]))
+      (let xl u32 (load (addr xp .Len)))
+      (let xl64 u64 (convert.wrap xl))
+      (yield xl64)) (do
+      (let slotV u64 (load (addr in .slots [(convert.wrap (add.wrap top k))])))
+      (let partIdx u32 (convert.wrap slotV))
+      (let rLen u64 (load (addr in .parts [(convert.wrap (add.wrap partIdx 1))])))
+      (let oldBits u64 (load (addr in .inParts)))
+      (let k64 u64 (convert.wrap k))
+      (store (addr in .inParts) (bit_or oldBits (shl one64 k64)))
+      (yield rLen))))
+    (let lenVal u64 (load (addr in .slots [(convert.wrap (add.wrap top k1))])))
+    (if (ult room lenVal) (do
+      (let st u8 (const @highmir.RunTrap))
+      (let tr u8 (const @highmir.TrapBounds))
+      (let stopped bool (call @highmir.Interp.stop in st tr f id))
+      (break no)))
+    (next k1)))
+  (ret ok))
+
+(func @highmir.Interp.pred {:params [[in (ptr @highmir.Interp)] [g (ptr @highmir.Graph)] [base u32] [p u32] [_self u64] [depth u32]] :ret u64 :effects [State]}
+  (let pc u32 (load (addr g .PredCount)))
+  (if (or (or (eq depth 0) (eq p 0)) (ule pc p)) (do
+    (let st0 u8 (const @highmir.RunInvalid))
+    (let tr0 u8 (const @highmir.TrapNone))
+    (let z0 u32 (const 0))
+    (let s0 bool (call @highmir.Interp.stop in st0 tr0 z0 z0))
+    (ret 0)))
+  (let pp (ptr @highmir.Pred) (addr g .Preds [(convert.wrap p)]))
+  (let op u8 (load (addr pp .Op)))
+  (if (eq op @highmir.PSelf) (do (ret _self)))
+  (let pa u32 (load (addr pp .A)))
+  (if (eq op @highmir.PValue) (do
+    (let vp (ptr @highmir.Value) (addr g .Values [(convert.wrap pa)]))
+    (let loc u32 (load (addr vp .Local)))
+    (let sv u64 (load (addr in .slots [(convert.wrap (add.wrap base loc))])))
+    (ret sv)))
+  (if (eq op @highmir.PBool) (do
+    (let num0 u64 (call @highmir.Pred.Number pp))
+    (ret num0)))
+  (let isN bool (call @highmir.isNumber op))
+  (if isN (do
+    (let num1 u64 (call @highmir.Pred.Number pp))
+    (ret num1)))
+  (let d1 u32 (sub.wrap depth 1))
+  (let a u64 (call @highmir.Interp.pred in g base pa _self d1))
+  (if (eq op @highmir.PNot) (do
+    (let az bool (eq a 0))
+    (let rNot u64 (call @highmir.boolU64 az))
+    (ret rNot)))
+  (let pb u32 (load (addr pp .B)))
+  (let b u64 (call @highmir.Interp.pred in g base pb _self d1))
+  (if (eq op @highmir.PUlt) (do
+    (let c1 bool (ult a b))
+    (let r1 u64 (call @highmir.boolU64 c1))
+    (ret r1)))
+  (if (eq op @highmir.PUle) (do
+    (let c2 bool (ule a b))
+    (let r2 u64 (call @highmir.boolU64 c2))
+    (ret r2)))
+  (let sa i64 (convert.wrap a))
+  (let sb i64 (convert.wrap b))
+  (if (eq op @highmir.PSlt) (do
+    (let c3 bool (slt sa sb))
+    (let r3 u64 (call @highmir.boolU64 c3))
+    (ret r3)))
+  (if (eq op @highmir.PSle) (do
+    (let c4 bool (sle sa sb))
+    (let r4 u64 (call @highmir.boolU64 c4))
+    (ret r4)))
+  (if (eq op @highmir.PEq) (do
+    (let c5 bool (eq a b))
+    (let r5 u64 (call @highmir.boolU64 c5))
+    (ret r5)))
+  (if (eq op @highmir.PNe) (do
+    (let c6 bool (ne a b))
+    (let r6 u64 (call @highmir.boolU64 c6))
+    (ret r6)))
+  (if (eq op @highmir.PAnd) (do (ret (bit_and a b))))
+  (if (eq op @highmir.POr) (do (ret (bit_or a b))))
+  (let st1 u8 (const @highmir.RunInvalid))
+  (let tr1 u8 (const @highmir.TrapNone))
+  (let z1 u32 (const 0))
+  (let s1 bool (call @highmir.Interp.stop in st1 tr1 z1 z1))
+  (ret 0))

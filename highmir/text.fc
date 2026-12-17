@@ -217,8 +217,9 @@ func (rv *RuleVars) of(v u32) u32 {
 }
 
 type Printer struct {
-	Only  u32  // 1 + the one function to write, 0 = the whole graph
-	View  bool // the readable text: nested expressions (fold.fc) and the names of the view (view.fc)
+	Only     u32  // 1 + the one function to write, 0 = the whole graph
+	View     bool // the readable text: nested expressions (fold.fc) and the names of the view (view.fc)
+	FlatLoad bool // keep load statements flat (v2 S-expr View mode)
 	nb    Numbering
 	pos   usize
 	full  bool

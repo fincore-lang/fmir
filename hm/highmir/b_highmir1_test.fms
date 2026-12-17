@@ -1,0 +1,135 @@
+; Round-trip tests for self-hosted highmir: effect.fms, text.fms, parse.fms.
+
+(func @highmir1.roundTrip {:params [[src str]] :ret u8 :effects [Alloc State]}
+  (let g1 (ptr @highmir.Graph) (new))
+  (let g2 (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph g1 (bytes_of src))) (do (ret 1)))
+  (let buf1 (slice u8) (new_slice 8192 8192))
+  (let n1 usize (call @highmir.PrintGraph g1 buf1))
+  (if (= n1 0) (do (ret 2)))
+  (let p1 (slice u8) (slice buf1 0 n1 n1))
+  (if (not (call @highmir.ParseGraph g2 p1)) (do (ret 3)))
+  (if (not (call @highmir.GraphEqual g1 g2)) (do (ret 4)))
+  ; Idempotence: Print(g2) == Print(g1)
+  (let buf2 (slice u8) (new_slice 8192 8192))
+  (let n2 usize (call @highmir.PrintGraph g2 buf2))
+  (if (!= n1 n2) (do (ret 5)))
+  (let p2 (slice u8) (slice buf2 0 n2 n2))
+  (if (not (call @highmir.sameBytes p1 p2)) (do (ret 6)))
+  (ret 0))
+
+; 1. EffectBit / EffectName / IsCoreEffectMask (3-effect core: State, Alloc, Unsafe)
+(func @test.highmir1.CoreEffects {:ret u8 :effects [State]}
+  (let sState str (text "State"))
+  (let r1 @highmir.FoundU32 (call @highmir.EffectBit (bytes_of sState)))
+  (if (or (not (field r1 .Ok)) (!= (field r1 .Val) @highmir.EffState)) (do (ret 1)))
+  (let sAlloc str (text "Alloc"))
+  (let r2 @highmir.FoundU32 (call @highmir.EffectBit (bytes_of sAlloc)))
+  (if (or (not (field r2 .Ok)) (!= (field r2 .Val) @highmir.EffAlloc)) (do (ret 2)))
+  (let sUnsafe str (text "Unsafe"))
+  (let r3 @highmir.FoundU32 (call @highmir.EffectBit (bytes_of sUnsafe)))
+  (if (or (not (field r3 .Ok)) (!= (field r3 .Val) @highmir.EffUnsafe)) (do (ret 3)))
+  ; Removed legacy effects must be rejected
+  (let sIO str (text "IO"))
+  (let r4 @highmir.FoundU32 (call @highmir.EffectBit (bytes_of sIO)))
+  (if (field r4 .Ok) (do (ret 4)))
+  (let sYield str (text "Yield"))
+  (let r5 @highmir.FoundU32 (call @highmir.EffectBit (bytes_of sYield)))
+  (if (field r5 .Ok) (do (ret 5)))
+  (if (not (call @highmir.IsCoreEffectMask (bit_or @highmir.EffState @highmir.EffAlloc))) (do (ret 6)))
+  (if (call @highmir.IsCoreEffectMask @highmir.EffFileWrite) (do (ret 7)))
+  (ret 0))
+
+; 2. Round-trip arithmetic, calls, nested expressions, and comments
+(func @test.highmir1.RoundTripArithAndCall {:ret u8 :effects [Alloc State]}
+  (let src str (text "; comment\n(func @m.add {:params [[a u32] [b u32]] :ret u32}\n  (let s u32 (add.wrap a b))\n  (ret s))\n(func @m.main {:params [[x u32]] :ret u32}\n  (let y u32 (call @m.add x (mul.wrap x 2)))\n  (ret y))\n"))
+  (ret (call @highmir1.roundTrip src)))
+
+; 3. Round-trip if/else, loop/break/next, and typed chained comparisons
+(func @test.highmir1.RoundTripControlAndCmp {:ret u8 :effects [Alloc State]}
+  (let src str (text "(func @m.sum {:params [[n u32]] :ret u32}\n  (let r u32 (loop [[i u32 0] [acc u32 0]]\n    (if (>= i n) (do (break acc)))\n    (let inRange bool (<= 1 i 10))\n    (let addv u32 (if inRange (do (yield i)) (do (yield 1))))\n    (next (add.wrap i 1) (add.wrap acc addv))))\n  (ret r))\n"))
+  (ret (call @highmir1.roundTrip src)))
+
+; 4. Round-trip refined types (with chained predicate), text escapes, (len x), memory & effects
+(func @test.highmir1.RoundTripRefineTextMem {:ret u8 :effects [Alloc State]}
+  (let src str (text "(effect @console.Out (op print {:params [[msg str]] :ret usize}))\n(func @m.check {:params [[fd (refine u8 (<= 1 self 2))] [s str]] :ret usize :effects [Alloc State @console.Out]}\n  (let n usize (len s))\n  (let msg str (text \"hi\\0a\"))\n  (let p (ptr u32) (new))\n  (store p 7)\n  (let v u32 (load p))\n  (ret (add.wrap n (convert.wrap v))))\n"))
+  (let rc u8 (call @highmir1.roundTrip src))
+  (if (!= rc 0) (do (ret rc)))
+  ; Verify RegionEffects detects Alloc | State on @m.check
+  (let g (ptr @highmir.Graph) (new))
+  (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret 10)))
+  (let eff u32 (call @highmir.RegionEffects g (call @highmir.Graph.Body g 0) 0))
+  (let want u32 (bit_or @highmir.EffAlloc @highmir.EffState))
+  (if (!= eff want) (do (ret 11)))
+  (ret 0))
+
+; 5. Negative parser test: unknown built-in effect [IO] or undeclared [@bad.Eff] rejected
+(func @test.highmir1.RejectBadEffects {:ret u8 :effects [Alloc State]}
+  (let g (ptr @highmir.Graph) (new))
+  (let bad1 str (text "(func @m.f {:ret u8 :effects [IO]} (ret 0))"))
+  (if (call @highmir.ParseGraph g (bytes_of bad1)) (do (ret 1)))
+  (let bad2 str (text "(func @m.f {:ret u8 :effects [@undeclared.Eff]} (ret 0))"))
+  (if (call @highmir.ParseGraph g (bytes_of bad2)) (do (ret 2)))
+  (ret 0))
+
+; 6. Validator positive tests: valid arithmetic, control flow, refinement, and declared effects
+(func @test.highmir1.ValidateValid {:ret u8 :effects [Alloc State]}
+  (let g (ptr @highmir.Graph) (new))
+  (let chk (ptr @highmir.Check) (new))
+  (let src str (text "(func @m.good {:params [[fd (refine u8 (<= 1 self 2))]] :ret u32 :effects [Alloc State]}\n  (let p (ptr u32) (new))\n  (let seven u32 (const 7))\n  (store p seven)\n  (let v u32 (load p))\n  (ret (add.wrap v (convert.wrap fd))))\n"))
+  (if (not (call @highmir.ParseGraph g (bytes_of src))) (do (ret 1)))
+  (if (not (call @highmir.Validate chk g)) (do (ret 2)))
+  (if (!= (load (addr chk .ErrorCount)) 0) (do (ret 3)))
+  (ret 0))
+
+; 7. Validator negative tests: missing effect (EEffect), type mismatch (EOperand), wrong arg count (EArgCount), dup name (EName), non-bool pred (EPredBool)
+(func @test.highmir1.ValidateInvalid {:ret u8 :effects [Alloc State]}
+  ; A: Missing Alloc effect when using (new)
+  (let g1 (ptr @highmir.Graph) (new))
+  (let c1 (ptr @highmir.Check) (new))
+  (let s1 str (text "(func @m.noeff {:ret (ptr u32)} (let p (ptr u32) (new)) (ret p))"))
+  (if (not (call @highmir.ParseGraph g1 (bytes_of s1))) (do (ret 1)))
+  (if (call @highmir.Validate c1 g1) (do (ret 2)))
+  (if (!= (load (addr c1 .Errors [0] .Code)) @highmir.EEffect) (do (ret 3)))
+
+  ; B: Return type mismatch (returning u64 from u32 func)
+  (let g2 (ptr @highmir.Graph) (new))
+  (let c2 (ptr @highmir.Check) (new))
+  (let s2 str (text "(func @m.badret {:params [[x u64]] :ret u32} (ret x))"))
+  (if (not (call @highmir.ParseGraph g2 (bytes_of s2))) (do (ret 4)))
+  (if (call @highmir.Validate c2 g2) (do (ret 5)))
+  (if (!= (load (addr c2 .Errors [0] .Code)) @highmir.EOperand) (do (ret 6)))
+
+  ; C: Wrong call argument count
+  (let g3 (ptr @highmir.Graph) (new))
+  (let c3 (ptr @highmir.Check) (new))
+  (let s3 str (text "(func @m.f {:params [[a u32] [b u32]] :ret u32} (ret a))\n(func @m.caller {:params [[x u32]] :ret u32} (let r u32 (call @m.f x)) (ret r))"))
+  (if (not (call @highmir.ParseGraph g3 (bytes_of s3))) (do (ret 7)))
+  (if (call @highmir.Validate c3 g3) (do (ret 8)))
+  (if (!= (load (addr c3 .Errors [0] .Code)) @highmir.EArgCount) (do (ret 9)))
+
+  ; D: Duplicate function name
+  (let g4 (ptr @highmir.Graph) (new))
+  (let c4 (ptr @highmir.Check) (new))
+  (let s4 str (text "(func @m.dup {:ret u32} (ret 1))\n(func @m.dup {:ret u32} (ret 2))"))
+  (if (not (call @highmir.ParseGraph g4 (bytes_of s4))) (do (ret 10)))
+  (if (call @highmir.Validate c4 g4) (do (ret 11)))
+  (if (!= (load (addr c4 .Errors [0] .Code)) @highmir.EName) (do (ret 12)))
+
+  ; E: Non-boolean refinement predicate (refine u32 self)
+  (let g5 (ptr @highmir.Graph) (new))
+  (let c5 (ptr @highmir.Check) (new))
+  (let s5 str (text "(func @m.badpred {:params [[x (refine u32 self)]] :ret u32} (ret x))"))
+  (if (not (call @highmir.ParseGraph g5 (bytes_of s5))) (do (ret 13)))
+  (if (call @highmir.Validate c5 g5) (do (ret 14)))
+  (if (!= (load (addr c5 .Errors [0] .Code)) @highmir.EPredBool) (do (ret 15)))
+
+  ; F: Yield outside if (EStructure)
+  (let g6 (ptr @highmir.Graph) (new))
+  (let c6 (ptr @highmir.Check) (new))
+  (let s6 str (text "(func @m.badyield {} (yield))"))
+  (if (not (call @highmir.ParseGraph g6 (bytes_of s6))) (do (ret 16)))
+  (if (call @highmir.Validate c6 g6) (do (ret 17)))
+  (if (!= (load (addr c6 .Errors [0] .Code)) @highmir.EStructure) (do (ret 18)))
+
+  (ret 0))

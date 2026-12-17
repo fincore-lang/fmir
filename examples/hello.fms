@@ -1,0 +1,55 @@
+; Linux Hello World using one-shot algebraic effects (Variant A) and refinement types.
+
+(effect @linux.Syscall
+  (op write {:params [[fd  (refine u8 (<= 1 self 2))]
+                      [msg str]]
+             :ret    (refine usize (<= self (len msg)))}))
+
+(effect @console.Out
+  (op print {:params [[msg str]] :ret usize}))
+
+(func @greet
+  {:effects [@console.Out]}
+  (let msg str (text "Hello, world!\n"))
+  (let n usize (perform @console.Out.print msg))
+  (ret))
+
+(func @main
+  {:ret     u8
+   :effects [@linux.Syscall]}
+  (handle
+    (call @greet)
+    [@console.Out
+      (op print [msg] k
+        (let stdout u8 (const 1))
+        (let n usize (perform @linux.Syscall.write stdout msg))
+        (resume k n))])
+  (let ok u8 (const 0))
+  (ret ok))
+
+; Pure unit test: closes @console.Out with a mock handler (zero OS effects).
+(type @hello.MockLog (struct [Calls u32] [Bytes usize] [First u8]))
+
+(func @test.greet
+  {:ret u8 :effects [Alloc State]}
+  (let log (ptr @hello.MockLog) (new))
+  (handle
+    (call @greet)
+    [@console.Out
+      (op print [msg] k
+        (let prev u32 (load (addr log .Calls)))
+        (store (addr log .Calls) (add.wrap prev 1))
+        (let n usize (len msg))
+        (let prevB usize (load (addr log .Bytes)))
+        (store (addr log .Bytes) (add.wrap prevB n))
+        (if (> n 0) (do
+          (let ch u8 (elem msg 0))
+          (store (addr log .First) ch)))
+        (resume k n))])
+  (let calls u32 (load (addr log .Calls)))
+  (if (!= calls 1) (do (ret 1)))
+  (let bytes usize (load (addr log .Bytes)))
+  (if (!= bytes 14) (do (ret 2)))
+  (let first u8 (load (addr log .First)))
+  (if (!= first 72) (do (ret 3)))
+  (ret 0))

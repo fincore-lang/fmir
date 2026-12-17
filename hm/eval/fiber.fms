@@ -1,0 +1,381 @@
+; VM.saveLimit is the end of the part of Saved of the running fiber. Each fiber has its own
+; part, because fibers do not end in stack order.
+(func @eval.VM.saveLimit {:params [[vm (ptr @eval.VM)]] :ret u32 :effects [State]}
+  (let cur u32 (load (addr vm .cur)))
+  (if (eq cur 0) (do (ret @eval.VMMainSaved)))
+  (ret (add.wrap @eval.VMMainSaved (mul.wrap cur @eval.VMFiberSaved))))
+
+; VM.keep adds value v to the context of fiber f. Value 0 is no value.
+(func @eval.VM.keep {:params [[vm (ptr @eval.VM)] [f (ptr @eval.Fiber)] [v u32]] :ret bool :effects [State]}
+  (if (eq v 0) (do (ret true)))
+  (let vw usize (convert.wrap v))
+  (let n usize (load (addr f .ctxN)))
+  (if (or (ule @ir.MaxVals vw) (ule @eval.VMMaxContext n)) (do (ret false)))
+  (let v0 i64 (load (addr vm .Vals [v])))
+  (let v1 i64 (load (addr vm .Meta [v])))
+  (let sv @eval.SavedVal (make v v0 v1))
+  (store (addr f .ctx [n]) sv)
+  (store (addr f .ctxN) (add.wrap n 1))
+  (ret true))
+
+; VM.keepFunc adds the parameters and the results of all instructions of function fid to
+; the context of fiber f.
+(func @eval.VM.keepFunc {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [f (ptr @eval.Fiber)] [fid u32]] :ret bool :effects [State]}
+  (let fn (ptr @ir.Func) (addr m .Funcs [fid]))
+  (let paramStart u32 (load (addr fn .ParamStart)))
+  (let paramCount u32 (load (addr fn .ParamCount)))
+  (let blockStart u32 (load (addr fn .BlockStart)))
+  (let blockCount u32 (load (addr fn .BlockCount)))
+  (let z32 u32 (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let params bool (loop [[k u32 z32]]
+    (if (ule paramCount k) (do (break yes)))
+    (let v0 u32 (load (addr m .ParamVals [(add.wrap paramStart k)])))
+    (let ok bool (call @eval.VM.keep vm f v0))
+    (if (not ok) (do (break no)))
+    (next (add.wrap k 1))))
+  (if (not params) (do (ret false)))
+  (let all bool (loop [[rel u32 z32]]
+    (if (ule blockCount rel) (do (break yes)))
+    (let blk (ptr @ir.Block) (addr m .Blocks [(add.wrap blockStart rel)]))
+    (let instStart u32 (load (addr blk .InstStart)))
+    (let instCount u32 (load (addr blk .InstCount)))
+    (let block bool (loop [[ii u32 z32]]
+      (if (ule instCount ii) (do (break yes)))
+      (let ins (ptr @ir.Inst) (addr m .Insts [(add.wrap instStart ii)]))
+      (let v1 u32 (load (addr ins .Dst)))
+      (let kept bool (call @eval.VM.keep vm f v1))
+      (if (not kept) (do (break no)))
+      (next (add.wrap ii 1))))
+    (if (not block) (do (break no)))
+    (next (add.wrap rel 1))))
+  (ret all))
+
+; VM.park stores the state of the running fiber; wait gets the result of the switch. It
+; fails when the values of the fiber do not fit.
+(func @eval.VM.park {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [wait u32]] :ret bool :effects [State]}
+  (let v0 usize (const 18))
+  (let v1 u32 (load (addr vm .cur)))
+  (let f (ptr @eval.Fiber) (addr vm [v0] [v1]))
+  (let zsize usize (const 0))
+  (store (addr f .used) true)
+  (store (addr f .wait) wait)
+  (loop [[c usize zsize]]
+    (if (ule @eval.VMMaxFrames c) (do (break)))
+    (let v2 (ptr (struct u32 u32 u32 u32 u32 u32 u32 i64)) (addr f .frames [c]))
+    (let v3 @eval.Frame (load (addr vm .Frames [c])))
+    (store v2 v3)
+    (next (add.wrap c 1)))
+  (let depth usize (load (addr vm .FrameDepth)))
+  (store (addr f .depth) depth)
+  (let v4 (ptr u32) (addr f .stackTop))
+  (let v5 u32 (load (addr vm .StackTop)))
+  (store v4 v5)
+  (let v6 (ptr u32) (addr f .saveTop))
+  (let v7 u32 (load (addr vm .SaveTop)))
+  (store v6 v7)
+  (store (addr f .ctxN) zsize)
+  (let yes bool (const true))
+  (let no bool (const false))
+  ; Each function once: its values are the same in all its frames.
+  (let ok bool (loop [[i usize zsize]]
+    (if (or (ule depth i) (ule @eval.VMMaxFrames i)) (do (break yes)))
+    (let fr (ptr @eval.Frame) (addr vm .Frames [i]))
+    (let fid u32 (load (addr fr .FuncID)))
+    (let seen bool (loop [[k usize zsize]]
+      (if (ule i k) (do (break no)))
+      (let other (ptr @eval.Frame) (addr vm .Frames [k]))
+      (let v8 u32 (load (addr other .FuncID)))
+      (if (eq v8 fid) (do (break yes)))
+      (next (add.wrap k 1))))
+    (if seen (do (next (add.wrap i 1))))
+    (let kept bool (call @eval.VM.keepFunc vm m f fid))
+    (if (not kept) (do (break no)))
+    (next (add.wrap i 1))))
+  (ret ok))
+
+; VM.unpark continues fiber k with v as the result of its last switch.
+(func @eval.VM.unpark {:params [[vm (ptr @eval.VM)] [k u32] [v i64]] :effects [State]}
+  (let f (ptr @eval.Fiber) (addr vm .fibers [k]))
+  (let zsize usize (const 0))
+  (store (addr vm .cur) k)
+  (loop [[c usize zsize]]
+    (if (ule @eval.VMMaxFrames c) (do (break)))
+    (let v0 (ptr (struct u32 u32 u32 u32 u32 u32 u32 i64)) (addr vm .Frames [c]))
+    (let v1 @eval.Frame (load (addr f .frames [c])))
+    (store v0 v1)
+    (next (add.wrap c 1)))
+  (let v2 (ptr usize) (addr vm .FrameDepth))
+  (let v3 usize (load (addr f .depth)))
+  (store v2 v3)
+  (let v4 (ptr u32) (addr vm .StackTop))
+  (let v5 u32 (load (addr f .stackTop)))
+  (store v4 v5)
+  (let v6 (ptr u32) (addr vm .SaveTop))
+  (let v7 u32 (load (addr f .saveTop)))
+  (store v6 v7)
+  (let n usize (load (addr f .ctxN)))
+  (loop [[i usize zsize]]
+    (if (or (ule n i) (ule @eval.VMMaxContext i)) (do (break)))
+    (let x (ptr @eval.SavedVal) (addr f .ctx [i]))
+    (let val u32 (load (addr x .Val)))
+    (let v8 (ptr i64) (addr vm .Vals [val]))
+    (let v9 i64 (load (addr x .I)))
+    (store v8 v9)
+    (let v10 (ptr i64) (addr vm .Meta [val]))
+    (let v11 i64 (load (addr x .M)))
+    (store v10 v11)
+    (next (add.wrap i 1)))
+  (let wait u32 (load (addr f .wait)))
+  (if (ne wait 0) (do
+    (store (addr vm .Vals [wait]) v)))
+  (ret))
+
+; VM.fiberOf gives the fiber of continuation cont, 0 when it has none.
+(func @eval.VM.fiberOf {:params [[vm (ptr @eval.VM)] [cont u32]] :ret u32 :effects [State]}
+  (let first u32 (const 1))
+  (let none u32 (const 0))
+  (let k u32 (loop [[i u32 first]]
+    (let iw usize (convert.wrap i))
+    (if (ule @eval.VMMaxFibers iw) (do (break none)))
+    (let f (ptr @eval.Fiber) (addr vm .fibers [i]))
+    (let v0 bool (load (addr f .used)))
+    (let v1 u32 (load (addr f .cont)))
+    (if (and v0 (eq v1 cont)) (do (break i)))
+    (next (add.wrap i 1))))
+  (ret k))
+
+; VM.freeFiber gives the first fiber that is not used, 0 when all are used.
+(func @eval.VM.freeFiber {:params [[vm (ptr @eval.VM)]] :ret u32 :effects [State]}
+  (let first u32 (const 1))
+  (let none u32 (const 0))
+  (let k u32 (loop [[i u32 first]]
+    (let iw usize (convert.wrap i))
+    (if (ule @eval.VMMaxFibers iw) (do (break none)))
+    (let f (ptr @eval.Fiber) (addr vm .fibers [i]))
+    (let v0 bool (load (addr f .used)))
+    (if (not v0) (do (break i)))
+    (next (add.wrap i 1))))
+  (ret k))
+
+; VM.funcOf gives the FuncID of the function address a, or FuncCount when a is not the
+; address of a function with blocks.
+(func @eval.VM.funcOf {:params [[m (ptr @ir.Module)] [a i64]] :ret u32 :effects [State]}
+  (let count u32 (load (addr m .FuncCount)))
+  (let fid i64 (sub.wrap a @eval.VMFuncBase))
+  (let zero i64 (const 0))
+  (let wcount i64 (convert.wrap count))
+  (if (or (slt fid zero) (sle wcount fid)) (do (ret count)))
+  (let id u32 (convert.wrap fid))
+  (let fn (ptr @ir.Func) (addr m .Funcs [id]))
+  (let v0 u32 (load (addr fn .EntryBlock)))
+  (if (eq v0 0) (do (ret count)))
+  (ret id))
+
+; VM.contStart runs a closure on its own stack until its first yield or its end.
+(func @eval.VM.contStart {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst]] :ret bool :effects [State]}
+  (let a u32 (field ins .A))
+  (let b u32 (field ins .B))
+  (let c u32 (field ins .C))
+  (let v0 i64 (load (addr vm .Vals [a])))
+  (let cont u32 (convert.wrap v0))
+  (let v1 i64 (load (addr vm .Vals [c])))
+  (let fid u32 (call @eval.VM.funcOf m v1))
+  (let v2 u32 (load (addr m .FuncCount)))
+  (if (ule v2 fid) (do (ret false)))
+  (let own u32 (call @eval.VM.fiberOf vm cont))
+  (let free u32 (call @eval.VM.freeFiber vm))
+  (let k u32 (if (eq own 0) (do (yield free)) (do (yield own))))
+  (if (eq k 0) (do (ret false)))
+  (let parked bool (call @eval.VM.park vm m (field ins .Dst)))
+  (if (not parked) (do (ret false)))
+  (let f (ptr @eval.Fiber) (addr vm .fibers [k]))
+  (store (addr f .used) true)
+  (store (addr f .cont) cont)
+  (let v3 (ptr u32) (addr f .parent))
+  (let v4 u32 (load (addr vm .cur)))
+  (store v3 v4)
+  (let zero u64 (const 0))
+  (let eight u32 (const @eval.WordBytes))
+  (let w1 bool (call @eval.VM.writeU64 vm (add.wrap cont @eval.ContState) eight zero))
+  (if (not w1) (do (ret false)))
+  (let w2 bool (call @eval.VM.writeU64 vm (add.wrap cont @eval.ContOp) eight zero))
+  (if (not w2) (do (ret false)))
+  (store (addr vm .cur) k)
+  (let v5 i64 (load (addr vm .Vals [b])))
+  (let top0 u32 (convert.wrap v5))
+  (let top u32 (bit_and top0 @eval.Align16Mask))
+  (store (addr vm .StackTop) top)
+  (let saveTop u32 (add.wrap @eval.VMMainSaved (mul.wrap (sub.wrap k 1) @eval.VMFiberSaved)))
+  (store (addr vm .SaveTop) saveTop)
+  (let fn (ptr @ir.Func) (addr m .Funcs [fid]))
+  (let v6 u32 (load (addr fn .EntryBlock)))
+  (let v7 u32 (const 0))
+  (let v8 u32 (const 0))
+  (let v9 u32 (const 0))
+  (let v10 i64 (load (addr vm .Meta [c])))
+  (let frame @eval.Frame (make fid v6 v7 top v8 v9 saveTop v10))
+  (store (addr vm .Frames [0]) frame)
+  (let one usize (const 1))
+  (store (addr vm .FrameDepth) one)
+  (ret true))
+
+; VM.contYield gives the operation A with arguments B and C to the parent of the running
+; fiber. In the main program it gives 0.
+(func @eval.VM.contYield {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst]] :ret bool :effects [State]}
+  (let dst u32 (field ins .Dst))
+  (let cur u32 (load (addr vm .cur)))
+  (let zero i64 (const 0))
+  (if (eq cur 0) (do
+    (if (ne dst 0) (do
+      (store (addr vm .Vals [dst]) zero)))
+    (ret true)))
+  (let f (ptr @eval.Fiber) (addr vm .fibers [cur]))
+  (let cont u32 (load (addr f .cont)))
+  (let op i64 (load (addr vm .Vals [(field ins .A)])))
+  (let eight u32 (const @eval.WordBytes))
+  (let w1 bool (call @eval.VM.writeU64 vm (add.wrap cont @eval.ContState) eight @eval.ContSuspended))
+  (if (not w1) (do (ret false)))
+  (let opw u64 (convert.wrap op))
+  (let w2 bool (call @eval.VM.writeU64 vm (add.wrap cont @eval.ContOp) eight opw))
+  (if (not w2) (do (ret false)))
+  (let v0 i64 (load (addr vm .Vals [(field ins .B)])))
+  (let arg1 u64 (convert.wrap v0))
+  (let w3 bool (call @eval.VM.writeU64 vm (add.wrap cont @eval.ContArg1) eight arg1))
+  (if (not w3) (do (ret false)))
+  (let v1 i64 (load (addr vm .Vals [(field ins .C)])))
+  (let arg2 u64 (convert.wrap v1))
+  (let w4 bool (call @eval.VM.writeU64 vm (add.wrap cont @eval.ContArg2) eight arg2))
+  (if (not w4) (do (ret false)))
+  (let parked bool (call @eval.VM.park vm m dst))
+  (if (not parked) (do (ret false)))
+  (let v2 u32 (load (addr f .parent)))
+  (call @eval.VM.unpark vm v2 op)
+  (ret true))
+
+; VM.contResume continues the fiber of a suspended continuation A with the value B. Another
+; continuation gives 0.
+(func @eval.VM.contResume {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst]] :ret bool :effects [State]}
+  (let dst u32 (field ins .Dst))
+  (let b u32 (field ins .B))
+  (let v0 i64 (load (addr vm .Vals [(field ins .A)])))
+  (let cont u32 (convert.wrap v0))
+  (let eight u32 (const @eval.WordBytes))
+  (let state @eval.Word (call @eval.VM.readU64 vm (add.wrap cont @eval.ContState) eight))
+  (if (not (field state .OK)) (do (ret false)))
+  (let k u32 (call @eval.VM.fiberOf vm cont))
+  (let zero i64 (const 0))
+  (if (or (ne (field state .Val) @eval.ContSuspended) (eq k 0)) (do
+    (if (ne dst 0) (do
+      (store (addr vm .Vals [dst]) zero)))
+    (ret true)))
+  (let v i64 (if (ne b 0) (do
+    (let v1 i64 (load (addr vm .Vals [b])))
+    (yield v1)) (do (yield zero))))
+  (let w bool (call @eval.VM.writeU64 vm (add.wrap cont @eval.ContState) eight @eval.ContRunning))
+  (if (not w) (do (ret false)))
+  (let parked bool (call @eval.VM.park vm m dst))
+  (if (not parked) (do (ret false)))
+  (let f (ptr @eval.Fiber) (addr vm .fibers [k]))
+  (let v2 (ptr u32) (addr f .parent))
+  (let v3 u32 (load (addr vm .cur)))
+  (store v2 v3)
+  (call @eval.VM.unpark vm k v)
+  (ret true))
+
+; VM.contEnd is the return of the first function of a fiber: its continuation is done and
+; its parent continues with 0.
+(func @eval.VM.contEnd {:params [[vm (ptr @eval.VM)]] :ret bool :effects [State]}
+  (let v0 usize (const 18))
+  (let v1 u32 (load (addr vm .cur)))
+  (let f (ptr @eval.Fiber) (addr vm [v0] [v1]))
+  (let cont u32 (load (addr f .cont)))
+  (let eight u32 (const @eval.WordBytes))
+  (let w1 bool (call @eval.VM.writeU64 vm (add.wrap cont @eval.ContState) eight @eval.ContDone))
+  (let no bool (const false))
+  (let ok bool (if w1 (do
+    (let w2 bool (call @eval.VM.writeU64 vm (add.wrap cont @eval.ContOp) eight @eval.ContRunning))
+    (yield w2)) (do (yield no))))
+  (store (addr f .used) false)
+  (let zero i64 (const 0))
+  (let v2 u32 (load (addr f .parent)))
+  (call @eval.VM.unpark vm v2 zero)
+  (ret ok))
+
+; VM.save keeps value v on the stack of Saved.
+(func @eval.VM.save {:params [[vm (ptr @eval.VM)] [v u32]] :ret bool :effects [State]}
+  (let vw usize (convert.wrap v))
+  (if (ule @ir.MaxVals vw) (do (ret false)))
+  (let top u32 (load (addr vm .SaveTop)))
+  (let limit u32 (call @eval.VM.saveLimit vm))
+  (if (ule limit top) (do (ret false)))
+  (let v0 i64 (load (addr vm .Vals [v])))
+  (let v1 i64 (load (addr vm .Meta [v])))
+  (let sv @eval.SavedVal (make v v0 v1))
+  (store (addr vm .Saved [top]) sv)
+  (store (addr vm .SaveTop) (add.wrap top 1))
+  (ret true))
+
+; VM.saveActive keeps the values of function fid when it already runs in an outer frame.
+; ValueIDs are unique in the module, not in a frame, so a recursive call would overwrite them.
+(func @eval.VM.saveActive {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [fid u32]] :ret bool :effects [State]}
+  (let depth usize (load (addr vm .FrameDepth)))
+  (let zsize usize (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let active bool (loop [[i usize zsize]]
+    (if (or (ule depth i) (ule @eval.VMMaxFrames i)) (do (break no)))
+    (let fr (ptr @eval.Frame) (addr vm .Frames [i]))
+    (let v0 u32 (load (addr fr .FuncID)))
+    (if (eq v0 fid) (do (break yes)))
+    (next (add.wrap i 1))))
+  (if (not active) (do (ret true)))
+  (let fn (ptr @ir.Func) (addr m .Funcs [fid]))
+  (let paramStart u32 (load (addr fn .ParamStart)))
+  (let paramCount u32 (load (addr fn .ParamCount)))
+  (let blockStart u32 (load (addr fn .BlockStart)))
+  (let blockCount u32 (load (addr fn .BlockCount)))
+  (let z32 u32 (const 0))
+  (let params bool (loop [[k u32 z32]]
+    (if (ule paramCount k) (do (break yes)))
+    (let v1 u32 (load (addr m .ParamVals [(add.wrap paramStart k)])))
+    (let ok bool (call @eval.VM.save vm v1))
+    (if (not ok) (do (break no)))
+    (next (add.wrap k 1))))
+  (if (not params) (do (ret false)))
+  (let all bool (loop [[rel u32 z32]]
+    (if (ule blockCount rel) (do (break yes)))
+    (let blk (ptr @ir.Block) (addr m .Blocks [(add.wrap blockStart rel)]))
+    (let instStart u32 (load (addr blk .InstStart)))
+    (let instCount u32 (load (addr blk .InstCount)))
+    (let block bool (loop [[ii u32 z32]]
+      (if (ule instCount ii) (do (break yes)))
+      (let ins (ptr @ir.Inst) (addr m .Insts [(add.wrap instStart ii)]))
+      (let d u32 (load (addr ins .Dst)))
+      (if (eq d 0) (do (next (add.wrap ii 1))))
+      (let saved bool (call @eval.VM.save vm d))
+      (if (not saved) (do (break no)))
+      (next (add.wrap ii 1))))
+    (if (not block) (do (break no)))
+    (next (add.wrap rel 1))))
+  (ret all))
+
+; VM.restoreTo gives back the saved values down to mark.
+(func @eval.VM.restoreTo {:params [[vm (ptr @eval.VM)] [mark u32]] :effects [State]}
+  (let zsize usize (const 0))
+  (loop [[step usize zsize]]
+    (let top u32 (load (addr vm .SaveTop)))
+    (if (or (ule @eval.VMMaxSaved step) (ule top mark)) (do (break)))
+    (let down u32 (sub.wrap top 1))
+    (store (addr vm .SaveTop) down)
+    (let sv (ptr @eval.SavedVal) (addr vm .Saved [down]))
+    (let val u32 (load (addr sv .Val)))
+    (let v0 (ptr i64) (addr vm .Vals [val]))
+    (let v1 i64 (load (addr sv .I)))
+    (store v0 v1)
+    (let v2 (ptr i64) (addr vm .Meta [val]))
+    (let v3 i64 (load (addr sv .M)))
+    (store v2 v3)
+    (next (add.wrap step 1)))
+  (ret))

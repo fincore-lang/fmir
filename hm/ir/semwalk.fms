@@ -1,0 +1,750 @@
+; OperandKindsOf gives what A, B, C and Args mean for opcode op with sub-opcode aux.
+; It is the only table of this meaning: Fingerprint, the module diff and the strict SSA
+; check all read it, so they cannot disagree about which fields are semantic.
+(func @ir.OperandKindsOf {:params [[op u8] [aux u8]] :ret @ir.OperandKinds}
+  (let none @ir.OperandKinds (make @ir.OKRaw @ir.OKRaw @ir.OKRaw @ir.ArgsNone))
+  (let a @ir.OperandKinds (make @ir.OKVal @ir.OKRaw @ir.OKRaw @ir.ArgsNone))
+  (let ab @ir.OperandKinds (make @ir.OKVal @ir.OKVal @ir.OKRaw @ir.ArgsNone))
+  (let abc @ir.OperandKinds (make @ir.OKVal @ir.OKVal @ir.OKVal @ir.ArgsNone))
+  (if (eq op @ir.OpConstInt) (do (ret (make @ir.OKConst @ir.OKRaw @ir.OKRaw @ir.ArgsNone))))
+  (if (eq op @ir.OpConstFloat) (do (ret (make @ir.OKFloat @ir.OKRaw @ir.OKRaw @ir.ArgsNone))))
+  (if (eq op @ir.OpConstBytes) (do
+    (if (eq aux 1) (do (ret (make @ir.OKBlob @ir.OKRaw @ir.OKRaw @ir.ArgsNone))))
+    (ret (make @ir.OKStr @ir.OKRaw @ir.OKRaw @ir.ArgsNone))))
+  (let u1 bool (or (or (or (eq op @ir.OpUnary) (eq op @ir.OpCast)) (or (eq op @ir.OpCopy) (eq op @ir.OpFatData))) (or (or (eq op @ir.OpFatMeta) (eq op @ir.OpIsUnique)) (or (eq op @ir.OpLoad) (eq op @ir.OpAtomicLoad)))))
+  (let u2 bool (or (or (or (eq op @ir.OpFieldAddr) (eq op @ir.OpExtractField)) (or (eq op @ir.OpBorrow) (eq op @ir.OpBorrowMut))) (or (or (eq op @ir.OpEndBorrow) (eq op @ir.OpAssume)) (eq op @ir.OpSetJmp))))
+  (if (or u1 u2) (do (ret a)))
+  (let b1 bool (or (or (or (eq op @ir.OpBinary) (eq op @ir.OpCmp)) (or (eq op @ir.OpOverflow) (eq op @ir.OpStore))) (or (or (eq op @ir.OpIndexAddr) (eq op @ir.OpAtomicStore)) (eq op @ir.OpAtomicRMW))))
+  (if b1 (do (ret ab)))
+  (if (or (eq op @ir.OpSelect) (eq op @ir.OpCmpXchg)) (do (ret abc)))
+  (if (eq op @ir.OpInsertField) (do (ret (make @ir.OKVal @ir.OKRaw @ir.OKVal @ir.ArgsNone))))
+  (if (eq op @ir.OpFatMake) (do (ret (make @ir.OKVal @ir.OKVal @ir.OKOptVal @ir.ArgsNone))))
+  (if (eq op @ir.OpZeroInit) (do
+    (if (eq aux 1) (do (ret ab)))
+    (ret a)))
+  (if (eq op @ir.OpMemCopy) (do
+    (if (eq aux 0) (do (ret abc)))
+    (ret ab)))
+  (if (eq op @ir.OpAddrGlobal) (do (ret (make @ir.OKGlobal @ir.OKRaw @ir.OKRaw @ir.ArgsNone))))
+  (if (or (eq op @ir.OpAlloca) (eq op @ir.OpAllocLinear)) (do (ret (make @ir.OKAlloc @ir.OKOptVal @ir.OKRaw @ir.ArgsNone))))
+  (if (eq op @ir.OpRegionAlloc) (do (ret (make @ir.OKRegion @ir.OKOptVal @ir.OKAlloc @ir.ArgsNone))))
+  (if (eq op @ir.OpRegionExit) (do (ret (make @ir.OKRegion @ir.OKRaw @ir.OKRaw @ir.ArgsNone))))
+  (if (or (or (eq op @ir.OpDealloc) (eq op @ir.OpRetain)) (eq op @ir.OpRelease)) (do (ret (make @ir.OKVal @ir.OKAlloc @ir.OKRaw @ir.ArgsNone))))
+  (if (eq op @ir.OpBr) (do (ret (make @ir.OKBlock @ir.OKRaw @ir.OKRaw @ir.ArgsNone))))
+  (if (eq op @ir.OpCondBr) (do (ret (make @ir.OKVal @ir.OKBlock @ir.OKBlock @ir.ArgsNone))))
+  (if (eq op @ir.OpSwitch) (do (ret (make @ir.OKVal @ir.OKBlock @ir.OKArgPos @ir.ArgsSwitch))))
+  (if (eq op @ir.OpCall) (do (ret (make @ir.OKFunc @ir.OKArgPos @ir.OKRaw @ir.ArgsVals))))
+  (if (eq op @ir.OpCallIndirect) (do (ret (make @ir.OKVal @ir.OKArgPos @ir.OKRaw @ir.ArgsVals))))
+  (if (eq op @ir.OpDialectOp) (do (ret (make @ir.OKRaw @ir.OKArgPos @ir.OKRaw @ir.ArgsVals))))
+  (if (eq op @ir.OpSyscall) (do
+    (if (eq aux 0) (do (ret (make @ir.OKVal @ir.OKArgPos @ir.OKRaw @ir.ArgsVals))))
+    (ret none)))
+  (if (eq op @ir.OpReturn) (do
+    (if (eq aux 1) (do (ret a)))
+    (if (not (ult aux 2)) (do (ret (make @ir.OKArgPos @ir.OKRaw @ir.OKRaw @ir.ArgsRet))))
+    (ret none)))
+  (if (eq op @ir.OpContStart) (do
+    (if (eq aux 1) (do (ret abc)))
+    (if (eq aux 2) (do (ret (make @ir.OKVal @ir.OKVal @ir.OKOptVal @ir.ArgsNone))))
+    (ret (make @ir.OKFunc @ir.OKOptVal @ir.OKOptVal @ir.ArgsNone))))
+  (if (eq op @ir.OpContYield) (do
+    (if (eq aux 1) (do (ret abc)))
+    (if (eq aux 0) (do (ret (make @ir.OKOptVal @ir.OKRaw @ir.OKRaw @ir.ArgsNone))))
+    (ret none)))
+  (if (or (eq op @ir.OpContResume) (eq op @ir.OpLongJmp)) (do (ret (make @ir.OKVal @ir.OKOptVal @ir.OKRaw @ir.ArgsNone))))
+  (if (eq op @ir.OpAssert) (do (ret (make @ir.OKVal @ir.OKStr @ir.OKRaw @ir.ArgsNone))))
+  (if (eq op @ir.OpTrustBoundary) (do (ret (make @ir.OKStr @ir.OKRaw @ir.OKRaw @ir.ArgsNone))))
+  (if (eq op @ir.OpFuncAddr) (do (ret (make @ir.OKFunc @ir.OKRaw @ir.OKRaw @ir.ArgsNone))))
+  (ret none))
+
+; Module.InstArgs gives the Args slice of ins. InRange is false, and Count 0, when the
+; slice does not fit in the Args table of the module.
+(func @ir.Module.InstArgs {:params [[m (ptr @ir.Module)] [ins @ir.Inst]] :ret @ir.ArgSpan :effects [State]}
+  (let op u8 (field ins .Op))
+  (let aux u8 (field ins .Aux))
+  (let ok @ir.OperandKinds (call @ir.OperandKindsOf op aux))
+  (let ak u8 (field ok .Args))
+  (let zero u32 (const 0))
+  (let start u32 (if (eq ak @ir.ArgsVals) (do (yield (field ins .B))) (do
+    (let s1 u32 (if (eq ak @ir.ArgsRet) (do (yield (field ins .A))) (do
+      (let s2 u32 (if (eq ak @ir.ArgsSwitch) (do (yield (field ins .C))) (do (yield zero))))
+      (yield s2))))
+    (yield s1))))
+  (let c1 u32 (convert.wrap aux))
+  (let pairs u32 (mul.wrap c1 2))
+  (let cnt u32 (if (eq ak @ir.ArgsVals) (do (yield (field ins .C))) (do
+    (let n1 u32 (if (eq ak @ir.ArgsRet) (do (yield (field ins .B))) (do
+      (let n2 u32 (if (eq ak @ir.ArgsSwitch) (do (yield pairs)) (do (yield zero))))
+      (yield n2))))
+    (yield n1))))
+  (let ac u32 (load (addr m .ArgCount)))
+  (let c2 u64 (convert.wrap start))
+  (let end u64 (add.wrap c2 (convert.wrap cnt)))
+  (let acw u64 (convert.wrap ac))
+  (let bad bool (or (ult acw end) (ult @ir.MaxArgs (convert.wrap ac))))
+  (if bad (do (ret (make start 0 false))))
+  (ret (make start cnt true)))
+
+; semMix is stronger than HashMix64: a change in the top bit (the sign of a float) reaches
+; all later bits, so two such changes cannot cancel each other.
+(func @ir.semMix {:params [[h u64] [v u64]] :ret u64}
+  (let x0 u64 (mul.wrap (bit_xor h v) @ir.SemMulA))
+  (let x1 u64 (bit_xor x0 (shr x0 @ir.SemShiftA)))
+  (let x2 u64 (mul.wrap x1 @ir.SemMulB))
+  (let x3 u64 (bit_xor x2 (shr x2 @ir.SemShiftB)))
+  (ret (add.wrap x3 (shl h 1))))
+
+; semKey is the key of the number v as an operand of kind (OK*).
+(func @ir.semKey {:params [[kind u8] [v u64]] :ret u64}
+  (let seed u64 (bit_xor @ir.SemHashSeed (convert.wrap kind)))
+  (let k u64 (call @ir.semMix seed v))
+  (ret k))
+
+; semBytes is the key of the bytes b: their hash and their length.
+(func @ir.semBytes {:params [[b (slice u8)]] :ret u64 :effects [State]}
+  (let h u64 (call @ir.Fnv1a64 b))
+  (let n u64 (convert.wrap (field b 1)))
+  (let k u64 (call @ir.semMix h n))
+  (ret k))
+
+; semFloat maps every f64 to its own key: sign, exponent and the exact 53-bit
+; significand. +0.0 and -0.0 differ. All NaN values share one key. The constants are bit
+; patterns: 0.5, 1.0, 2.0 and 2^52.
+(func @ir.semFloat {:params [[x f64]] :ret u64}
+  (let kind u8 (const @ir.OKFloat))
+  (if (not (feq x x)) (do
+    (let nan u64 (call @ir.semKey kind @ir.SemFloatNaN))
+    (ret nan)))
+  (let bits u64 (reinterpret x))
+  (let sign u64 (shr bits @ir.F64SignShift))
+  (let absBits u64 (bit_and bits @ir.F64AbsMask))
+  (let y f64 (reinterpret absBits))
+  (let fzero f64 (const.bits 0))
+  (if (feq y fzero) (do
+    (let kz u64 (call @ir.semKey kind @ir.SemFloatZero))
+    (let z u64 (call @ir.semMix kz sign))
+    (ret z)))
+  (let halfBits u64 (const @ir.F64Half))
+  (let half f64 (reinterpret halfBits))
+  (let oneBits u64 (const @ir.F64One))
+  (let one f64 (reinterpret oneBits))
+  (let twoBits u64 (const @ir.F64Two))
+  (let two f64 (reinterpret twoBits))
+  (if (feq (fmul y half) y) (do
+    (let ki u64 (call @ir.semKey kind @ir.SemFloatInf))
+    (let inf u64 (call @ir.semMix ki sign))
+    (ret inf)))
+  (let e0 i64 (const 0))
+  (let s0 u32 (const 0))
+  (let down @ir.FloatNorm (loop [[s u32 s0] [v f64 y] [e i64 e0]]
+    (if (or (ule @ir.SemFloatSteps s) (flt v two)) (do
+      (let r @ir.FloatNorm (make v e))
+      (break r)))
+    (next (add.wrap s 1) (fmul v half) (add.wrap e 1))))
+  (let v1 f64 (field down .Value))
+  (let e1 i64 (field down .Exp))
+  (let up @ir.FloatNorm (loop [[t u32 s0] [w f64 v1] [f i64 e1]]
+    (if (or (ule @ir.SemFloatSteps t) (not (flt w one))) (do
+      (let r2 @ir.FloatNorm (make w f))
+      (break r2)))
+    (next (add.wrap t 1) (fmul w two) (sub.wrap f 1))))
+  (let kf u64 (call @ir.semKey kind @ir.SemFloatFinite))
+  (let h0 u64 (call @ir.semMix kf sign))
+  (let ex u64 (convert.wrap (field up .Exp)))
+  (let h1 u64 (call @ir.semMix h0 ex))
+  (let scaleBits u64 (const @ir.F64TwoPow52))
+  (let scale f64 (reinterpret scaleBits))
+  (let sig i64 (fconvert (fmul (field up .Value) scale)))
+  (let sigw u64 (convert.wrap sig))
+  (let h2 u64 (call @ir.semMix h1 sigw))
+  (ret h2))
+
+; semType is the structural key of type ty. Below depth levels a nested type is shown by
+; kind, width and sign, size and alignment. Every load, store and address step carries its
+; own TypeID or byte offset, so a deeper change that alters behaviour is visible there.
+(func @ir.semType {:params [[m (ptr @ir.Module)] [ty u32] [depth u32]] :ret u64 :effects [State]}
+  (let kt u8 (const @ir.OKType))
+  (let tc u32 (load (addr m .Types .TypeCount)))
+  (let tyw u64 (convert.wrap ty))
+  (if (or (eq ty @ir.TyInvalid) (or (ule tc ty) (ule @ir.MaxTypes (convert.wrap ty)))) (do
+    (let k0 u64 (call @ir.semKey kt tyw))
+    (ret k0)))
+  (let t @ir.Ty (load (addr m .Types .Types [(convert.wrap ty)])))
+  (let kind u8 (field t .Kind))
+  (let s1 u64 (convert.wrap kind))
+  (let kc u64 (bit_or (shl s1 8) (convert.wrap (field t .CallConv))))
+  (let h0 u64 (call @ir.semKey kt kc))
+  (let c3 u64 (convert.wrap (field t .CachedSz)))
+  (let s2 u64 (convert.wrap (field t .CachedAl)))
+  (let sa u64 (bit_or c3 (shl s2 32)))
+  (let h u64 (call @ir.semMix h0 sa))
+  (let c4 u64 (convert.wrap (field t .A)))
+  (let s3 u64 (convert.wrap (field t .B)))
+  (let ab u64 (bit_or c4 (shl s3 32)))
+  (let c5 u64 (convert.wrap (field t .B)))
+  (let s4 u64 (convert.wrap (field t .C)))
+  (let bc u64 (bit_or c5 (shl s4 32)))
+  (let cw u64 (convert.wrap (field t .C)))
+  (if (or (or (eq kind @ir.TKInt) (eq kind @ir.TKFloat)) (eq kind @ir.TKEnum)) (do
+    (let hs u64 (call @ir.semMix h ab))
+    (let hs2 u64 (call @ir.semMix hs cw))
+    (ret hs2)))
+  (if (and (eq kind @ir.TKFatPtr) (eq (field t .B) @ir.FatDyn)) (do
+    (let hd u64 (call @ir.semMix h ab))
+    (ret hd)))
+  (if (eq depth 0) (do (ret h)))
+  (let d1 u32 (sub.wrap depth 1))
+  (let elem u32 (field t .A))
+  (if (or (or (eq kind @ir.TKPtr) (eq kind @ir.TKFatPtr)) (eq kind @ir.TKArray)) (do
+    (let hp u64 (call @ir.semMix h bc))
+    (let ke u64 (call @ir.semType m elem d1))
+    (let hp2 u64 (call @ir.semMix hp ke))
+    (ret hp2)))
+  (if (eq kind @ir.TKClosure) (do
+    (let env u32 (field t .B))
+    (let ks u64 (call @ir.semType m elem d1))
+    (let hc u64 (call @ir.semMix h ks))
+    (let kv u64 (call @ir.semType m env d1))
+    (let hc2 u64 (call @ir.semMix hc kv))
+    (ret hc2)))
+  (let start u32 (const 0))
+  (if (eq kind @ir.TKStruct) (do
+    (let name u32 (field t .C))
+    (let sp (ptr @ir.StrPool) (addr m .Strings))
+    (let nb (slice u8) (call @ir.StrPool.Slice sp name))
+    (let kn u64 (call @ir.semBytes nb))
+    (let hn u64 (call @ir.semMix h kn))
+    (let nf u32 (field t .B))
+    (let x1 u64 (convert.wrap nf))
+    (let hn2 u64 (call @ir.semMix hn x1))
+    (let hf u64 (loop [[k u32 start] [acc u64 hn2]]
+      (let at u32 (add.wrap elem k))
+      (if (or (ule nf k) (ule @ir.MaxFields (convert.wrap at))) (do (break acc)))
+      (let fd @ir.FieldDef (load (addr m .Types .Fields [(convert.wrap at)])))
+      (let off u64 (convert.wrap (field fd .Offset)))
+      (let a1 u64 (call @ir.semMix acc off))
+      (let fty u32 (field fd .TypeID))
+      (let kf u64 (call @ir.semType m fty d1))
+      (let a2 u64 (call @ir.semMix a1 kf))
+      (next (add.wrap k 1) a2)))
+    (ret hf)))
+  (if (eq kind @ir.TKFuncSig) (do
+    (let np u32 (field t .B))
+    (let nr u32 (field t .D))
+    (let c6 u64 (convert.wrap np))
+    (let s5 u64 (convert.wrap nr))
+    (let bd u64 (bit_or c6 (shl s5 32)))
+    (let hg u64 (call @ir.semMix h bd))
+    (let rs u32 (field t .C))
+    (let hp3 u64 (loop [[k2 u32 start] [acc2 u64 hg]]
+      (let at2 u32 (add.wrap elem k2))
+      (if (or (ule np k2) (ule @ir.MaxSigTypes (convert.wrap at2))) (do (break acc2)))
+      (let pt u32 (load (addr m .Types .SigTypes [(convert.wrap at2)])))
+      (let kp u64 (call @ir.semType m pt d1))
+      (let a3 u64 (call @ir.semMix acc2 kp))
+      (next (add.wrap k2 1) a3)))
+    (let hr u64 (loop [[k3 u32 start] [acc3 u64 hp3]]
+      (let at3 u32 (add.wrap rs k3))
+      (if (or (ule nr k3) (ule @ir.MaxSigTypes (convert.wrap at3))) (do (break acc3)))
+      (let rt u32 (load (addr m .Types .SigTypes [(convert.wrap at3)])))
+      (let kr u64 (call @ir.semType m rt d1))
+      (let a4 u64 (call @ir.semMix acc3 kr))
+      (next (add.wrap k3 1) a4)))
+    (ret hr)))
+  (ret h))
+
+; SemTypes.of gives the key of type ty from the cache tc, and computes it on first use.
+(func @ir.SemTypes.of {:params [[tc (ptr @ir.SemTypes)] [m (ptr @ir.Module)] [ty u32]] :ret u64 :effects [State]}
+  (if (ule @ir.MaxTypes (convert.wrap ty)) (do
+    (let kt u8 (const @ir.OKType))
+    (let tyw u64 (convert.wrap ty))
+    (let k0 u64 (call @ir.semKey kt tyw))
+    (ret k0)))
+  (let i usize (convert.wrap ty))
+  (let have u64 (load (addr tc .Key [i])))
+  (if (ne have 0) (do (ret have)))
+  (let depth u32 (const @ir.SemTypeDepth))
+  (let k u64 (call @ir.semType m ty depth))
+  (store (addr tc .Key [i]) k)
+  (ret k))
+
+; instAllocID is the AllocID that ins names in A, B or C, or 0.
+(func @ir.instAllocID {:params [[ins @ir.Inst]] :ret u32}
+  (let op u8 (field ins .Op))
+  (let aux u8 (field ins .Aux))
+  (let ok @ir.OperandKinds (call @ir.OperandKindsOf op aux))
+  (if (eq (field ok .A) @ir.OKAlloc) (do (ret (field ins .A))))
+  (if (eq (field ok .B) @ir.OKAlloc) (do (ret (field ins .B))))
+  (if (eq (field ok .C) @ir.OKAlloc) (do (ret (field ins .C))))
+  (ret 0))
+
+; semFuncContext gives the bases of function fi: its blocks, its parameters, its first
+; instruction and its smallest AllocID.
+(func @ir.semFuncContext {:params [[m (ptr @ir.Module)] [fi u32]] :ret @ir.SemFuncCtx :effects [State]}
+  (let fn @ir.Func (load (addr m .Funcs [(convert.wrap fi)])))
+  (let bs u32 (field fn .BlockStart))
+  (let bn u32 (field fn .BlockCount))
+  (let cx0 @ir.SemFuncCtx (make fi bs bn (field fn .ParamStart) (field fn .ParamCount) 0 0))
+  (if (eq bn 0) (do (ret cx0)))
+  (let bc u32 (load (addr m .BlockCount)))
+  (let zero u32 (const 0))
+  (let base u32 (if (ult bs bc) (do
+    (let s u32 (load (addr m .Blocks [(convert.wrap bs)] .InstStart)))
+    (yield s)) (do (yield zero))))
+  (let ic u32 (load (addr m .InstCount)))
+  (let low u32 (loop [[rel u32 zero] [acc u32 zero]]
+    (let b u32 (add.wrap bs rel))
+    (if (or (ule bn rel) (ule bc b)) (do (break acc)))
+    (let blk @ir.Block (load (addr m .Blocks [(convert.wrap b)])))
+    (let n u32 (field blk .InstCount))
+    (let first u32 (field blk .InstStart))
+    (let acc2 u32 (loop [[ii u32 zero] [a u32 acc]]
+      (let at u32 (add.wrap first ii))
+      (if (or (ule n ii) (ule ic at)) (do (break a)))
+      (let ins @ir.Inst (load (addr m .Insts [(convert.wrap at)])))
+      (let id u32 (call @ir.instAllocID ins))
+      (let smaller bool (and (ne id 0) (or (eq a 0) (ult id a))))
+      (let a2 u32 (if smaller (do (yield id)) (do (yield a))))
+      (next (add.wrap ii 1) a2)))
+    (next (add.wrap rel 1) acc2)))
+  (let cx1 @ir.SemFuncCtx (with cx0 .InstBase base))
+  (let cx2 @ir.SemFuncCtx (with cx1 .AllocBase low))
+  (ret cx2))
+
+; isFuncParamVal says if v is a parameter of function fi.
+(func @ir.isFuncParamVal {:params [[m (ptr @ir.Module)] [fi u32] [v u32]] :ret bool :effects [State]}
+  (let fc u32 (load (addr m .FuncCount)))
+  (if (or (eq v 0) (ule fc fi)) (do (ret false)))
+  (let fn @ir.Func (load (addr m .Funcs [(convert.wrap fi)])))
+  (let ps u32 (field fn .ParamStart))
+  (let pn u32 (field fn .ParamCount))
+  (let pc u32 (load (addr m .ParamCount)))
+  (let zero u32 (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let found bool (loop [[k u32 zero]]
+    (if (ule pn k) (do (break no)))
+    (let at u32 (add.wrap ps k))
+    (if (ult at pc) (do
+      (let pv u32 (load (addr m .ParamVals [(convert.wrap at)])))
+      (if (eq pv v) (do (break yes)))
+      (yield)))
+    (next (add.wrap k 1))))
+  (ret found))
+
+; semValue names value v by its parameter index or by the position of its definition.
+; ValDefInst counts only while that instruction still defines v, so two different values
+; never get one key. Any other value keeps its raw ID.
+(func @ir.semValue {:params [[m (ptr @ir.Module)] [cx (ptr @ir.SemFuncCtx)] [v u32]] :ret u64 :effects [State]}
+  (let kv u8 (const @ir.OKVal))
+  (if (eq v 0) (do
+    (let k0 u64 (call @ir.semKey kv @ir.SemValNone))
+    (ret k0)))
+  (let vc u32 (load (addr m .ValCount)))
+  (if (and (ult v vc) (not (ule @ir.MaxVals (convert.wrap v)))) (do
+    (let d u32 (load (addr m .ValDefInst [(convert.wrap v)])))
+    (let ic u32 (load (addr m .InstCount)))
+    (if (and (ne d 0) (ule d ic)) (do
+      (let dst u32 (load (addr m .Insts [(convert.wrap (sub.wrap d 1))] .Dst)))
+      (if (eq dst v) (do
+        (let base u32 (load (addr cx .InstBase)))
+        (let c7 u64 (convert.wrap (sub.wrap d 1)))
+        (let pos u64 (sub.wrap c7 (convert.wrap base)))
+        (let kd u64 (call @ir.semKey kv @ir.SemValDef))
+        (let hd u64 (call @ir.semMix kd pos))
+        (ret hd)))
+      (yield)))
+    (let ps u32 (load (addr cx .ParamStart)))
+    (let pn u32 (load (addr cx .ParamCount)))
+    (let pc u32 (load (addr m .ParamCount)))
+    (let zero u32 (const 0))
+    (let none u32 (const @ir.NoIndex))
+    (let idx u32 (loop [[k u32 zero]]
+      (let at u32 (add.wrap ps k))
+      (if (or (ule pn k) (ule pc at)) (do (break none)))
+      (let pv u32 (load (addr m .ParamVals [(convert.wrap at)])))
+      (if (eq pv v) (do (break k)))
+      (next (add.wrap k 1))))
+    (if (ne idx @ir.NoIndex) (do
+      (let kp u64 (call @ir.semKey kv @ir.SemValParam))
+      (let x2 u64 (convert.wrap idx))
+      (let hp u64 (call @ir.semMix kp x2))
+      (ret hp)))
+    (yield)))
+  (let kr u64 (call @ir.semKey kv @ir.SemValRaw))
+  (let x3 u64 (convert.wrap v))
+  (let hr u64 (call @ir.semMix kr x3))
+  (ret hr))
+
+; semOperand is the key of operand v of kind (OK*) inside the function of cx.
+(func @ir.semOperand {:params [[m (ptr @ir.Module)] [cx (ptr @ir.SemFuncCtx)] [tc (ptr @ir.SemTypes)] [kind u8] [v u32]] :ret u64 :effects [State]}
+  (let vw u64 (convert.wrap v))
+  (if (or (eq kind @ir.OKVal) (eq kind @ir.OKOptVal)) (do
+    (let kv u64 (call @ir.semValue m cx v))
+    (ret kv)))
+  (let cc u32 (load (addr m .ConstCount)))
+  (if (and (eq kind @ir.OKConst) (ult v cc)) (do
+    (let cv i64 (load (addr m .consts [(convert.wrap v)])))
+    (let x4 u64 (convert.wrap cv))
+    (let kc u64 (call @ir.semKey kind x4))
+    (ret kc)))
+  (let fc u32 (load (addr m .FloatCount)))
+  (if (and (eq kind @ir.OKFloat) (ult v fc)) (do
+    (let fv f64 (load (addr m .FloatConsts [(convert.wrap v)])))
+    (let kf u64 (call @ir.semFloat fv))
+    (ret kf)))
+  (let sc u32 (load (addr m .Strings .StrCount)))
+  (let sp (ptr @ir.StrPool) (addr m .Strings))
+  (if (and (eq kind @ir.OKStr) (ult v sc)) (do
+    (let sb (slice u8) (call @ir.StrPool.Slice sp v))
+    (let ks0 u64 (call @ir.semBytes sb))
+    (let ks u64 (call @ir.semKey kind ks0))
+    (ret ks)))
+  (let bc u32 (load (addr m .BlobCount)))
+  (if (and (eq kind @ir.OKBlob) (ult v bc)) (do
+    (let v0 u32 (load (addr m .BlobOff [(convert.wrap v)])))
+    (let bo u64 (convert.wrap v0))
+    (let v1 u32 (load (addr m .BlobLen [(convert.wrap v)])))
+    (let bl u64 (convert.wrap v1))
+    (let x5 u64 (bit_or bo (shl bl 32)))
+    (let kb u64 (call @ir.semKey kind x5))
+    (ret kb)))
+  (let bs u32 (load (addr cx .BlockStart)))
+  (let bn u32 (load (addr cx .BlockCount)))
+  (if (and (eq kind @ir.OKBlock) (and (ule bs v) (ult v (add.wrap bs bn)))) (do
+    (let x6 u64 (convert.wrap (sub.wrap v bs)))
+    (let kbl u64 (call @ir.semKey kind x6))
+    (ret kbl)))
+  (if (eq kind @ir.OKType) (do
+    (let kt u64 (call @ir.SemTypes.of tc m v))
+    (ret kt)))
+  (let ab u32 (load (addr cx .AllocBase)))
+  (if (and (eq kind @ir.OKAlloc) (and (ne v 0) (ule ab v))) (do
+    (let c8 u64 (convert.wrap (sub.wrap v ab)))
+    (let x7 u64 (add.wrap c8 1))
+    (let ha u64 (call @ir.semKey kind x7))
+    (let ac u32 (load (addr m .AllocCount)))
+    (if (and (ult v ac) (not (ule @ir.MaxAllocs (convert.wrap v)))) (do
+      (let site @ir.AllocSite (load (addr m .Allocs [(convert.wrap v)])))
+      (let x8 u64 (convert.wrap (field site .ElemCount)))
+      (let ha2 u64 (call @ir.semMix ha x8))
+      (let sty u32 (field site .TypeID))
+      (let kst u64 (call @ir.SemTypes.of tc m sty))
+      (let ha3 u64 (call @ir.semMix ha2 kst))
+      (ret ha3)))
+    (ret ha)))
+  (let vc u32 (load (addr m .ValCount)))
+  (if (and (eq kind @ir.OKRegion) (and (ne v 0) (ult v vc))) (do
+    (let d u32 (load (addr m .ValDefInst [(convert.wrap v)])))
+    (let ic u32 (load (addr m .InstCount)))
+    (let tok bool (if (and (ne d 0) (ule d ic)) (do
+      (let def @ir.Inst (load (addr m .Insts [(convert.wrap (sub.wrap d 1))])))
+      (let isTok bool (and (eq (field def .Dst) v) (eq (field def .Op) @ir.OpRegionEnter)))
+      (yield isTok)) (do
+      (let notTok bool (const false))
+      (yield notTok))))
+    (let fi u32 (load (addr cx .Fi)))
+    (let param bool (call @ir.isFuncParamVal m fi v))
+    (if tok (do
+      (let kr1 u64 (call @ir.semValue m cx v))
+      (ret kr1)))
+    (if param (do
+      (let kr2 u64 (call @ir.semValue m cx v))
+      (ret kr2)))
+    (yield)))
+  (if (eq kind @ir.OKRaw) (do
+    (let kraw u64 (call @ir.semKey kind vw))
+    (ret kraw)))
+  (let fnc u32 (load (addr m .FuncCount)))
+  (if (and (eq kind @ir.OKFunc) (ult v fnc)) (do
+    (let nm u32 (load (addr m .Funcs [(convert.wrap v)] .NameStr)))
+    (let nb (slice u8) (call @ir.StrPool.Slice sp nm))
+    (let kn u64 (call @ir.semBytes nb))
+    (let kfn u64 (call @ir.semKey kind vw))
+    (let hf u64 (call @ir.semMix kfn kn))
+    (ret hf)))
+  (let zero u64 (const 0))
+  (let k0 u64 (call @ir.semKey kind zero))
+  (let x9 u64 (add.wrap vw 1))
+  (let h0 u64 (call @ir.semMix k0 x9))
+  (ret h0))
+
+; semInstFieldCount is the number of semantic fields of ins.
+(func @ir.semInstFieldCount {:params [[m (ptr @ir.Module)] [ins @ir.Inst]] :ret u32 :effects [State]}
+  (let span @ir.ArgSpan (call @ir.Module.InstArgs m ins))
+  (ret (add.wrap @ir.SemFirstArg (field span .Count))))
+
+; semInstField gives semantic field k of ins, k below semInstFieldCount. File, Line and
+; ProofFlags are not semantic and are not part of the walk.
+(func @ir.semInstField {:params [[m (ptr @ir.Module)] [cx (ptr @ir.SemFuncCtx)] [tc (ptr @ir.SemTypes)] [ins @ir.Inst] [k u32]] :ret @ir.SemField :effects [State]}
+  (let op u8 (field ins .Op))
+  (let aux u8 (field ins .Aux))
+  (if (eq k 0) (do
+    (let c9 u32 (convert.wrap op))
+    (let s6 u32 (convert.wrap aux))
+    (let v u32 (bit_or c9 (shl s6 8)))
+    (let ko u8 (const @ir.OKOpcode))
+    (let x10 u64 (convert.wrap v))
+    (let key u64 (call @ir.semKey ko x10))
+    (ret (make @ir.OKOpcode v key))))
+  (let dst u32 (field ins .Dst))
+  (if (eq k 1) (do
+    (let kd u8 (const @ir.OKDst))
+    (let zero u64 (const 0))
+    (let h0 u64 (call @ir.semKey kd zero))
+    (let sv u64 (call @ir.semValue m cx dst))
+    (let h1 u64 (call @ir.semMix h0 sv))
+    (let vc u32 (load (addr m .ValCount)))
+    (let h u64 (if (and (ne dst 0) (ult dst vc)) (do
+      (let vt u32 (load (addr m .ValType [(convert.wrap dst)])))
+      (let kt u64 (call @ir.SemTypes.of tc m vt))
+      (let h2 u64 (call @ir.semMix h1 kt))
+      (yield h2)) (do (yield h1))))
+    (ret (make @ir.OKDst dst h))))
+  (let ty u32 (field ins .TypeID))
+  (if (eq k 2) (do
+    (let kty u64 (call @ir.SemTypes.of tc m ty))
+    (ret (make @ir.OKType ty kty))))
+  (let ok @ir.OperandKinds (call @ir.OperandKindsOf op aux))
+  (let span @ir.ArgSpan (call @ir.Module.InstArgs m ins))
+  (if (ult k @ir.SemFirstArg) (do
+    (let kind u8 (if (eq k 4) (do (yield (field ok .B))) (do
+      (let kc u8 (if (eq k 5) (do (yield (field ok .C))) (do (yield (field ok .A)))))
+      (yield kc))))
+    (let val u32 (if (eq k 4) (do (yield (field ins .B))) (do
+      (let vc2 u32 (if (eq k 5) (do (yield (field ins .C))) (do (yield (field ins .A)))))
+      (yield vc2))))
+    (if (and (eq kind @ir.OKArgPos) (field span .InRange)) (do
+      (let zero2 u64 (const 0))
+      (let kap u64 (call @ir.semKey kind zero2))
+      (ret (make kind val kap))))
+    (let kop u64 (call @ir.semOperand m cx tc kind val))
+    (ret (make kind val kop))))
+  (let ai u32 (sub.wrap k @ir.SemFirstArg))
+  (if (ule (field span .Count) ai) (do
+    (let empty @ir.SemField (zero))
+    (ret empty)))
+  (let blockArg bool (and (eq (field ok .Args) @ir.ArgsSwitch) (eq (bit_and ai 1) 1)))
+  (let kblock u8 (const @ir.OKBlock))
+  (let kval u8 (const @ir.OKVal))
+  (let ak u8 (if blockArg (do (yield kblock)) (do (yield kval))))
+  (let av u32 (load (addr m .Args [(convert.wrap (add.wrap (field span .Start) ai))])))
+  (let kav u64 (call @ir.semOperand m cx tc ak av))
+  (ret (make ak av kav)))
+
+; semFuncHeader covers the parts of a function that are outside its instructions.
+(func @ir.semFuncHeader {:params [[m (ptr @ir.Module)] [cx (ptr @ir.SemFuncCtx)] [tc (ptr @ir.SemTypes)]] :ret u64 :effects [State]}
+  (let fi u32 (load (addr cx .Fi)))
+  (let fn @ir.Func (load (addr m .Funcs [(convert.wrap fi)])))
+  (let sp (ptr @ir.StrPool) (addr m .Strings))
+  (let nm u32 (field fn .NameStr))
+  (let nb (slice u8) (call @ir.StrPool.Slice sp nm))
+  (let kn u64 (call @ir.semBytes nb))
+  (let seed u64 (const @ir.SemHashSeed))
+  (let h0 u64 (call @ir.semMix seed kn))
+  (let bn u32 (field fn .BlockCount))
+  (let pn u32 (field fn .ParamCount))
+  (let c10 u64 (convert.wrap bn))
+  (let s7 u64 (convert.wrap pn))
+  (let x11 u64 (bit_or c10 (shl s7 32)))
+  (let h1 u64 (call @ir.semMix h0 x11))
+  (let rt u32 (field fn .RetTypeID))
+  (let krt u64 (call @ir.SemTypes.of tc m rt))
+  (let h2 u64 (call @ir.semMix h1 krt))
+  (let st u32 (field fn .SigTypeID))
+  (let kst u64 (call @ir.SemTypes.of tc m st))
+  (let h3 u64 (call @ir.semMix h2 kst))
+  (let one u64 (const 1))
+  (let zero u64 (const 0))
+  (let exp u64 (if (field fn .IsExport) (do (yield one)) (do (yield zero))))
+  (let c11 u64 (convert.wrap (field fn .CallConv)))
+  (let x12 u64 (bit_or c11 (shl exp 8)))
+  (let h4 u64 (call @ir.semMix h3 x12))
+  (if (eq bn 0) (do (ret h4)))
+  (let c12 u64 (convert.wrap (field fn .EntryBlock)))
+  (let entry u64 (sub.wrap c12 (convert.wrap (field fn .BlockStart))))
+  (let h5 u64 (call @ir.semMix h4 entry))
+  (let ps u32 (field fn .ParamStart))
+  (let pc u32 (load (addr m .ParamCount)))
+  (let k0 u32 (const 0))
+  (let hp u64 (loop [[k u32 k0] [acc u64 h5]]
+    (let at u32 (add.wrap ps k))
+    (if (or (ule pn k) (ule pc at)) (do (break acc)))
+    (let pt u32 (load (addr m .ParamTypes [(convert.wrap at)])))
+    (let kpt u64 (call @ir.SemTypes.of tc m pt))
+    (let a1 u64 (call @ir.semMix acc kpt))
+    (let pv u32 (load (addr m .ParamVals [(convert.wrap at)])))
+    (let kpv u64 (call @ir.semValue m cx pv))
+    (let a2 u64 (call @ir.semMix a1 kpv))
+    (next (add.wrap k 1) a2)))
+  (ret hp))
+
+; semGlobal is the key of global gi: name, type, flags, address space and initial bytes.
+(func @ir.semGlobal {:params [[m (ptr @ir.Module)] [tc (ptr @ir.SemTypes)] [gi u32]] :ret u64 :effects [State]}
+  (let g @ir.Global (load (addr m .Globals [(convert.wrap gi)])))
+  (let sp (ptr @ir.StrPool) (addr m .Strings))
+  (let nm u32 (field g .NameStr))
+  (let nb (slice u8) (call @ir.StrPool.Slice sp nm))
+  (let kn u64 (call @ir.semBytes nb))
+  (let seed u64 (const @ir.SemHashSeed))
+  (let h0 u64 (call @ir.semMix seed kn))
+  (let ty u32 (field g .TypeID))
+  (let kt u64 (call @ir.SemTypes.of tc m ty))
+  (let h1 u64 (call @ir.semMix h0 kt))
+  (let one u64 (const 1))
+  (let two u64 (const 2))
+  (let zero u64 (const 0))
+  (let fm u64 (if (field g .IsMut) (do (yield one)) (do (yield zero))))
+  (let fe u64 (if (field g .IsExport) (do (yield two)) (do (yield zero))))
+  (let fl u64 (bit_or fm fe))
+  (let c13 u64 (convert.wrap (field g .AddrSpace)))
+  (let x13 u64 (bit_or c13 (shl fl 32)))
+  (let h2 u64 (call @ir.semMix h1 x13))
+  (let init u32 (field g .InitConst))
+  (if (eq init 0) (do
+    (let h3 u64 (call @ir.semMix h2 zero))
+    (ret h3)))
+  (let sid u32 (sub.wrap init 1))
+  (let ib (slice u8) (call @ir.StrPool.Slice sp sid))
+  (let ki u64 (call @ir.semBytes ib))
+  (let h4 u64 (call @ir.semMix h2 ki))
+  (ret h4))
+
+; semReloc is the key of the static relocation ri. A function or string target counts by
+; its name or bytes, any other by its index.
+(func @ir.semReloc {:params [[m (ptr @ir.Module)] [ri u32]] :ret u64 :effects [State]}
+  (let r @ir.GlobalReloc (load (addr m .GlobalRelocs [(convert.wrap ri)])))
+  (let seed u64 (const @ir.SemHashSeed))
+  (let c14 u64 (convert.wrap (field r .GlobalID)))
+  (let s8 u64 (convert.wrap (field r .Offset)))
+  (let x14 u64 (bit_or c14 (shl s8 32)))
+  (let h0 u64 (call @ir.semMix seed x14))
+  (let x15 u64 (convert.wrap (field r .Addend)))
+  (let h1 u64 (call @ir.semMix h0 x15))
+  (let x16 u64 (convert.wrap (field r .Bytes)))
+  (let h2 u64 (call @ir.semMix h1 x16))
+  (let kind u8 (field r .Kind))
+  (let target u32 (field r .Target))
+  (let x17 u64 (convert.wrap kind))
+  (let h3 u64 (call @ir.semMix h2 x17))
+  (let sp (ptr @ir.StrPool) (addr m .Strings))
+  (let fc u32 (load (addr m .FuncCount)))
+  (if (and (eq kind @ir.GRelocFunc) (ult target fc)) (do
+    (let nm u32 (load (addr m .Funcs [(convert.wrap target)] .NameStr)))
+    (let nb (slice u8) (call @ir.StrPool.Slice sp nm))
+    (let kn u64 (call @ir.semBytes nb))
+    (let hf u64 (call @ir.semMix h3 kn))
+    (ret hf)))
+  (let sc u32 (load (addr m .Strings .StrCount)))
+  (if (and (eq kind @ir.GRelocStr) (ult target sc)) (do
+    (let sb (slice u8) (call @ir.StrPool.Slice sp target))
+    (let ks u64 (call @ir.semBytes sb))
+    (let hs u64 (call @ir.semMix h3 ks))
+    (ret hs)))
+  (let c15 u64 (convert.wrap target))
+  (let x18 u64 (add.wrap c15 1))
+  (let h4 u64 (call @ir.semMix h3 x18))
+  (ret h4))
+
+; semBlock mixes into h the key of block number rel of the function of cx and of all
+; its instructions.
+(func @ir.semBlock {:params [[m (ptr @ir.Module)] [cx (ptr @ir.SemFuncCtx)] [tc (ptr @ir.SemTypes)] [h u64] [rel u32]] :ret u64 :effects [State]}
+  (let bs u32 (load (addr cx .BlockStart)))
+  (let fi u32 (load (addr cx .Fi)))
+  (let blk @ir.Block (load (addr m .Blocks [(convert.wrap (add.wrap bs rel))])))
+  (let n u32 (field blk .InstCount))
+  (let first u32 (field blk .InstStart))
+  (let c16 u64 (convert.wrap (field blk .FuncID)))
+  (let fd u64 (sub.wrap c16 (convert.wrap fi)))
+  (let c17 u64 (convert.wrap n))
+  (let x19 u64 (bit_or c17 (shl fd 32)))
+  (let h0 u64 (call @ir.semMix h x19))
+  (let ic u32 (load (addr m .InstCount)))
+  (let zero u32 (const 0))
+  (let hb u64 (loop [[ii u32 zero] [acc u64 h0]]
+    (let at u32 (add.wrap first ii))
+    (if (or (ule n ii) (ule ic at)) (do (break acc)))
+    (let ins @ir.Inst (load (addr m .Insts [(convert.wrap at)])))
+    (let nf u32 (call @ir.semInstFieldCount m ins))
+    (let hi u64 (loop [[k u32 zero] [a u64 acc]]
+      (if (ule nf k) (do (break a)))
+      (let f @ir.SemField (call @ir.semInstField m cx tc ins k))
+      (let x20 u64 (field f .Key))
+      (let a2 u64 (call @ir.semMix a x20))
+      (next (add.wrap k 1) a2)))
+    (next (add.wrap ii 1) hi)))
+  (ret hb))
+
+; Module.Fingerprint is a 64-bit hash of the meaning of the module: globals, functions,
+; blocks and every semantic field of every instruction. In streaming mode it covers the
+; active function and the names of its callees: the module tables do not change while one
+; function is compiled, and hashing them for each function would cost quadratic time.
+(func @ir.Module.Fingerprint {:params [[m (ptr @ir.Module)]] :ret u64 :effects [Alloc State]}
+  (let tc (ptr @ir.SemTypes) (new))
+  (let seed u64 (const @ir.SemHashSeed))
+  (let fc u32 (load (addr m .FuncCount)))
+  (let gc u32 (load (addr m .GlobalCount)))
+  (let c18 u64 (convert.wrap fc))
+  (let s9 u64 (convert.wrap gc))
+  (let x21 u64 (bit_or c18 (shl s9 32)))
+  (let h0 u64 (call @ir.semMix seed x21))
+  (let bc u32 (load (addr m .BlockCount)))
+  (let rc u32 (load (addr m .GlobalRelocCount)))
+  (let c19 u64 (convert.wrap bc))
+  (let s10 u64 (convert.wrap rc))
+  (let x22 u64 (bit_or c19 (shl s10 32)))
+  (let h1 u64 (call @ir.semMix h0 x22))
+  (let v0 i32 (load (addr m .EntryFunc)))
+  (let ef u32 (convert.wrap v0))
+  (let v1 i32 (load (addr m .InitFunc)))
+  (let inf u32 (convert.wrap v1))
+  (let c20 u64 (convert.wrap ef))
+  (let s11 u64 (convert.wrap inf))
+  (let x23 u64 (bit_or c20 (shl s11 32)))
+  (let h2 u64 (call @ir.semMix h1 x23))
+  (let ps u32 (load (addr m .Types .Layout .PtrSize)))
+  (let sw u32 (load (addr m .Types .Layout .SliceWords)))
+  (let c21 u64 (convert.wrap ps))
+  (let s12 u64 (convert.wrap sw))
+  (let x24 u64 (bit_or c21 (shl s12 32)))
+  (let h3 u64 (call @ir.semMix h2 x24))
+  (let sf i32 (load (addr m .StreamFunc)))
+  (let streaming bool (not (slt sf 0)))
+  (let zero u32 (const 0))
+  (let hg u64 (if streaming (do (yield h3)) (do
+    (let hgl u64 (loop [[gi u32 zero] [acc u64 h3]]
+      (if (ule gc gi) (do (break acc)))
+      (let kg u64 (call @ir.semGlobal m tc gi))
+      (let a u64 (call @ir.semMix acc kg))
+      (next (add.wrap gi 1) a)))
+    (let hrl u64 (loop [[ri u32 zero] [acc2 u64 hgl]]
+      (if (ule rc ri) (do (break acc2)))
+      (let kr u64 (call @ir.semReloc m ri))
+      (let a2 u64 (call @ir.semMix acc2 kr))
+      (next (add.wrap ri 1) a2)))
+    (yield hrl))))
+  (let cx (ptr @ir.SemFuncCtx) (new))
+  (let total @ir.FingerprintAcc (loop [[fi u32 zero] [h u64 hg] [covered u32 zero]]
+    (if (ule fc fi) (do
+      (let done @ir.FingerprintAcc (make h covered))
+      (break done)))
+    (let fbn u32 (load (addr m .Funcs [(convert.wrap fi)] .BlockCount)))
+    (if (and streaming (eq fbn 0)) (do (next (add.wrap fi 1) h covered)))
+    (let ctx @ir.SemFuncCtx (call @ir.semFuncContext m fi))
+    (store cx ctx)
+    (let kh u64 (call @ir.semFuncHeader m cx tc))
+    (let hh u64 (call @ir.semMix h kh))
+    (let bs u32 (field ctx .BlockStart))
+    (let bn u32 (field ctx .BlockCount))
+    (let fa @ir.FingerprintAcc (loop [[rel u32 zero] [hb u64 hh] [cv u32 covered]]
+      (let b u32 (add.wrap bs rel))
+      (if (or (ule bn rel) (ule bc b)) (do
+        (let r @ir.FingerprintAcc (make hb cv))
+        (break r)))
+      (let hb2 u64 (call @ir.semBlock m cx tc hb rel))
+      (next (add.wrap rel 1) hb2 (add.wrap cv 1))))
+    (next (add.wrap fi 1) (field fa .Hash) (field fa .Covered))))
+  (let x25 u64 (field total .Hash))
+  (let x26 u64 (convert.wrap (field total .Covered)))
+  (let fin u64 (call @ir.semMix x25 x26))
+  (ret fin))

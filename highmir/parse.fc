@@ -1213,8 +1213,9 @@ func (p *Parser) function(g *Graph, t const []byte) bool {
 	return p.want(t, '{', "expected { before the function body") && p.region(g, t, g.Body(f), MaxDepth*2)
 }
 
-// Parse reads canonical text into `g`. Call Validate next.
+// Parse reads canonical text (v1 or v2 S-expression) into `g`. Call Validate next.
 func Parse(text const []byte, g *Graph, p *Parser) bool {
+	if isSexprText(text) { return ParseSexpr(text, g, p) }
 	g.Reset()
 	p.OK = true
 	p.errLen = 0

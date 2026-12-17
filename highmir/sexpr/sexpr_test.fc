@@ -1,0 +1,128 @@
+package sexpr_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/floats"
+	"github.com/fincore-lang/fmir/highmir/objects"
+	"github.com/fincore-lang/fmir/highmir/samples"
+	"github.com/fincore-lang/fmir/highmir/statics"
+	"github.com/fincore-lang/fmir/highmir/tasks"
+	"github.com/fincore-lang/fmir/highmir/wholes"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+var g highmir.Graph
+var g2 highmir.Graph
+var chk highmir.Check
+var pa highmir.Parser
+var pr highmir.Printer
+var cmp highmir.Comparer
+var sxBuf1 [65536]byte
+var sxBuf2 [65536]byte
+
+const sxDatalogSample = "func @reach(%0: rel(2)) -> rel(2) {\n" +
+	"  %1: rel(2) = datalog (%0) derive (2) out 0 {\n" +
+	"    d0(v0, v1) :- i0(v0, v1)\n" +
+	"    d0(v0, v1) :- d0(v0, v2), i0(v2, v1)\n" +
+	"  }\n" +
+	"  ret %1\n" +
+	"}\n"
+
+const sxMetaSample = "// comment on const\n" +
+	"const @N: u32 = 2 + 2\n" +
+	"// comment on type\n" +
+	"type @pair = struct(lo: u32, hi: array(@N, u8))\n" +
+	"type @tab = struct(f: fn(u32) -> u32, p: ptr(@pair))\n" +
+	"var @g: @pair\n" +
+	"const @c: @tab = (&@id, @g)\n" +
+	"func @id(%x: u32) -> u32 {\n" +
+	"  // comment on node\n" +
+	"  %y: u32 = add.wrap %x, @N\n" +
+	"  ret %y\n" +
+	"}\n"
+
+func checkSexprRoundTrip(t *testing.T, name string, text string) {
+	if !highmir.Parse(const []byte(text), &g, &pa) {
+		t.Error(name)
+		return
+	}
+	if !highmir.Validate(&g, &chk) {
+		t.Error(name)
+		return
+	}
+	// 1. Canonical (View=false): PrintSexpr -> Parse -> Validate -> Equal -> Idempotence
+	pr.View = false
+	n1, ok1 := highmir.PrintSexpr(&g, &pr, sxBuf1[:])
+	if !ok1 { t.Error("PrintSexpr(View=false) overflow"); return }
+	if !highmir.Parse(sxBuf1[:n1], &g2, &pa) {
+		t.Error(string(pa.Message()))
+		return
+	}
+	if !highmir.Validate(&g2, &chk) {
+		t.Error(string(chk.Message(0)))
+		return
+	}
+	if !highmir.Equal(&g, &g2, &cmp) {
+		t.Error("Equal(g, canon) failed")
+		return
+	}
+	n2, ok2 := highmir.PrintSexpr(&g2, &pr, sxBuf2[:])
+	if !ok2 || !ir.BytesEq(sxBuf1[:n1], sxBuf2[:n2]) {
+		t.Error("PrintSexpr(View=false) not idempotent")
+		return
+	}
+	// 2. View (View=true): PrintSexpr -> Parse -> Validate -> Equal -> Idempotence
+	pr.View = true
+	v1, okV1 := highmir.PrintSexpr(&g, &pr, sxBuf1[:])
+	if !okV1 { pr.View = false; t.Error("PrintSexpr(View=true) overflow"); return }
+	if !highmir.Parse(sxBuf1[:v1], &g2, &pa) {
+		pr.View = false
+		t.Error(string(pa.Message()))
+		return
+	}
+	if !highmir.Validate(&g2, &chk) {
+		pr.View = false
+		t.Error(string(chk.Message(0)))
+		return
+	}
+	if !highmir.Equal(&g, &g2, &cmp) {
+		pr.View = false
+		t.Error("Equal(g, view) failed")
+		return
+	}
+	v2, okV2 := highmir.PrintSexpr(&g2, &pr, sxBuf2[:])
+	pr.View = false
+	if !okV2 || !ir.BytesEq(sxBuf1[:v1], sxBuf2[:v2]) {
+		t.Error("PrintSexpr(View=true) not idempotent")
+		return
+	}
+}
+
+func TestSexprRoundTripAllCorpora(t *testing.T) {
+	for i := u32(0); i < samples.Count; i++ {
+		s := samples.Get(i)
+		checkSexprRoundTrip(t, s.Name, s.Text)
+	}
+	for i := u32(0); i < floats.Count; i++ {
+		s := floats.Get(i)
+		checkSexprRoundTrip(t, s.Name, s.Text)
+	}
+	for i := u32(0); i < objects.Count; i++ {
+		s := objects.Get(i)
+		checkSexprRoundTrip(t, s.Name, s.Text)
+	}
+	for i := u32(0); i < statics.Count; i++ {
+		s := statics.Get(i)
+		checkSexprRoundTrip(t, s.Name, s.Text)
+	}
+	for i := u32(0); i < wholes.Count; i++ {
+		s := wholes.Get(i)
+		checkSexprRoundTrip(t, s.Name, s.Text)
+	}
+	for i := u32(0); i < tasks.Count; i++ {
+		checkSexprRoundTrip(t, "task", tasks.Text(i))
+	}
+	checkSexprRoundTrip(t, "datalog", sxDatalogSample)
+	checkSexprRoundTrip(t, "meta_and_const_table", sxMetaSample)
+}

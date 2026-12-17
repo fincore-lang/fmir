@@ -1,4 +1,0 @@
-// Tests of package eval.
-func @test.eval.Placeholder() -> u8 {
-  ret 0
-}

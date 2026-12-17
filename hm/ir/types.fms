@@ -1,0 +1,589 @@
+; Package ir: the Low-MIR data model. A module is a set of flat tables without pointers:
+; strings, types, globals, functions, blocks, instructions, values, constants and proofs.
+; This file has every type and named constant of the package. The functions follow in
+; the other files of this directory.
+;
+; Limits of the string pool.
+(const @ir.MaxStrs usize 16384)
+(const @ir.MaxStrBytes usize 2097152)
+(const @ir.StrHashSize usize 32768)
+(const @ir.StrHashMask usize 32767)
+(const @ir.MaxFiles usize 256)
+(const @ir.MaxDiags usize 256)
+(const @ir.MaxDiagBytes usize 32768)
+; The FNV-1a hash: offset basis and prime, 32 and 64 bits.
+(const @ir.Fnv32Basis u32 2166136261)
+(const @ir.Fnv32Prime u32 16777619)
+(const @ir.Fnv64Basis u64 14695981039346656037)
+(const @ir.Fnv64Prime u64 1099511628211)
+; Limits of the type table.
+(const @ir.MaxTypes usize 32768)
+(const @ir.TypeHashSize usize 65536)
+(const @ir.TypeHashMask usize 65535)
+(const @ir.MaxFields usize 32768)
+; The parameters and results of all signatures together.
+(const @ir.MaxSigTypes usize 65536)
+; Primitive TypeIDs. Reset writes them, so they are fixed.
+(const @ir.TyInvalid u32 0)
+(const @ir.TyVoid u32 1)
+(const @ir.TyNever u32 2)
+(const @ir.TyBool u32 3)
+(const @ir.TyI8 u32 4)
+(const @ir.TyI16 u32 5)
+(const @ir.TyI32 u32 6)
+(const @ir.TyI64 u32 7)
+(const @ir.TyU8 u32 8)
+(const @ir.TyU16 u32 9)
+(const @ir.TyU32 u32 10)
+(const @ir.TyU64 u32 11)
+(const @ir.TyF32 u32 12)
+(const @ir.TyF64 u32 13)
+; An opaque pointer to void in the generic address space.
+(const @ir.TyRawPtr u32 14)
+; The string: a fat pointer {ptr, len} to u8.
+(const @ir.TyStr u32 15)
+; The first TypeID that is not primitive.
+(const @ir.TyFirstUser u32 16)
+; Type kinds (Ty.Kind) and the meaning of A, B, C and D for each.
+(const @ir.TKVoid u8 1)
+(const @ir.TKNever u8 2)
+(const @ir.TKBool u8 3)
+; A = bits (8, 16, 32, 64), B = 1 when signed.
+(const @ir.TKInt u8 4)
+; A = bits (32, 64).
+(const @ir.TKFloat u8 5)
+; A = element type, B = address space, C = 1 when mutable.
+(const @ir.TKPtr u8 6)
+; A = element type or trait, B = fat kind (FatSlice, FatStr, FatDyn).
+(const @ir.TKFatPtr u8 7)
+; A = first field, B = field count, C = StrID of the name.
+(const @ir.TKStruct u8 8)
+; A = element type, B = length.
+(const @ir.TKArray u8 9)
+; A = tag type, B = first variant, C = variant count.
+(const @ir.TKEnum u8 10)
+; A = first parameter, B = parameter count, C = first result, D = result count (in SigTypes).
+(const @ir.TKFuncSig u8 11)
+; A = signature type, B = environment type.
+(const @ir.TKClosure u8 12)
+; Fat pointer kinds.
+(const @ir.FatSlice u32 1)
+(const @ir.FatStr u32 2)
+(const @ir.FatDyn u32 3)
+; Address spaces.
+(const @ir.AddrGeneric u32 0)
+(const @ir.AddrStack u32 1)
+(const @ir.AddrRegion u32 2)
+(const @ir.AddrLinear u32 3)
+(const @ir.AddrRC u32 4)
+(const @ir.AddrConst u32 5)
+(const @ir.AddrShared u32 6)
+; Multipliers of the type hash key, and the shift of its last mix.
+(const @ir.TyHashK u64 2654435761)
+(const @ir.TyHashA u64 2246822519)
+(const @ir.TyHashB u64 3266489917)
+(const @ir.TyHashC u64 668265263)
+(const @ir.TyHashShift u64 29)
+; The x64 layout: pointer size, stack alignment and words of a slice.
+(const @ir.X64PtrSize u32 8)
+(const @ir.X64StackAlign u32 16)
+(const @ir.X64SliceWords u32 3)
+; The fewest words of a slice: data and length.
+(const @ir.MinSliceWords u32 2)
+; Limits of a module.
+(const @ir.MaxFuncs usize 4096)
+(const @ir.MaxBlocks usize 131072)
+(const @ir.MaxInsts usize 1048576)
+(const @ir.MaxVals usize 1048576)
+(const @ir.MaxArgs usize 524288)
+(const @ir.MaxConsts usize 131072)
+; The words of the bit set of private constant slots: MaxConsts / 64.
+(const @ir.ConstPrivateWords usize 2048)
+(const @ir.ConstHashSize usize 262144)
+(const @ir.ConstHashMask usize 262143)
+(const @ir.MaxFloatConsts usize 4096)
+(const @ir.MaxGlobals usize 2048)
+(const @ir.MaxAllocs usize 1024)
+(const @ir.MaxParams usize 16384)
+(const @ir.MaxBlobs usize 256)
+(const @ir.MaxGlobalRelocs usize 32768)
+; The largest constant count for which clearConstHash removes entries one by one.
+(const @ir.ConstHashSparseLimit u32 4096)
+; The bits of one word of the private bit set, and the mask of a bit position.
+(const @ir.WordBits u32 64)
+(const @ir.WordBitMask u32 63)
+; The constant hash: shift and multiplier (the finalizer of MurmurHash3).
+(const @ir.ConstHashShift u64 33)
+(const @ir.ConstHashMul u64 18397679294719823053)
+; AllocSite flags.
+(const @ir.AFEscapesRet u16 1)
+(const @ir.AFEscapesGlob u16 2)
+(const @ir.AFEscapesParam u16 4)
+(const @ir.AFEscapesFiber u16 8)
+(const @ir.AFNonLIFO u16 16)
+(const @ir.AFUniqueLinear u16 32)
+(const @ir.AFCyclic u16 64)
+(const @ir.AFStackPromo u16 128)
+; Kinds of a static relocation inside a global.
+; The address of Globals[Target] + Addend.
+(const @ir.GRelocGlobal u8 1)
+; The address of Funcs[Target] + Addend.
+(const @ir.GRelocFunc u8 2)
+; The address of Strings[Target] + Addend.
+(const @ir.GRelocStr u8 3)
+; Opcodes (Inst.Op). Group 1: constants and aggregates.
+(const @ir.OpNop u8 0)
+; Dst = Consts[A].
+(const @ir.OpConstInt u8 1)
+; Dst = FloatConsts[A].
+(const @ir.OpConstFloat u8 2)
+; Dst = static bytes (A = StrID, or blob A when Aux = 1).
+(const @ir.OpConstBytes u8 3)
+(const @ir.OpCopy u8 4)
+; Zero B bytes at Ptr(A).
+(const @ir.OpZeroInit u8 5)
+; Dst = field B of Val(A).
+(const @ir.OpExtractField u8 6)
+; Dst = Val(A) with field B = Val(C).
+(const @ir.OpInsertField u8 7)
+; Dst = fat pointer (data A, meta B, cap C).
+(const @ir.OpFatMake u8 8)
+(const @ir.OpFatData u8 9)
+; Aux: 0 = length, 1 = capacity.
+(const @ir.OpFatMeta u8 10)
+; Group 2: arithmetic, logic, overflow, compare, cast and select.
+(const @ir.OpUnary u8 11)
+(const @ir.OpBinary u8 12)
+; Dst = Val(A) op Val(B); Dst + 1 = the overflow bool.
+(const @ir.OpOverflow u8 13)
+(const @ir.OpCmp u8 14)
+(const @ir.OpCast u8 15)
+; Dst = Val(A) ? Val(B) : Val(C).
+(const @ir.OpSelect u8 16)
+; Group 3: memory addressing.
+; Dst = *(Ptr(A) + B).
+(const @ir.OpLoad u8 17)
+; *(Ptr(A) + C) = Val(B).
+(const @ir.OpStore u8 18)
+; Dst = Ptr(A) + B bytes.
+(const @ir.OpFieldAddr u8 19)
+; Dst = &Base(A)[Idx(B)], C = element stride.
+(const @ir.OpIndexAddr u8 20)
+; Dst = &Globals[A].
+(const @ir.OpAddrGlobal u8 21)
+; Group 4: memory without a collector, and ownership.
+; Dst = stack slot (AllocID A, count B).
+(const @ir.OpAlloca u8 22)
+(const @ir.OpRegionEnter u8 23)
+; Dst = bump allocation in region A, size B, AllocID C.
+(const @ir.OpRegionAlloc u8 24)
+(const @ir.OpRegionExit u8 25)
+(const @ir.OpAllocLinear u8 26)
+(const @ir.OpDealloc u8 27)
+(const @ir.OpRetain u8 28)
+(const @ir.OpRelease u8 29)
+(const @ir.OpIsUnique u8 30)
+(const @ir.OpBorrow u8 31)
+(const @ir.OpBorrowMut u8 32)
+(const @ir.OpEndBorrow u8 33)
+; Group 5: control flow and calls. The terminators are Br, CondBr, Switch, Return and
+; Unreachable.
+; Go to block A.
+(const @ir.OpBr u8 34)
+; If Val(A) != 0 go to block B, else to block C.
+(const @ir.OpCondBr u8 35)
+; Switch on Val(A), default block B, cases in Args[C .. C + Aux * 2).
+(const @ir.OpSwitch u8 36)
+; Dst = call Funcs[A](Args[B .. B + C)), Aux = result count.
+(const @ir.OpCall u8 37)
+(const @ir.OpCallIndirect u8 38)
+; Return Args[A .. A + B), or Val(A) when Aux = 1, or nothing when Aux = 0.
+(const @ir.OpReturn u8 39)
+(const @ir.OpUnreachable u8 40)
+; Group 6: atomics, continuations and the kernel interface.
+(const @ir.OpAtomicLoad u8 41)
+(const @ir.OpAtomicStore u8 42)
+(const @ir.OpAtomicRMW u8 43)
+(const @ir.OpCmpXchg u8 44)
+(const @ir.OpFence u8 45)
+(const @ir.OpContStart u8 46)
+(const @ir.OpContYield u8 47)
+(const @ir.OpContResume u8 48)
+(const @ir.OpSyscall u8 49)
+; Group 7: proofs, debug information and dialects.
+(const @ir.OpAssume u8 50)
+(const @ir.OpAssert u8 51)
+(const @ir.OpTrustBoundary u8 52)
+(const @ir.OpLoc u8 53)
+(const @ir.OpDialectOp u8 54)
+; Copy bytes: to Ptr(A), from Ptr(B), length Val(C) (Aux = 0) or the number C (Aux = 1).
+(const @ir.OpMemCopy u8 55)
+(const @ir.OpFuncAddr u8 56)
+(const @ir.OpClosureEnv u8 57)
+(const @ir.OpSetJmp u8 58)
+(const @ir.OpLongJmp u8 59)
+; The number of opcodes.
+(const @ir.OpCount u8 60)
+; Unary sub-operations (Aux of OpUnary).
+(const @ir.UnNeg u8 1)
+(const @ir.UnFNeg u8 2)
+(const @ir.UnNot u8 3)
+(const @ir.UnBitNot u8 4)
+(const @ir.UnPopCnt u8 5)
+(const @ir.UnClz u8 6)
+(const @ir.UnCtz u8 7)
+; Binary sub-operations (Aux of OpBinary).
+(const @ir.BinAdd u8 1)
+(const @ir.BinSub u8 2)
+(const @ir.BinMul u8 3)
+(const @ir.BinSDiv u8 4)
+(const @ir.BinUDiv u8 5)
+(const @ir.BinSRem u8 6)
+(const @ir.BinURem u8 7)
+(const @ir.BinFAdd u8 8)
+(const @ir.BinFSub u8 9)
+(const @ir.BinFMul u8 10)
+(const @ir.BinFDiv u8 11)
+(const @ir.BinAnd u8 12)
+(const @ir.BinOr u8 13)
+(const @ir.BinXor u8 14)
+(const @ir.BinShl u8 15)
+(const @ir.BinLShr u8 16)
+(const @ir.BinAShr u8 17)
+(const @ir.BinFMin u8 18)
+(const @ir.BinFMax u8 19)
+; Overflow sub-operations (Aux of OpOverflow).
+(const @ir.OvSAdd u8 1)
+(const @ir.OvSSub u8 2)
+(const @ir.OvSMul u8 3)
+(const @ir.OvUAdd u8 4)
+(const @ir.OvUSub u8 5)
+(const @ir.OvUMul u8 6)
+; Compare sub-operations (Aux of OpCmp).
+(const @ir.CmpEq u8 1)
+(const @ir.CmpNe u8 2)
+(const @ir.CmpSLt u8 3)
+(const @ir.CmpSLe u8 4)
+(const @ir.CmpSGt u8 5)
+(const @ir.CmpSGe u8 6)
+(const @ir.CmpULt u8 7)
+(const @ir.CmpULe u8 8)
+(const @ir.CmpUGt u8 9)
+(const @ir.CmpUGe u8 10)
+(const @ir.CmpFEq u8 11)
+(const @ir.CmpFNe u8 12)
+(const @ir.CmpFLt u8 13)
+(const @ir.CmpFLe u8 14)
+(const @ir.CmpFGt u8 15)
+(const @ir.CmpFGe u8 16)
+; Cast sub-operations (Aux of OpCast).
+(const @ir.CastTrunc u8 1)
+(const @ir.CastZExt u8 2)
+(const @ir.CastSExt u8 3)
+(const @ir.CastFPTrunc u8 4)
+(const @ir.CastFPExt u8 5)
+(const @ir.CastSIToFP u8 6)
+(const @ir.CastUIToFP u8 7)
+(const @ir.CastFPToSI u8 8)
+(const @ir.CastFPToUI u8 9)
+(const @ir.CastPtrToInt u8 10)
+(const @ir.CastIntToPtr u8 11)
+(const @ir.CastBitcast u8 12)
+; Atomic read-modify-write operations.
+(const @ir.AtXchg u8 1)
+(const @ir.AtAdd u8 2)
+(const @ir.AtSub u8 3)
+(const @ir.AtAnd u8 4)
+(const @ir.AtOr u8 5)
+(const @ir.AtXor u8 6)
+; Atomic memory orderings.
+(const @ir.OrdRelaxed u8 0)
+(const @ir.OrdAcquire u8 1)
+(const @ir.OrdRelease u8 2)
+(const @ir.OrdAcqRel u8 3)
+(const @ir.OrdSeqCst u8 4)
+; Calling conventions.
+(const @ir.CCDefault u8 0)
+(const @ir.CCC u8 1)
+(const @ir.CCFast u8 2)
+(const @ir.CCGPU u8 3)
+; Hints of the structured control flow graph.
+(const @ir.HintNone u8 0)
+(const @ir.HintIfHeader u8 1)
+(const @ir.HintIfMerge u8 2)
+(const @ir.HintLoopHeader u8 3)
+(const @ir.HintLoopLatch u8 4)
+(const @ir.HintLoopExit u8 5)
+; Dialects (Aux of OpDialectOp).
+(const @ir.DialectCore u8 0)
+(const @ir.DialectFinc u8 1)
+(const @ir.DialectGo u8 2)
+(const @ir.DialectTemporal u8 3)
+(const @ir.DialectNN u8 4)
+; Sub-operations of the dialects (A of OpDialectOp).
+(const @ir.NNOpReLU u32 1)
+(const @ir.NNOpClamp u32 2)
+(const @ir.NNOpAbs u32 3)
+(const @ir.TempOpGuard u32 1)
+(const @ir.TempOpInvariant u32 2)
+(const @ir.TempOpAction u32 3)
+(const @ir.TempOpEventually u32 4)
+(const @ir.GoOpIfaceBox u32 1)
+(const @ir.GoOpIfaceCall u32 2)
+(const @ir.GoOpMapNew u32 3)
+(const @ir.GoOpMapGet u32 4)
+(const @ir.GoOpMapSet u32 5)
+(const @ir.GoOpMapDel u32 6)
+(const @ir.GoOpDeferPush u32 7)
+(const @ir.GoOpPanic u32 8)
+(const @ir.GoOpPrintInt u32 9)
+(const @ir.GoOpPrintStr u32 10)
+(const @ir.GoOpPrintNewline u32 11)
+(const @ir.FincOpHandleBegin u32 1)
+(const @ir.FincOpHandleEnd u32 2)
+(const @ir.FincOpPerform u32 3)
+(const @ir.FincOpGrad u32 4)
+(const @ir.FincOpDatalog u32 5)
+; Proof flags of one instruction (Inst.ProofFlags).
+(const @ir.PFNone u32 0)
+(const @ir.PFInBounds u32 1)
+(const @ir.PFNotNull u32 2)
+(const @ir.PFDivNonZero u32 4)
+(const @ir.PFShiftInRange u32 8)
+(const @ir.PFNoOverflow u32 16)
+(const @ir.PFNoAlias u32 32)
+(const @ir.PFNoPanic u32 64)
+(const @ir.PFPure u32 128)
+(const @ir.PFTerminates u32 256)
+(const @ir.PFDataRaceFree u32 512)
+(const @ir.PFUniqueOwner u32 1024)
+(const @ir.PFFiniteFloat u32 2048)
+(const @ir.PFMonotonic u32 4096)
+(const @ir.PFUniformLane u32 8192)
+(const @ir.PFReadonlyTable u32 16384)
+(const @ir.PFAppendOnly u32 32768)
+(const @ir.PFDischarged u32 65536)
+; Kinds of a proof obligation.
+(const @ir.AssertUser u8 0)
+(const @ir.AssertBounds u8 1)
+(const @ir.AssertNotNull u8 2)
+(const @ir.AssertDivZero u8 3)
+(const @ir.AssertShiftRange u8 4)
+(const @ir.AssertNoOverflow u8 5)
+(const @ir.AssertLinear u8 6)
+(const @ir.AssertSyscallABI u8 7)
+(const @ir.AssertFloatBound u8 8)
+(const @ir.AssertInvariant u8 9)
+; Trust levels of a function.
+(const @ir.TrustVerified u8 0)
+(const @ir.TrustChecked u8 1)
+(const @ir.TrustUnsafe u8 2)
+; Divergence classes of GPU lanes.
+(const @ir.DivUniform u8 0)
+(const @ir.DivLow u8 1)
+(const @ir.DivHigh u8 2)
+; Capabilities of the operating system that a function uses.
+(const @ir.CapNone u32 0)
+(const @ir.CapMem u32 1)
+(const @ir.CapFS u32 2)
+(const @ir.CapNet u32 4)
+(const @ir.CapClock u32 8)
+(const @ir.CapEnv u32 16)
+(const @ir.CapProc u32 32)
+(const @ir.CapUnsafe u32 64)
+(const @ir.CapGPU u32 128)
+; Pass IDs of the proof lineage and of the proof path.
+(const @ir.PassFrontend u8 1)
+(const @ir.PassAndersen u8 2)
+(const @ir.PassVRange u8 3)
+(const @ir.PassLinear u8 4)
+(const @ir.PassTemporal u8 5)
+(const @ir.PassEGraph u8 6)
+(const @ir.PassISLE u8 7)
+(const @ir.PassGPUGate u8 8)
+(const @ir.PassOptFold u8 9)
+(const @ir.PassOptCopyProp u8 10)
+(const @ir.PassOptDCE u8 11)
+(const @ir.PassOptAssertElide u8 12)
+(const @ir.PassX64TV u8 13)
+(const @ir.PassBMC u8 14)
+(const @ir.PassProphecy u8 15)
+(const @ir.PassCrown u8 16)
+; Kinds of a proof path step.
+; The step leaves the meaning of the module unchanged.
+(const @ir.ProofRefl u8 0)
+(const @ir.ProofRewrite u8 1)
+(const @ir.ProofDischarge u8 2)
+(const @ir.ProofRUP u8 3)
+(const @ir.MaxProofSteps usize 64)
+; Memory allocation tiers.
+(const @ir.TierUnknown u8 0)
+(const @ir.Tier0Stack u8 1)
+(const @ir.Tier1Region u8 2)
+(const @ir.Tier2Linear u8 3)
+(const @ir.Tier2RC u8 4)
+(const @ir.Tier3Cycle u8 5)
+; Reasons of an unknown fact: what an analysis could not decide.
+(const @ir.UnkNone u8 0)
+(const @ir.UnkIndirectCall u8 1)
+(const @ir.UnkExternalCall u8 2)
+(const @ir.UnkAllocTable u8 3)
+(const @ir.UnkNotConverged u8 4)
+(const @ir.UnkLinearTable u8 5)
+(const @ir.UnkLinearAlias u8 6)
+(const @ir.UnkBorrowTable u8 7)
+(const @ir.UnkProphecyTable u8 8)
+(const @ir.UnkValueRange u8 9)
+(const @ir.UnkEdgeTable u8 10)
+(const @ir.UnkLocalTable u8 11)
+(const @ir.UnkParamOrRet u8 12)
+(const @ir.UnkCallee u8 13)
+(const @ir.UnkStateBound u8 14)
+(const @ir.MaxUnknowns usize 256)
+(const @ir.MaxLineageEntries usize 8192)
+(const @ir.MaxFloatBounds usize 2048)
+; Operand kinds: what A, B, C or one Args entry of an instruction mean.
+; A plain number or an unused field.
+(const @ir.OKRaw u8 0)
+(const @ir.OKVal u8 1)
+; A ValueID, 0 = none.
+(const @ir.OKOptVal u8 2)
+; An index in the integer constant table.
+(const @ir.OKConst u8 3)
+; An index in FloatConsts.
+(const @ir.OKFloat u8 4)
+(const @ir.OKStr u8 5)
+(const @ir.OKBlob u8 6)
+(const @ir.OKBlock u8 7)
+(const @ir.OKFunc u8 8)
+(const @ir.OKGlobal u8 9)
+; An AllocID, 0 = none.
+(const @ir.OKAlloc u8 10)
+; A region token ValueID or a RegionID.
+(const @ir.OKRegion u8 11)
+; The start of the Args slice.
+(const @ir.OKArgPos u8 12)
+(const @ir.OKType u8 13)
+; Op and Aux together.
+(const @ir.OKOpcode u8 14)
+; The result ValueID with the type of the value.
+(const @ir.OKDst u8 15)
+; Kinds of the Args slice of an instruction.
+(const @ir.ArgsNone u8 0)
+; Args[B .. B + C) are values.
+(const @ir.ArgsVals u8 1)
+; Args[A .. A + B) are values.
+(const @ir.ArgsRet u8 2)
+; Args[C .. C + Aux * 2) are pairs of a value and a block.
+(const @ir.ArgsSwitch u8 3)
+; The semantic fields 0 .. 5 are Op and Aux, Dst, TypeID, A, B and C. Args follow.
+(const @ir.SemFirstArg u32 6)
+; The depth to which semType follows nested types.
+(const @ir.SemTypeDepth u32 3)
+(const @ir.SemHashSeed u64 14695981039346656037)
+; The multipliers and shifts of semMix.
+(const @ir.SemMulA u64 11400714819323198485)
+(const @ir.SemMulB u64 15485907386658061715)
+(const @ir.SemShiftA u64 32)
+(const @ir.SemShiftB u64 29)
+; Sub-keys of semFloat: NaN, zero, infinity and a finite number.
+(const @ir.SemFloatNaN u64 1)
+(const @ir.SemFloatZero u64 2)
+(const @ir.SemFloatInf u64 3)
+(const @ir.SemFloatFinite u64 4)
+; Sub-keys of semValue: no value, a definition, a parameter and a raw ID.
+(const @ir.SemValNone u64 0)
+(const @ir.SemValDef u64 1)
+(const @ir.SemValParam u64 2)
+(const @ir.SemValRaw u64 3)
+; The steps that semFloat takes at most to bring a number into [1, 2).
+(const @ir.SemFloatSteps u32 1100)
+; The bit patterns of f64: the shift of the sign, the mask without the sign, and the
+; numbers 0.5, 1.0, 2.0 and 2^52.
+(const @ir.F64SignShift u64 63)
+(const @ir.F64AbsMask u64 9223372036854775807)
+(const @ir.F64Half u64 4602678819172646912)
+(const @ir.F64One u64 4607182418800017408)
+(const @ir.F64Two u64 4611686018427387904)
+(const @ir.F64TwoPow52 u64 4841369599423283200)
+; An index that is not found.
+(const @ir.NoIndex u32 4294967295)
+
+; An allocation site. ElemCount > 0 for an allocation of constant size. Flags are AF*,
+; Tier is Tier*.
+(type @ir.AllocSite (struct [FuncID u32] [InstIdx u32] [TypeID u32] [ElemCount u32] [Flags u16] [Tier u8] [AliasCount u8]))
+; The Args slice of an instruction: Count values from Start. InRange is false when the
+; slice does not fit in the Args table; Count is then 0.
+(type @ir.ArgSpan (struct [Start u32] [Count u32] [InRange bool]))
+; A block: InstCount instructions from InstStart. Succ and Pred are BlockIDs, 0 = none.
+; Flags: bit 0 = reachable, bit 1 = in a loop, bit 2 = returns.
+(type @ir.Block (struct [FuncID u32] [InstStart u32] [InstCount u32] [Succ0 u32] [Succ1 u32] [Pred0 u32] [Pred1 u32] [LoopDepth u16] [StructHint u8] [Flags u8]))
+; A diagnostic: MsgLen bytes of DiagBuf from MsgOff.
+(type @ir.Diag (struct [FileID u16] [Line u32] [Col u16] [MsgOff u32] [MsgLen u16] [IsWarn bool]))
+; A field of a structure type. Offset is in bytes.
+(type @ir.FieldDef (struct [NameStr u32] [TypeID u32] [Offset u32]))
+; The running state of Fingerprint: the hash, and the blocks that functions cover.
+(type @ir.FingerprintAcc (struct [Hash u64] [Covered u32]))
+; A proven interval [Lo, Hi] of a float value.
+(type @ir.FloatBound (struct [ValID u32] [Lo f64] [Hi f64] [Finite bool] [NonNeg bool]))
+; A float brought into [1, 2): Value times 2^Exp is the number.
+(type @ir.FloatNorm (struct [Value f64] [Exp i64]))
+; A function: BlockCount blocks from BlockStart, ParamCount parameters from ParamStart.
+; RetVal is the merged return ValueID. CapMask is Cap*. TrustLevel is Trust*.
+; Divergence is Div*. DecreasesVal is the ValueID of the termination measure.
+(type @ir.Func (struct [NameStr u32] [SigTypeID u32] [RetTypeID u32] [EntryBlock u32] [BlockStart u32] [BlockCount u32] [ParamStart u32] [ParamCount u32] [RetVal u32] [CapMask u32] [TrustLevel u8] [Divergence u8] [CallConv u8] [IsExport bool] [IsPure bool] [IsNoPanic bool] [IsTerminating bool] [IsGPUSafe bool] [Reachable bool] [HasDecreases bool] [DecreasesVal u32] [FileID u16] [DeclLine u32]))
+; A global variable. InitConst: 0 = zero bytes, else StrID + 1 of its initial bytes.
+(type @ir.Global (struct [NameStr u32] [TypeID u32] [AddrSpace u32] [InitConst u32] [IsMut bool] [IsExport bool]))
+; A static pointer inside the initial bytes of a global. Kind is GReloc*.
+; Bytes is the size of the address: 2 or 4, or 8 when 0.
+(type @ir.GlobalReloc (struct [GlobalID u32] [Offset u32] [Kind u8] [Target u32] [Addend i64] [Bytes u8]))
+; An instruction. The meaning of A, B and C depends on Op, see OperandKindsOf.
+; Dst is the result ValueID, 0 = none. ProofFlags are PF*. Line is the source line.
+(type @ir.Inst (struct [Op u8] [Aux u8] [File u16] [Dst u32] [TypeID u32] [A u32] [B u32] [C u32] [ProofFlags u32] [Line u32]))
+; One step of the proof lineage. Witness chains it to the step before.
+(type @ir.LineageEntry (struct [FuncID u32] [InstIdx u32] [PassID u8] [AssertKind u8] [Discharged bool] [Pad u8] [AddedFlags u32] [Witness u64]))
+; What A, B, C and Args mean for one opcode: OK* for A, B and C, Args* for Args.
+(type @ir.OperandKinds (struct [A u8] [B u8] [C u8] [Args u8]))
+; The result of the check of a proof path. BrokenAt is -1 when Valid, else the step
+; that fails (StepCount when the module changed after the last step).
+(type @ir.ProofPathCheck (struct [Valid bool] [StepCount u32] [TotalOps u32] [TotalRupProven u32] [StartHash u64] [EndHash u64] [ComposedWitness u64] [BrokenAt i32]))
+; One step of the proof path from SrcHash to DstHash. StepWitness chains it to the step
+; before. RuleKind is Proof*.
+(type @ir.ProofStep (struct [PassID u8] [RuleKind u8] [Pad u16] [OpsAffected u32] [RupProven u32] [Pad2 u32] [SrcHash u64] [DstHash u64] [StepWitness u64]))
+; One semantic field: Kind is OK*, Raw is the stored number, Key can be compared between
+; modules for every kind except OKFunc.
+(type @ir.SemField (struct [Kind u8] [Raw u32] [Key u64]))
+; The bases that make positions relative to one function.
+(type @ir.SemFuncCtx (struct [Fi u32] [BlockStart u32] [BlockCount u32] [ParamStart u32] [ParamCount u32] [InstBase u32] [AllocBase u32]))
+; A cache of type keys for one walk, 0 = not computed yet.
+(type @ir.SemTypes (struct [Key (array u64 @ir.MaxTypes)]))
+; A source file: the StrID of its path.
+(type @ir.SourceFile (struct [PathID u32]))
+; The string pool. A StrID is an index in StrOff and StrLen, 0 = the empty string.
+; StrHash holds StrIDs, 0 = empty slot.
+(type @ir.StrPool (struct [StrOff (array u32 @ir.MaxStrs)] [StrLen (array u32 @ir.MaxStrs)] [StrCount u32] [StrData (array u8 @ir.MaxStrBytes)] [StrUsed usize] [StrHash (array u32 @ir.StrHashSize)] [StrOverflow bool] [Files (array @ir.SourceFile @ir.MaxFiles)] [FileCount u32] [Diags (array @ir.Diag @ir.MaxDiags)] [DiagCount u32] [DiagBuf (array u8 @ir.MaxDiagBytes)] [DiagUsed usize]))
+; TargetLayout gives the pointer width and alignments of a target.
+; PtrSize: 8 on x86_64, 4 on wasm32, 2 on AVR. SliceWords: 2 for {ptr, len}, 3 for
+; {ptr, len, cap}.
+(type @ir.TargetLayout (struct [PtrSize u32] [StackAlign u32] [SliceWords u32] [LittleEndian bool]))
+; A type. Kind is TK*, and A, B, C and D mean what the TK* constant says.
+; CachedSz and CachedAl are the size and alignment in bytes.
+(type @ir.Ty (struct [Kind u8] [CallConv u8] [Pad u16] [A u32] [B u32] [C u32] [D u32] [CachedSz u32] [CachedAl u32]))
+; The result of a search in the type hash: the type when Found, else the free slot.
+; Slot is 0 and Found is false when the table has no free slot.
+(type @ir.TyLookup (struct [Tid u32] [Slot usize] [Found bool]))
+; The type table. TypeHash holds TypeID + 1 of an interned type, 0 = empty slot.
+; Full is true when a type found no place: what uses it has no right code.
+; SigTypes has MaxSigTypes entries; the printer spells the length TypeHashSize (same value).
+(type @ir.TypeTable (struct [Types (array @ir.Ty @ir.MaxTypes)] [TypeHash (array u32 @ir.TypeHashSize)] [TypeCount u32] [Fields (array @ir.FieldDef @ir.MaxFields)] [FieldCount u32] [SigTypes (array u32 @ir.TypeHashSize)] [SigCount u32] [Layout @ir.TargetLayout] [Full bool]))
+; Where an analysis gave up and why. Reason is Unk*.
+(type @ir.UnknownFact (struct [FuncID u32] [InstIdx u32] [PassID u8] [Reason u8]))
+; The module. Counts marked 1-based keep index 0 reserved: BlockCount, ValCount and
+; AllocCount. EntryFunc and InitFunc are -1 when absent. StreamFunc is -1 in whole-module
+; mode, else the FuncID compiled now.
+; The constant table interns values: a slot does not change after AddConst wrote it.
+; constHash holds ConstID + 1, 0 = empty slot. constPrivate has one bit for each slot that
+; AddConstSlot made; such a slot is never in constHash. constOverflow is true when
+; AddConst or AddConstSlot found the table full.
+; ParamVals and ParamTypes have MaxParams entries; the printer spells it MaxStrs (same value).
+(type @ir.Module (struct [NameStr u32] [Strings @ir.StrPool] [Types @ir.TypeTable] [Globals (array @ir.Global @ir.MaxGlobals)] [GlobalCount u32] [GlobalRelocs (array @ir.GlobalReloc @ir.MaxGlobalRelocs)] [GlobalRelocCount u32] [Funcs (array @ir.Func @ir.MaxFuncs)] [FuncCount u32] [EntryFunc i32] [InitFunc i32] [StreamFunc i32] [Blocks (array @ir.Block @ir.MaxBlocks)] [BlockCount u32] [Insts (array @ir.Inst @ir.MaxInsts)] [InstCount u32] [Args (array u32 @ir.MaxArgs)] [ArgCount u32] [ValCount u32] [ValType (array u32 @ir.MaxVals)] [ValDefInst (array u32 @ir.MaxVals)] [ParamVals (array u32 @ir.MaxStrs)] [ParamTypes (array u32 @ir.MaxStrs)] [ParamCount u32] [consts (array i64 @ir.MaxConsts)] [constHash (array u32 @ir.ConstHashSize)] [constPrivate (array u64 @ir.ConstPrivateWords)] [constOverflow bool] [ConstCount u32] [FloatConsts (array f64 @ir.MaxFloatConsts)] [FloatCount u32] [BlobOff (array u32 @ir.MaxBlobs)] [BlobLen (array u32 @ir.MaxBlobs)] [BlobCount u32] [BlobOverflow bool] [Allocs (array @ir.AllocSite @ir.MaxAllocs)] [AllocCount u32] [Lineage (array @ir.LineageEntry @ir.MaxLineageEntries)] [LineageCount u32] [ProofSteps (array @ir.ProofStep @ir.MaxProofSteps)] [ProofStepCount u32] [FloatBounds (array @ir.FloatBound @ir.MaxFloatBounds)] [FloatBoundCount u32] [Unknowns (array @ir.UnknownFact @ir.MaxUnknowns)] [UnknownCount u32] [TotalAsserts u32] [DischargedAsserts u32] [TrustBoundaries u32] [VRangeBCE u32] [VRangeBugs u32] [FloatBoundsProven u32] [LinearBugs u32] [TemporalInvariants u32] [TemporalViolations u32] [GPUEligibleFuncs u32] [AndersenIters u32] [OptFolded u32] [OptDCE u32] [EGraphRewrites u32] [RegionInitBytes u32]))

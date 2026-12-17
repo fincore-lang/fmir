@@ -1,0 +1,104 @@
+; Values with parts: structures, array values, slices and texts.
+;
+; Graph.indexOf gives the value of a constant index.
+(func @highmir.Graph.indexOf {:params [[g (ptr @highmir.Graph)] [v u32]] :ret @highmir.FoundU64 :effects [State]}
+  (let c bool (call @highmir.Graph.IsConst g v))
+  (if (not c) (do
+    (let zero u64 (const 0))
+    (let no @highmir.FoundU64 (make zero false))
+    (ret no)))
+  (let pv (ptr @highmir.Value) (addr g .Values [v]))
+  (let d u32 (load (addr pv .Def)))
+  (let np (ptr @highmir.Node) (addr g .Nodes [d]))
+  (let k u64 (call @highmir.Node.Const np))
+  (let yes @highmir.FoundU64 (make k true))
+  (ret yes))
+
+; Graph.IsAggregate: the type is a structure, an array value, a slice or a text.
+(func @highmir.Graph.IsAggregate {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret bool}
+  (let k u8 (call @highmir.Graph.KindOf g ty))
+  (let a bool (or (eq k @highmir.TKStruct) (eq k @highmir.TKVec)))
+  (let b bool (or (eq k @highmir.TKSlice) (eq k @highmir.TKStr)))
+  (ret (or a b)))
+
+; Graph.isBuilt: make and with can make such a value. Slices and texts have their own
+; operations.
+(func @highmir.Graph.isBuilt {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret bool}
+  (let k u8 (call @highmir.Graph.KindOf g ty))
+  (ret (or (eq k @highmir.TKStruct) (eq k @highmir.TKVec))))
+
+; Graph.Leaves returns the number of scalar parts; a scalar is one.
+(func @highmir.Graph.Leaves {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret u32 :effects [State]}
+  (let agg bool (call @highmir.Graph.IsAggregate g ty))
+  (if agg (do
+    (let x u32 (load (addr g .Types [ty] .Excl)))
+    (ret x)))
+  (if (eq ty @highmir.TNone) (do (ret 0)))
+  (ret 1))
+
+; Graph.PartType returns the type of field or element i.
+(func @highmir.Graph.PartType {:params [[g (ptr @highmir.Graph)] [ty u32] [i u32]] :ret u32 :effects [State]}
+  (let t @highmir.Type (load (addr g .Types [ty])))
+  (if (ule (field t .Len) i) (do (ret @highmir.TNone)))
+  (let k u8 (field t .Kind))
+  (if (eq k @highmir.TKStruct) (do
+    (let a u32 (load (addr g .Args [(add.wrap (field t .Pred) i)])))
+    (ret a)))
+  (if (or (eq k @highmir.TKSlice) (eq k @highmir.TKStr)) (do
+    (if (eq i 0) (do (ret (field t .Pred))))
+    (ret @highmir.TUsize)))
+  (ret (field t .Elem)))
+
+; Interp.getPart gives a part of a value: the leaf, or the place of a part with parts.
+(func @highmir.Interp.getPart {:params [[in (ptr @highmir.Interp)] [g (ptr @highmir.Graph)] [ty u32] [at u32]] :ret u64 :effects [State]}
+  (let agg bool (call @highmir.Graph.IsAggregate g ty))
+  (if agg (do
+    (let r u64 (convert.wrap at))
+    (ret r)))
+  (let v u64 (load (addr in .parts [at])))
+  (ret v))
+
+; Interp.room takes places for leaves leaves; at the limit the run stops.
+(func @highmir.Interp.room {:params [[in (ptr @highmir.Interp)] [leaves u32] [f u32] [id u32]] :ret @highmir.FoundU32 :effects [State]}
+  (let at u32 (load (addr in .partTop)))
+  (let atw usize (convert.wrap at))
+  (let lw usize (convert.wrap leaves))
+  (if (ult @highmir.InterpParts (add.wrap atw lw)) (do
+    (let ok bool (call @highmir.Interp.stop in @highmir.RunLimit @highmir.TrapNone f id))
+    (let zero u32 (const 0))
+    (let no @highmir.FoundU32 (make zero ok))
+    (ret no)))
+  (store (addr in .partTop) (add.wrap at leaves))
+  (let yes @highmir.FoundU32 (make at true))
+  (ret yes))
+
+; isWhole: the operation makes or reads a value with parts.
+(func @highmir.isWhole {:params [[op u8]] :ret bool}
+  (ret (and (ule @highmir.NMake op) (ule op @highmir.NZero))))
+
+; Lowering.leaves takes places for n Low-MIR leaves.
+(func @highmir.Lowering.leaves {:params [[lw (ptr @highmir.Lowering)] [n u32]] :ret @highmir.FoundU32 :effects [State]}
+  (let at u32 (load (addr lw .leafN)))
+  (let atw usize (convert.wrap at))
+  (let nw usize (convert.wrap n))
+  (if (ult @highmir.maxLowLeaves (add.wrap atw nw)) (do
+    (let msg str (text "too many parts of structures in one program"))
+    (store (addr lw .Error) msg)
+    (let zero u32 (const 0))
+    (let no @highmir.FoundU32 (make zero false))
+    (ret no)))
+  (store (addr lw .leafN) (add.wrap at n))
+  (let yes @highmir.FoundU32 (make at true))
+  (ret yes))
+
+; Lowering.part gives a part: the leaf, or the place of a part with parts.
+(func @highmir.Lowering.part {:params [[lw (ptr @highmir.Lowering)] [g (ptr @highmir.Graph)] [ty u32] [at u32]] :ret u32 :effects [State]}
+  (let agg bool (call @highmir.Graph.IsAggregate g ty))
+  (if agg (do (ret at)))
+  (let v u32 (load (addr lw .leaf [at])))
+  (ret v))
+
+; plusLeaves adds leaf numbers and stays above the limit.
+(func @highmir.plusLeaves {:params [[a u32] [b u32]] :ret u32}
+  (if (or (ult @highmir.MaxObjectLeaves a) (ult @highmir.MaxObjectLeaves b)) (do (ret (add.wrap @highmir.MaxObjectLeaves 1))))
+  (ret (add.wrap a b)))

@@ -1,0 +1,251 @@
+; LayoutX64 is the layout of x86_64: 8-byte pointers, 16-byte stack, slices of 3 words.
+(func @ir.LayoutX64 {:ret @ir.TargetLayout}
+  (let l @ir.TargetLayout (make @ir.X64PtrSize @ir.X64StackAlign @ir.X64SliceWords true))
+  (ret l))
+
+; TypeTable.Reset empties the table for the layout and writes the primitive types.
+(func @ir.TypeTable.Reset {:params [[tt (ptr @ir.TypeTable)] [layout @ir.TargetLayout]] :effects [State]}
+  (store (addr tt .Layout) layout)
+  (store (addr tt .Full) false)
+  (let zero u32 (const 0))
+  (let count u32 (load (addr tt .TypeCount)))
+  (let start usize (const 0))
+  (if (ult @ir.TyFirstUser count) (do
+    (let cleared usize (loop [[i usize start]]
+      (if (ule @ir.TypeHashSize i) (do (break i)))
+      (store (addr tt .TypeHash [i]) zero)
+      (next (add.wrap i 1))))
+    (yield)))
+  (let first u32 (const @ir.TyFirstUser))
+  (store (addr tt .TypeCount) first)
+  (store (addr tt .FieldCount) zero)
+  (store (addr tt .SigCount) zero)
+  (let none @ir.Ty (zero))
+  (let blank u32 (loop [[k u32 zero]]
+    (if (ule @ir.TyFirstUser k) (do (break k)))
+    (store (addr tt .Types [(convert.wrap k)]) none)
+    (next (add.wrap k 1))))
+  (let ps u32 (field layout .PtrSize))
+  (let ps2 u32 (mul.wrap ps 2))
+  (store (addr tt .Types [@ir.TyVoid]) (make @ir.TKVoid 0 0 0 0 0 0 0 1))
+  (store (addr tt .Types [@ir.TyNever]) (make @ir.TKNever 0 0 0 0 0 0 0 1))
+  (store (addr tt .Types [@ir.TyBool]) (make @ir.TKBool 0 0 0 0 0 0 1 1))
+  (store (addr tt .Types [@ir.TyI8]) (make @ir.TKInt 0 0 8 1 0 0 1 1))
+  (store (addr tt .Types [@ir.TyI16]) (make @ir.TKInt 0 0 16 1 0 0 2 2))
+  (store (addr tt .Types [@ir.TyI32]) (make @ir.TKInt 0 0 32 1 0 0 4 4))
+  (store (addr tt .Types [@ir.TyI64]) (make @ir.TKInt 0 0 64 1 0 0 8 8))
+  (store (addr tt .Types [@ir.TyU8]) (make @ir.TKInt 0 0 8 0 0 0 1 1))
+  (store (addr tt .Types [@ir.TyU16]) (make @ir.TKInt 0 0 16 0 0 0 2 2))
+  (store (addr tt .Types [@ir.TyU32]) (make @ir.TKInt 0 0 32 0 0 0 4 4))
+  (store (addr tt .Types [@ir.TyU64]) (make @ir.TKInt 0 0 64 0 0 0 8 8))
+  (store (addr tt .Types [@ir.TyF32]) (make @ir.TKFloat 0 0 32 0 0 0 4 4))
+  (store (addr tt .Types [@ir.TyF64]) (make @ir.TKFloat 0 0 64 0 0 0 8 8))
+  (store (addr tt .Types [@ir.TyRawPtr]) (make @ir.TKPtr 0 0 @ir.TyVoid @ir.AddrGeneric 1 0 ps ps))
+  (store (addr tt .Types [@ir.TyStr]) (make @ir.TKFatPtr 0 0 @ir.TyU8 @ir.FatStr 0 0 ps2 ps))
+  (ret))
+
+; alignUp rounds n up to a multiple of a. An alignment of 0 or 1 leaves n.
+(func @ir.alignUp {:params [[n u32] [a u32]] :ret u32}
+  (if (ule a 1) (do (ret n)))
+  (let r u32 (rem n a))
+  (if (eq r 0) (do (ret n)))
+  (ret (add.wrap n (sub.wrap a r))))
+
+; TypeTable.IsValid says if id names a type of the table. TyInvalid is not valid.
+(func @ir.TypeTable.IsValid {:params [[tt (ptr @ir.TypeTable)] [id u32]] :ret bool :effects [State]}
+  (let count u32 (load (addr tt .TypeCount)))
+  (ret (and (ne id 0) (ult id count))))
+
+; TypeTable.IsFloat says if id is a valid float type.
+(func @ir.TypeTable.IsFloat {:params [[tt (ptr @ir.TypeTable)] [id u32]] :ret bool :effects [State]}
+  (let ok bool (call @ir.TypeTable.IsValid tt id))
+  (if (not ok) (do (ret false)))
+  (let k u8 (load (addr tt .Types [(convert.wrap id)] .Kind)))
+  (ret (eq k @ir.TKFloat)))
+
+; TypeTable.SizeOf is the size of type id in bytes, 0 for an invalid id.
+(func @ir.TypeTable.SizeOf {:params [[tt (ptr @ir.TypeTable)] [id u32]] :ret u32 :effects [State]}
+  (let ok bool (call @ir.TypeTable.IsValid tt id))
+  (if (not ok) (do (ret 0)))
+  (let sz u32 (load (addr tt .Types [(convert.wrap id)] .CachedSz)))
+  (ret sz))
+
+; TypeTable.AlignOf is the alignment of type id in bytes: 1 for an invalid id or an
+; alignment of 0.
+(func @ir.TypeTable.AlignOf {:params [[tt (ptr @ir.TypeTable)] [id u32]] :ret u32 :effects [State]}
+  (let ok bool (call @ir.TypeTable.IsValid tt id))
+  (if (not ok) (do (ret 1)))
+  (let al u32 (load (addr tt .Types [(convert.wrap id)] .CachedAl)))
+  (if (eq al 0) (do (ret 1)))
+  (ret al))
+
+; TypeTable.addType appends t and gives its TypeID. A full table sets Full and gives
+; TyInvalid.
+(func @ir.TypeTable.addType {:params [[tt (ptr @ir.TypeTable)] [t @ir.Ty]] :ret u32 :effects [State]}
+  (let id u32 (load (addr tt .TypeCount)))
+  (if (ule @ir.MaxTypes (convert.wrap id)) (do
+    (store (addr tt .Full) true)
+    (ret @ir.TyInvalid)))
+  (store (addr tt .TypeCount) (add.wrap id 1))
+  (store (addr tt .Types [(convert.wrap id)]) t)
+  (ret id))
+
+; hashTyKey is the home slot of an interned type with kind, A, B and C.
+(func @ir.hashTyKey {:params [[kind u8] [a u32] [b u32] [c u32]] :ret usize}
+  (let k u64 (convert.wrap kind))
+  (let wa u64 (convert.wrap a))
+  (let wb u64 (convert.wrap b))
+  (let wc u64 (convert.wrap c))
+  (let h0 u64 (bit_xor (mul.wrap k @ir.TyHashK) (mul.wrap wa @ir.TyHashA)))
+  (let h1 u64 (bit_xor (bit_xor h0 (mul.wrap wb @ir.TyHashB)) (mul.wrap wc @ir.TyHashC)))
+  (let h2 u64 (bit_xor h1 (shr h1 @ir.TyHashShift)))
+  (let s usize (convert.wrap h2))
+  (ret (bit_and s @ir.TypeHashMask)))
+
+; TypeTable.lookupOrInsertIntern searches the interned type with kind, A, B and C.
+; Found: Tid is the type. Not found: Slot is the free slot where it goes. A table without
+; a free slot gives Tid 0, Slot 0 and Found false.
+(func @ir.TypeTable.lookupOrInsertIntern {:params [[tt (ptr @ir.TypeTable)] [kind u8] [a u32] [b u32] [c u32]] :ret @ir.TyLookup :effects [State]}
+  (let slot usize (call @ir.hashTyKey kind a b c))
+  (let start usize (const 0))
+  (let miss @ir.TyLookup (make 0 0 false))
+  (let r @ir.TyLookup (loop [[step usize start]]
+    (if (ule @ir.TypeHashSize step) (do (break miss)))
+    (let idx usize (bit_and (add.wrap slot step) @ir.TypeHashMask))
+    (let entry u32 (load (addr tt .TypeHash [idx])))
+    (if (eq entry 0) (do
+      (let free @ir.TyLookup (make 0 idx false))
+      (break free)))
+    (let tid u32 (sub.wrap entry 1))
+    (let count u32 (load (addr tt .TypeCount)))
+    (if (ult tid count) (do
+      (let t @ir.Ty (load (addr tt .Types [(convert.wrap tid)])))
+      (let same bool (and (and (eq (field t .Kind) kind) (eq (field t .A) a)) (and (eq (field t .B) b) (eq (field t .C) c))))
+      (if same (do
+        (let hit @ir.TyLookup (make tid idx true))
+        (break hit)))
+      (yield)))
+    (next (add.wrap step 1))))
+  (ret r))
+
+; TypeTable.intern gives the interned type t: the old one when it exists, else t added
+; and registered at the free slot. This is the common part of the Intern* functions.
+(func @ir.TypeTable.intern {:params [[tt (ptr @ir.TypeTable)] [t @ir.Ty]] :ret u32 :effects [State]}
+  (let kind u8 (field t .Kind))
+  (let a u32 (field t .A))
+  (let b u32 (field t .B))
+  (let c u32 (field t .C))
+  (let look @ir.TyLookup (call @ir.TypeTable.lookupOrInsertIntern tt kind a b c))
+  (if (field look .Found) (do (ret (field look .Tid))))
+  (let id u32 (call @ir.TypeTable.addType tt t))
+  (let h usize (field look .Slot))
+  (let old u32 (load (addr tt .TypeHash [h])))
+  (if (and (ne id @ir.TyInvalid) (eq old 0)) (do
+    (store (addr tt .TypeHash [h]) (add.wrap id 1))))
+  (ret id))
+
+; TypeTable.InternPtr gives the pointer type to elemTy in addrSpace.
+(func @ir.TypeTable.InternPtr {:params [[tt (ptr @ir.TypeTable)] [elemTy u32] [addrSpace u32] [isMut bool]] :ret u32 :effects [State]}
+  (let one u32 (const 1))
+  (let zero u32 (const 0))
+  (let m u32 (if isMut (do (yield one)) (do (yield zero))))
+  (let ps u32 (load (addr tt .Layout .PtrSize)))
+  (let t @ir.Ty (make @ir.TKPtr 0 0 elemTy addrSpace m 0 ps ps))
+  (let id u32 (call @ir.TypeTable.intern tt t))
+  (ret id))
+
+; TypeTable.InternArray gives the type of an array of length elements of elemTy.
+(func @ir.TypeTable.InternArray {:params [[tt (ptr @ir.TypeTable)] [elemTy u32] [length u32]] :ret u32 :effects [State]}
+  (let kind u8 (const @ir.TKArray))
+  (let none u32 (const 0))
+  (let look @ir.TyLookup (call @ir.TypeTable.lookupOrInsertIntern tt kind elemTy length none))
+  (if (field look .Found) (do (ret (field look .Tid))))
+  (let esz u32 (call @ir.TypeTable.SizeOf tt elemTy))
+  (let eal u32 (call @ir.TypeTable.AlignOf tt elemTy))
+  (let stride u32 (call @ir.alignUp esz eal))
+  (let t @ir.Ty (make @ir.TKArray 0 0 elemTy length 0 0 (mul.wrap stride length) eal))
+  (let id u32 (call @ir.TypeTable.addType tt t))
+  (let h usize (field look .Slot))
+  (let old u32 (load (addr tt .TypeHash [h])))
+  (if (and (ne id @ir.TyInvalid) (eq old 0)) (do
+    (store (addr tt .TypeHash [h]) (add.wrap id 1))))
+  (ret id))
+
+; TypeTable.InternClosure gives the closure type of signature sigTy with environment envTy.
+(func @ir.TypeTable.InternClosure {:params [[tt (ptr @ir.TypeTable)] [sigTy u32] [envTy u32]] :ret u32 :effects [State]}
+  (let ps u32 (load (addr tt .Layout .PtrSize)))
+  (let t @ir.Ty (make @ir.TKClosure 0 0 sigTy envTy 0 0 (mul.wrap ps 2) ps))
+  (let id u32 (call @ir.TypeTable.intern tt t))
+  (ret id))
+
+; TypeTable.sigEqual says if the signature type t has the parameters params and the
+; results rets.
+(func @ir.TypeTable.sigEqual {:params [[tt (ptr @ir.TypeTable)] [t @ir.Ty] [params (slice u32)] [rets (slice u32)]] :ret bool :effects [State]}
+  (let np usize (field params 1))
+  (let nr usize (field rets 1))
+  (let ps usize (convert.wrap (field t .A)))
+  (let rs usize (convert.wrap (field t .C)))
+  (let start usize (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let pok bool (loop [[k usize start]]
+    (if (ule np k) (do (break yes)))
+    (let have u32 (load (addr tt .SigTypes [(add.wrap ps k)])))
+    (let want u32 (load (addr params [k])))
+    (if (ne have want) (do (break no)))
+    (next (add.wrap k 1))))
+  (if (not pok) (do (ret false)))
+  (let rok bool (loop [[j usize start]]
+    (if (ule nr j) (do (break yes)))
+    (let have2 u32 (load (addr tt .SigTypes [(add.wrap rs j)])))
+    (let want2 u32 (load (addr rets [j])))
+    (if (ne have2 want2) (do (break no)))
+    (next (add.wrap j 1))))
+  (ret rok))
+
+; TypeTable.appendSig appends the types of list to SigTypes. The caller checked the room.
+(func @ir.TypeTable.appendSig {:params [[tt (ptr @ir.TypeTable)] [list (slice u32)]] :effects [State]}
+  (let n usize (field list 1))
+  (let start usize (const 0))
+  (let done usize (loop [[i usize start]]
+    (if (ule n i) (do (break i)))
+    (let at u32 (load (addr tt .SigCount)))
+    (let v u32 (load (addr list [i])))
+    (store (addr tt .SigTypes [(convert.wrap at)]) v)
+    (store (addr tt .SigCount) (add.wrap at 1))
+    (next (add.wrap i 1))))
+  (ret))
+
+; TypeTable.AddFuncSig gives the signature type with params, rets and calling convention cc.
+; An equal signature is shared. A full SigTypes table sets Full and gives TyInvalid.
+(func @ir.TypeTable.AddFuncSig {:params [[tt (ptr @ir.TypeTable)] [params (slice u32)] [rets (slice u32)] [cc u8]] :ret u32 :effects [State]}
+  (let npw usize (field params 1))
+  (let nrw usize (field rets 1))
+  (let np u32 (convert.wrap npw))
+  (let nr u32 (convert.wrap nrw))
+  (let first u32 (const @ir.TyFirstUser))
+  (let zero u32 (const 0))
+  (let found u32 (loop [[i u32 first]]
+    (let count u32 (load (addr tt .TypeCount)))
+    (if (ule count i) (do (break zero)))
+    (let t @ir.Ty (load (addr tt .Types [(convert.wrap i)])))
+    (let shape bool (and (and (eq (field t .Kind) @ir.TKFuncSig) (eq (field t .CallConv) cc)) (and (eq (field t .B) np) (eq (field t .D) nr))))
+    (if shape (do
+      (let eq bool (call @ir.TypeTable.sigEqual tt t params rets))
+      (if eq (do (break i)))
+      (yield)))
+    (next (add.wrap i 1))))
+  (if (ne found 0) (do (ret found)))
+  (let sc u32 (load (addr tt .SigCount)))
+  (let scw usize (convert.wrap sc))
+  (let need usize (add.wrap (add.wrap scw npw) nrw))
+  (if (ult @ir.MaxSigTypes need) (do
+    (store (addr tt .Full) true)
+    (ret @ir.TyInvalid)))
+  (call @ir.TypeTable.appendSig tt params)
+  (let rs u32 (load (addr tt .SigCount)))
+  (call @ir.TypeTable.appendSig tt rets)
+  (let ps u32 (load (addr tt .Layout .PtrSize)))
+  (let t2 @ir.Ty (make @ir.TKFuncSig cc 0 sc np rs nr ps ps))
+  (let id u32 (call @ir.TypeTable.addType tt t2))
+  (ret id))

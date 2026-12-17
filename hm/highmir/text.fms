@@ -1,0 +1,620 @@
+; Self-hosted .fms (EDN S-expression) printer for highmir.Graph.
+; Writes canonical .fms directly into a caller-provided byte buffer (zero allocations).
+
+(type @highmir.TextWriter (struct [Buf (slice u8)] [Pos usize] [Full bool]))
+
+(func @highmir.twByte {:params [[w (ptr @highmir.TextWriter)] [b u8]] :effects [State]}
+  (let buf (slice u8) (load (addr w .Buf)))
+  (let pos usize (load (addr w .Pos)))
+  (if (>= pos (len buf)) (do
+    (store (addr w .Full) true)
+    (ret)))
+  (store (addr buf [pos]) b)
+  (store (addr w .Pos) (add.wrap pos 1))
+  (ret))
+
+(func @highmir.twStr {:params [[w (ptr @highmir.TextWriter)] [s str]] :effects [State]}
+  (let n usize (len s))
+  (loop [[i usize 0]]
+    (if (>= i n) (do (break)))
+    (call @highmir.twByte w (elem s i))
+    (next (add.wrap i 1)))
+  (ret))
+
+(func @highmir.twBytes {:params [[w (ptr @highmir.TextWriter)] [b (slice u8)]] :effects [State]}
+  (let n usize (len b))
+  (loop [[i usize 0]]
+    (if (>= i n) (do (break)))
+    (call @highmir.twByte w (load (addr b [i])))
+    (next (add.wrap i 1)))
+  (ret))
+
+(func @highmir.twIndent {:params [[w (ptr @highmir.TextWriter)] [depth u32]] :effects [State]}
+  (loop [[i u32 0]]
+    (if (>= i depth) (do (break)))
+    (call @highmir.twStr w (text "  "))
+    (next (add.wrap i 1)))
+  (ret))
+
+(func @highmir.twU64 {:params [[w (ptr @highmir.TextWriter)] [v u64]] :effects [State]}
+  (if (= v 0) (do
+    (call @highmir.twByte w 48)
+    (ret)))
+  (let digits (array u8 24) (zero))
+  (let res (struct [buf (array u8 24)] [n usize])
+    (loop [[x u64 v] [n usize 0] [d (array u8 24) digits]]
+      (if (= x 0) (do (break (make d n))))
+      (let rem u64 (rem x 10))
+      (let ch u8 (add.wrap (convert.wrap rem) 48))
+      (let d2 (array u8 24) (with_elem d n ch))
+      (next (div x 10) (add.wrap n 1) d2)))
+  (let buf (array u8 24) (field res .buf))
+  (let count usize (field res .n))
+  (loop [[i usize count]]
+    (if (= i 0) (do (break)))
+    (let idx usize (sub.wrap i 1))
+    (call @highmir.twByte w (elem buf idx))
+    (next idx))
+  (ret))
+
+(func @highmir.twHexByte {:params [[w (ptr @highmir.TextWriter)] [b u8]] :effects [State]}
+  (let hex str (text "0123456789abcdef"))
+  (let hi usize (convert.wrap (shr b 4)))
+  (let lo usize (convert.wrap (bit_and b 15)))
+  (call @highmir.twByte w 92)
+  (call @highmir.twByte w (elem hex hi))
+  (call @highmir.twByte w (elem hex lo))
+  (ret))
+
+(func @highmir.twEscapedBytes {:params [[w (ptr @highmir.TextWriter)] [b (slice u8)]] :effects [State]}
+  (call @highmir.twByte w 34)
+  (let n usize (len b))
+  (loop [[i usize 0]]
+    (if (>= i n) (do (break)))
+    (let ch u8 (load (addr b [i])))
+    (if (or (< ch 32) (or (> ch 126) (or (= ch 34) (= ch 92))))
+      (do (call @highmir.twHexByte w ch))
+      (do (call @highmir.twByte w ch)))
+    (next (add.wrap i 1)))
+  (call @highmir.twByte w 34)
+  (ret))
+
+(func @highmir.twVal {:params [[w (ptr @highmir.TextWriter)] [g (ptr @highmir.Graph)] [v u32]] :effects [State]}
+  (let pv (ptr @highmir.Value) (addr g .Values [v]))
+  (let loc u32 (load (addr pv .Local)))
+  (call @highmir.twByte w 118)
+  (call @highmir.twU64 w (convert.wrap loc))
+  (ret))
+
+(func @highmir.twPred {:params [[w (ptr @highmir.TextWriter)] [g (ptr @highmir.Graph)] [pid u32] [depth u32]] :effects [State]}
+  (if (or (= pid 0) (> depth @highmir.MaxDepth)) (do
+    (call @highmir.twStr w (text "true"))
+    (ret)))
+  (let p (ptr @highmir.Pred) (addr g .Preds [pid]))
+  (let op u8 (load (addr p .Op)))
+  (let a u32 (load (addr p .A)))
+  (let b u32 (load (addr p .B)))
+  (if (= op @highmir.PSelf) (do
+    (call @highmir.twStr w (text "self"))
+    (ret)))
+  (if (= op @highmir.PValue) (do
+    (call @highmir.twVal w g a)
+    (ret)))
+  (if (= op @highmir.PU8) (do
+    (call @highmir.twU64 w (convert.wrap a))
+    (ret)))
+  (if (= op @highmir.PWide) (do
+    (call @highmir.twU64 w (call @highmir.join a b))
+    (ret)))
+  (if (= op @highmir.PNeg) (do
+    (call @highmir.twByte w 45)
+    (call @highmir.twU64 w (call @highmir.join a b))
+    (ret)))
+  (if (= op @highmir.PBool) (do
+    (if (= a 0)
+      (do (call @highmir.twStr w (text "false")))
+      (do (call @highmir.twStr w (text "true"))))
+    (ret)))
+  (if (= op @highmir.PNot) (do
+    (call @highmir.twStr w (text "(not "))
+    (call @highmir.twPred w g a (add.wrap depth 1))
+    (call @highmir.twByte w 41)
+    (ret)))
+  (call @highmir.twByte w 40)
+  (if (or (= op @highmir.PUlt) (= op @highmir.PSlt)) (do (call @highmir.twStr w (text "< "))))
+  (if (or (= op @highmir.PUle) (= op @highmir.PSle)) (do (call @highmir.twStr w (text "<= "))))
+  (if (= op @highmir.PEq) (do (call @highmir.twStr w (text "= "))))
+  (if (= op @highmir.PNe) (do (call @highmir.twStr w (text "!= "))))
+  (if (= op @highmir.PAnd) (do (call @highmir.twStr w (text "and "))))
+  (if (= op @highmir.POr) (do (call @highmir.twStr w (text "or "))))
+  (call @highmir.twPred w g a (add.wrap depth 1))
+  (call @highmir.twByte w 32)
+  (call @highmir.twPred w g b (add.wrap depth 1))
+  (call @highmir.twByte w 41)
+  (ret))
+
+(func @highmir.twType {:params [[w (ptr @highmir.TextWriter)] [g (ptr @highmir.Graph)] [ty u32] [depth u32]] :effects [State]}
+  (if (or (= ty 0) (> depth @highmir.MaxDepth)) (do
+    (call @highmir.twStr w (text "unit"))
+    (ret)))
+  (if (= ty @highmir.TBool) (do (call @highmir.twStr w (text "bool")) (ret)))
+  (if (= ty @highmir.TStr) (do (call @highmir.twStr w (text "str")) (ret)))
+  (if (= ty @highmir.TBytes) (do (call @highmir.twStr w (text "bytes")) (ret)))
+  (if (= ty @highmir.TF32) (do (call @highmir.twStr w (text "f32")) (ret)))
+  (if (= ty @highmir.TF64) (do (call @highmir.twStr w (text "f64")) (ret)))
+  (if (call @highmir.IsInt ty) (do
+    (call @highmir.twStr w (call @highmir.IntName ty))
+    (ret)))
+  (let t (ptr @highmir.Type) (addr g .Types [ty]))
+  (let k u8 (load (addr t .Kind)))
+  (let el u32 (load (addr t .Elem)))
+  (let ln u32 (load (addr t .Len)))
+  (let pr u32 (load (addr t .Pred)))
+  (if (= k @highmir.TKPtr) (do
+    (call @highmir.twStr w (text "(ptr "))
+    (call @highmir.twType w g el (add.wrap depth 1))
+    (call @highmir.twByte w 41)
+    (ret)))
+  (if (= k @highmir.TKSlice) (do
+    (call @highmir.twStr w (text "(slice "))
+    (call @highmir.twType w g el (add.wrap depth 1))
+    (call @highmir.twByte w 41)
+    (ret)))
+  (if (= k @highmir.TKArray) (do
+    (call @highmir.twStr w (text "(array "))
+    (call @highmir.twType w g el (add.wrap depth 1))
+    (call @highmir.twByte w 32)
+    (call @highmir.twU64 w (convert.wrap ln))
+    (call @highmir.twByte w 41)
+    (ret)))
+  (if (= k @highmir.TKRefined) (do
+    (call @highmir.twStr w (text "(refine "))
+    (call @highmir.twType w g el (add.wrap depth 1))
+    (call @highmir.twByte w 32)
+    (call @highmir.twPred w g pr (add.wrap depth 1))
+    (call @highmir.twByte w 41)
+    (ret)))
+  (if (= k @highmir.TKStruct) (do
+    (call @highmir.twStr w (text "(struct"))
+    (loop [[i u32 0]]
+      (if (>= i ln) (do (break)))
+      (call @highmir.twByte w 32)
+      (let ft u32 (load (addr g .Args [(add.wrap pr i)])))
+      (call @highmir.twType w g ft (add.wrap depth 1))
+      (next (add.wrap i 1)))
+    (call @highmir.twByte w 41)
+    (ret)))
+  (if (= k @highmir.TKVec) (do
+    (call @highmir.twStr w (text "(array "))
+    (call @highmir.twType w g el (add.wrap depth 1))
+    (call @highmir.twByte w 32)
+    (call @highmir.twU64 w (convert.wrap ln))
+    (call @highmir.twByte w 41)
+    (ret)))
+  (if (= k @highmir.TKNamed) (do
+    (call @highmir.twByte w 64)
+    (let off usize (convert.wrap pr))
+    (let end usize (add.wrap off (convert.wrap ln)))
+    (let nslice (slice u8) (slice (addr g .Names) off end end))
+    (call @highmir.twBytes w nslice)
+    (ret)))
+  (call @highmir.twStr w (text "unit"))
+  (ret))
+
+(func @highmir.twEffects {:params [[w (ptr @highmir.TextWriter)] [mask u32]] :effects [State]}
+  (call @highmir.twByte w 91)
+  (let c0 u32
+    (if (!= (bit_and mask @highmir.EffAlloc) 0)
+      (do (call @highmir.twStr w (text "Alloc")) (yield 1))
+      (do (yield 0))))
+  (let c1 u32
+    (if (!= (bit_and mask @highmir.EffState) 0)
+      (do
+        (if (> c0 0) (do (call @highmir.twByte w 32)))
+        (call @highmir.twStr w (text "State"))
+        (yield (add.wrap c0 1)))
+      (do (yield c0))))
+  (if (!= (bit_and mask @highmir.EffUnsafe) 0) (do
+    (if (> c1 0) (do (call @highmir.twByte w 32)))
+    (call @highmir.twStr w (text "Unsafe"))))
+  (call @highmir.twByte w 93)
+  (ret))
+
+(func @highmir.twBinOpName {:params [[w (ptr @highmir.TextWriter)] [op u8] [mode u8]] :effects [State]}
+  (if (= op @highmir.NAdd) (do
+    (if (= mode @highmir.ModeTrap) (do (call @highmir.twStr w (text "add.trap"))) (do (call @highmir.twStr w (text "add.wrap"))))
+    (ret)))
+  (if (= op @highmir.NSub) (do
+    (if (= mode @highmir.ModeTrap) (do (call @highmir.twStr w (text "sub.trap"))) (do (call @highmir.twStr w (text "sub.wrap"))))
+    (ret)))
+  (if (= op @highmir.NMul) (do
+    (if (= mode @highmir.ModeTrap) (do (call @highmir.twStr w (text "mul.trap"))) (do (call @highmir.twStr w (text "mul.wrap"))))
+    (ret)))
+  (if (= op @highmir.NDiv) (do (call @highmir.twStr w (text "div")) (ret)))
+  (if (= op @highmir.NRem) (do (call @highmir.twStr w (text "rem")) (ret)))
+  (if (= op @highmir.NBand) (do (call @highmir.twStr w (text "bit_and")) (ret)))
+  (if (= op @highmir.NBor) (do (call @highmir.twStr w (text "bit_or")) (ret)))
+  (if (= op @highmir.NBxor) (do (call @highmir.twStr w (text "bit_xor")) (ret)))
+  (if (= op @highmir.NShl) (do (call @highmir.twStr w (text "shl")) (ret)))
+  (if (= op @highmir.NShr) (do (call @highmir.twStr w (text "shr")) (ret)))
+  (if (= op @highmir.NAnd) (do (call @highmir.twStr w (text "and")) (ret)))
+  (if (= op @highmir.NOr) (do (call @highmir.twStr w (text "or")) (ret)))
+  (if (= op @highmir.NEq) (do (call @highmir.twStr w (text "=")) (ret)))
+  (if (= op @highmir.NNe) (do (call @highmir.twStr w (text "!=")) (ret)))
+  (if (or (= op @highmir.NUlt) (= op @highmir.NSlt)) (do (call @highmir.twStr w (text "<")) (ret)))
+  (if (or (= op @highmir.NUle) (= op @highmir.NSle)) (do (call @highmir.twStr w (text "<=")) (ret)))
+  (if (= op @highmir.NFAdd) (do (call @highmir.twStr w (text "fadd")) (ret)))
+  (if (= op @highmir.NFSub) (do (call @highmir.twStr w (text "fsub")) (ret)))
+  (if (= op @highmir.NFMul) (do (call @highmir.twStr w (text "fmul")) (ret)))
+  (if (= op @highmir.NFDiv) (do (call @highmir.twStr w (text "fdiv")) (ret)))
+  (if (= op @highmir.NFEq) (do (call @highmir.twStr w (text "feq")) (ret)))
+  (if (= op @highmir.NFLt) (do (call @highmir.twStr w (text "flt")) (ret)))
+  (if (= op @highmir.NFLe) (do (call @highmir.twStr w (text "fle")) (ret)))
+  (if (= op @highmir.NElem) (do (call @highmir.twStr w (text "elem")) (ret)))
+  (if (= op @highmir.NCopy) (do (call @highmir.twStr w (text "copy")) (ret)))
+  (if (= op @highmir.NNewSlice) (do (call @highmir.twStr w (text "new_slice")) (ret)))
+  (if (= op @highmir.NRead) (do (call @highmir.twStr w (text "read")) (ret)))
+  (ret))
+
+(func @highmir.isBinOp {:params [[op u8]] :ret bool}
+  (if (or (<= @highmir.NUlt op @highmir.NOr)
+          (or (= op @highmir.NRem)
+              (or (<= @highmir.NSlt op @highmir.NBxor)
+                  (or (= op @highmir.NShl)
+                      (or (= op @highmir.NShr)
+                          (or (<= @highmir.NFAdd op @highmir.NFLe)
+                              (or (= op @highmir.NElem)
+                                  (or (= op @highmir.NCopy)
+                                      (or (= op @highmir.NNewSlice) (= op @highmir.NRead)))))))))) (do
+    (ret true)))
+  (ret false))
+
+(func @highmir.twNode {:params [[w (ptr @highmir.TextWriter)] [g (ptr @highmir.Graph)] [nid u32] [depth u32]] :effects [State]}
+  (if (> depth @highmir.MaxDepth) (do (ret)))
+  (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+  (let op u8 (load (addr nd .Op)))
+  (let mode u8 (load (addr nd .Mode)))
+  (let dst u32 (load (addr nd .Dst)))
+  (let a u32 (load (addr nd .A)))
+  (let b u32 (load (addr nd .B)))
+  (let c u32 (load (addr nd .C)))
+  (let imm u32 (load (addr nd .Imm)))
+  (let high u32 (load (addr nd .High)))
+
+  (call @highmir.twIndent w depth)
+
+  ; Terminators & void statements
+  (if (= op @highmir.NRet) (do
+    (if (= a 0)
+      (do (call @highmir.twStr w (text "(ret)\n")))
+      (do
+        (call @highmir.twStr w (text "(ret "))
+        (call @highmir.twVal w g a)
+        (call @highmir.twStr w (text ")\n"))))
+    (ret)))
+
+  (if (= op @highmir.NYield) (do
+    (if (= a 0)
+      (do (call @highmir.twStr w (text "(yield)\n")))
+      (do
+        (call @highmir.twStr w (text "(yield "))
+        (call @highmir.twVal w g a)
+        (call @highmir.twStr w (text ")\n"))))
+    (ret)))
+
+  (if (= op @highmir.NBreak) (do
+    (if (= a 0)
+      (do (call @highmir.twStr w (text "(break)\n")))
+      (do
+        (call @highmir.twStr w (text "(break "))
+        (call @highmir.twVal w g a)
+        (call @highmir.twStr w (text ")\n"))))
+    (ret)))
+
+  (if (= op @highmir.NNext) (do
+    (call @highmir.twStr w (text "(next"))
+    (let start u32 (load (addr nd .ArgStart)))
+    (let cnt u32 (load (addr nd .ArgCount)))
+    (loop [[i u32 0]]
+      (if (>= i cnt) (do (break)))
+      (call @highmir.twByte w 32)
+      (call @highmir.twVal w g (load (addr g .Args [(add.wrap start i)])))
+      (next (add.wrap i 1)))
+    (call @highmir.twStr w (text ")\n"))
+    (ret)))
+
+  (if (= op @highmir.NStore) (do
+    (call @highmir.twStr w (text "(store "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 32)
+    (call @highmir.twVal w g b)
+    (call @highmir.twStr w (text ")\n"))
+    (ret)))
+
+  (if (= op @highmir.NWrite) (do
+    (call @highmir.twStr w (text "(write "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 32)
+    (call @highmir.twVal w g b)
+    (call @highmir.twByte w 32)
+    (call @highmir.twVal w g c)
+    (call @highmir.twStr w (text ")\n"))
+    (ret)))
+
+  ; Open (let vN T ...) if dst != 0
+  (if (!= dst 0) (do
+    (call @highmir.twStr w (text "(let "))
+    (call @highmir.twVal w g dst)
+    (call @highmir.twByte w 32)
+    (call @highmir.twType w g (call @highmir.Graph.TypeOf g dst) 0)
+    (call @highmir.twByte w 32)))
+
+  ; Emit operation expression
+  (if (= op @highmir.NConst) (do
+    (let dty u32 (call @highmir.Graph.TypeOf g dst))
+    (let val u64 (call @highmir.join imm high))
+    (if (= dty @highmir.TBool)
+      (do
+        (if (= val 0)
+          (do (call @highmir.twStr w (text "(const false)")))
+          (do (call @highmir.twStr w (text "(const true)")))))
+      (do
+        (if (call @highmir.IsFloat dty)
+          (do
+            (call @highmir.twStr w (text "(const.bits "))
+            (call @highmir.twU64 w val)
+            (call @highmir.twByte w 41))
+          (do
+            (call @highmir.twStr w (text "(const "))
+            (call @highmir.twU64 w val)
+            (call @highmir.twByte w 41)))))))
+
+  (if (= op @highmir.NText) (do
+    (call @highmir.twStr w (text "(text "))
+    (let off usize (convert.wrap imm))
+    (let end usize (add.wrap off (convert.wrap high)))
+    (let tslice (slice u8) (slice (addr g .Texts) off end end))
+    (call @highmir.twEscapedBytes w tslice)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NZero) (do (call @highmir.twStr w (text "(zero)"))))
+  (if (= op @highmir.NNew) (do (call @highmir.twStr w (text "(new)"))))
+  (if (= op @highmir.NAlloc) (do (call @highmir.twStr w (text "(alloc)"))))
+
+  (if (call @highmir.isBinOp op) (do
+    (call @highmir.twByte w 40)
+    (call @highmir.twBinOpName w op mode)
+    (call @highmir.twByte w 32)
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 32)
+    (call @highmir.twVal w g b)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NNot) (do
+    (call @highmir.twStr w (text "(not "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NBnot) (do
+    (call @highmir.twStr w (text "(bit_not "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NRefine) (do
+    (call @highmir.twStr w (text "(refine "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NConv) (do
+    (if (= mode @highmir.ModeTrap)
+      (do (call @highmir.twStr w (text "(convert.trap ")))
+      (do (call @highmir.twStr w (text "(convert.wrap "))))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NFConv) (do
+    (call @highmir.twStr w (text "(fconvert "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NBits) (do
+    (call @highmir.twStr w (text "(reinterpret "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NLoad) (do
+    (call @highmir.twStr w (text "(load "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NBytesOf) (do
+    (call @highmir.twStr w (text "(bytes_of "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NStrOf) (do
+    (call @highmir.twStr w (text "(str_of "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NField) (do
+    (call @highmir.twStr w (text "(field "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 32)
+    (call @highmir.twU64 w (convert.wrap imm))
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NWith) (do
+    (call @highmir.twStr w (text "(with "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 32)
+    (call @highmir.twU64 w (convert.wrap imm))
+    (call @highmir.twByte w 32)
+    (call @highmir.twVal w g b)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NWithElem) (do
+    (call @highmir.twStr w (text "(with_elem "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twByte w 32)
+    (call @highmir.twVal w g b)
+    (call @highmir.twByte w 32)
+    (call @highmir.twVal w g c)
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NMake) (do
+    (call @highmir.twStr w (text "(make"))
+    (let start u32 (load (addr nd .ArgStart)))
+    (let cnt u32 (load (addr nd .ArgCount)))
+    (loop [[i u32 0]]
+      (if (>= i cnt) (do (break)))
+      (call @highmir.twByte w 32)
+      (call @highmir.twVal w g (load (addr g .Args [(add.wrap start i)])))
+      (next (add.wrap i 1)))
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NSlice) (do
+    (call @highmir.twStr w (text "(slice "))
+    (call @highmir.twVal w g a)
+    (let start u32 (load (addr nd .ArgStart)))
+    (let cnt u32 (load (addr nd .ArgCount)))
+    (loop [[i u32 0]]
+      (if (>= i cnt) (do (break)))
+      (call @highmir.twByte w 32)
+      (call @highmir.twVal w g (load (addr g .Args [(add.wrap start i)])))
+      (next (add.wrap i 1)))
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NAddr) (do
+    (call @highmir.twStr w (text "(addr "))
+    (call @highmir.twVal w g a)
+    (let start u32 (load (addr nd .ArgStart)))
+    (let cnt u32 (load (addr nd .ArgCount)))
+    (loop [[i u32 0]]
+      (if (>= i cnt) (do (break)))
+      (call @highmir.twStr w (text " ["))
+      (call @highmir.twVal w g (load (addr g .Args [(add.wrap start i)])))
+      (call @highmir.twByte w 93)
+      (next (add.wrap i 1)))
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NCall) (do
+    (call @highmir.twStr w (text "(call @"))
+    (let callee u32 (load (addr nd .Callee)))
+    (call @highmir.twBytes w (call @highmir.Graph.Name g callee))
+    (let start u32 (load (addr nd .ArgStart)))
+    (let cnt u32 (load (addr nd .ArgCount)))
+    (loop [[i u32 0]]
+      (if (>= i cnt) (do (break)))
+      (call @highmir.twByte w 32)
+      (call @highmir.twVal w g (load (addr g .Args [(add.wrap start i)])))
+      (next (add.wrap i 1)))
+    (call @highmir.twByte w 41)))
+
+  (if (= op @highmir.NIf) (do
+    (call @highmir.twStr w (text "(if "))
+    (call @highmir.twVal w g a)
+    (call @highmir.twStr w (text " (do\n"))
+    (call @highmir.twRegion w g (load (addr nd .Then)) (add.wrap depth 1))
+    (call @highmir.twIndent w depth)
+    (let elseR u32 (load (addr nd .Else)))
+    (if (= elseR 0)
+      (do (call @highmir.twStr w (text "))")))
+      (do
+        (call @highmir.twStr w (text ") (do\n"))
+        (call @highmir.twRegion w g elseR (add.wrap depth 1))
+        (call @highmir.twIndent w depth)
+        (call @highmir.twStr w (text "))"))))))
+
+  (if (= op @highmir.NLoop) (do
+    (call @highmir.twStr w (text "(loop ["))
+    (let start u32 (load (addr nd .ArgStart)))
+    (let cnt u32 (load (addr nd .ArgCount)))
+    (loop [[i u32 0]]
+      (if (>= i cnt) (do (break)))
+      (if (> i 0) (do (call @highmir.twByte w 32)))
+      (let initV u32 (load (addr g .Args [(add.wrap start i)])))
+      (let carryV u32 (load (addr g .Args [(add.wrap (add.wrap start cnt) i)])))
+      (call @highmir.twByte w 91)
+      (call @highmir.twVal w g carryV)
+      (call @highmir.twByte w 32)
+      (call @highmir.twType w g (call @highmir.Graph.TypeOf g carryV) 0)
+      (call @highmir.twByte w 32)
+      (call @highmir.twVal w g initV)
+      (call @highmir.twByte w 93)
+      (next (add.wrap i 1)))
+    (call @highmir.twStr w (text "]\n"))
+    (call @highmir.twRegion w g (load (addr nd .Then)) (add.wrap depth 1))
+    (call @highmir.twIndent w depth)
+    (call @highmir.twByte w 41)))
+
+  (if (!= dst 0) (do (call @highmir.twByte w 41)))
+  (call @highmir.twByte w 10)
+  (ret))
+
+(func @highmir.twRegion {:params [[w (ptr @highmir.TextWriter)] [g (ptr @highmir.Graph)] [r u32] [depth u32]] :effects [State]}
+  (if (or (= r 0) (> depth @highmir.MaxDepth)) (do (ret)))
+  (let reg (ptr @highmir.Region) (addr g .Regions [r]))
+  (let first u32 (load (addr reg .First)))
+  (loop [[nid u32 first]]
+    (if (= nid 0) (do (break)))
+    (call @highmir.twNode w g nid depth)
+    (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+    (next (load (addr nd .Next))))
+  (ret))
+
+(func @highmir.twFunc {:params [[w (ptr @highmir.TextWriter)] [g (ptr @highmir.Graph)] [f u32]] :effects [State]}
+  (let fn (ptr @highmir.Func) (addr g .Funcs [f]))
+  (call @highmir.twStr w (text "(func @"))
+  (call @highmir.twBytes w (call @highmir.Graph.Name g f))
+  (call @highmir.twStr w (text " {"))
+  (let pcnt u32 (load (addr fn .ParamCount)))
+  (let rty u32 (load (addr fn .Result)))
+  (let eff u32 (load (addr fn .Effects)))
+  (let f0 u32
+    (if (> pcnt 0)
+      (do
+        (call @highmir.twStr w (text ":params ["))
+        (loop [[i u32 0]]
+          (if (>= i pcnt) (do (break)))
+          (if (> i 0) (do (call @highmir.twByte w 32)))
+          (let pv u32 (call @highmir.Graph.Param g f i))
+          (call @highmir.twByte w 91)
+          (call @highmir.twVal w g pv)
+          (call @highmir.twByte w 32)
+          (call @highmir.twType w g (call @highmir.Graph.TypeOf g pv) 0)
+          (call @highmir.twByte w 93)
+          (next (add.wrap i 1)))
+        (call @highmir.twByte w 93)
+        (yield 1))
+      (do (yield 0))))
+  (let f1 u32
+    (if (!= rty 0)
+      (do
+        (if (> f0 0) (do (call @highmir.twByte w 32)))
+        (call @highmir.twStr w (text ":ret "))
+        (call @highmir.twType w g rty 0)
+        (yield (add.wrap f0 1)))
+      (do (yield f0))))
+  (if (!= eff 0) (do
+    (if (> f1 0) (do (call @highmir.twByte w 32)))
+    (call @highmir.twStr w (text ":effects "))
+    (call @highmir.twEffects w eff)))
+  (call @highmir.twStr w (text "}\n"))
+  (call @highmir.twRegion w g (load (addr fn .Body)) 1)
+  (call @highmir.twStr w (text ")\n"))
+  (ret))
+
+; PrintGraph writes the canonical .fms text of all functions in g into out.
+; Returns the number of bytes written (0 if out overflowed).
+(func @highmir.PrintGraph {:params [[g (ptr @highmir.Graph)] [out (slice u8)]] :ret usize :effects [Alloc State]}
+  (let w (ptr @highmir.TextWriter) (new))
+  (store (addr w .Buf) out)
+  (let fcnt u32 (load (addr g .FuncCount)))
+  (loop [[f u32 0]]
+    (if (>= f fcnt) (do (break)))
+    (if (> f 0) (do (call @highmir.twByte w 10)))
+    (call @highmir.twFunc w g f)
+    (next (add.wrap f 1)))
+  (if (load (addr w .Full)) (do (ret 0)))
+  (ret (load (addr w .Pos))))

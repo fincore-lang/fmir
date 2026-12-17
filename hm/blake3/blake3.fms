@@ -1,0 +1,667 @@
+; Package blake3: the BLAKE3 hash, unkeyed mode, 32-byte output.
+; One call hashes one whole message. Nothing is allocated: every value is an array value.
+; The bytes of the digest.
+(const @blake3.Size usize 32)
+; The bytes of one chunk, a leaf of the tree.
+(const @blake3.ChunkLen usize 1024)
+; The largest remainder of a length modulo ChunkLen.
+(const @blake3.ChunkLast usize 1023)
+; The bytes of one block, the input of one compression.
+(const @blake3.BlockLen usize 64)
+; The largest remainder of a length modulo BlockLen.
+(const @blake3.BlockLast usize 63)
+; The bytes of a word and the bits of a byte.
+(const @blake3.WordBytes usize 4)
+(const @blake3.ByteBits usize 8)
+; The words of a block and of the state of a compression.
+(const @blake3.BlockWords usize 16)
+; The words of a chaining value.
+(const @blake3.CvWords usize 8)
+; The words of the initial value that the state takes after the chaining value.
+(const @blake3.IvTail usize 4)
+; The rounds of one compression.
+(const @blake3.Rounds u32 7)
+; The bits of a word, and the mask of a shift amount below them.
+(const @blake3.WordBits u32 32)
+(const @blake3.ShiftMask u32 31)
+; The rotations of the mixing function, in order.
+(const @blake3.Rot1 u32 16)
+(const @blake3.Rot2 u32 12)
+(const @blake3.Rot3 u32 8)
+(const @blake3.Rot4 u32 7)
+; The flags of a compression.
+(const @blake3.FlagChunkStart u32 1)
+(const @blake3.FlagChunkEnd u32 2)
+(const @blake3.FlagParent u32 4)
+(const @blake3.FlagRoot u32 8)
+; No flag.
+(const @blake3.NoFlags u32 0)
+; The subtrees that wait for a merge: enough for 2^64 bytes.
+(const @blake3.MaxTreeDepth usize 54)
+; The bytes of the largest input of a test.
+(const @blake3_test.MaxInput usize 102400)
+; The input byte i is i mod Pattern.
+(const @blake3_test.Pattern usize 251)
+; The hexadecimal digits of a byte, and the bits of one digit.
+(const @blake3_test.DigitsPerByte usize 2)
+(const @blake3_test.DigitBits u8 4)
+(const @blake3_test.DigitMask u8 15)
+
+; The result of merging a new chaining value into the tree: the new top and the merged value.
+(type @blake3.Merge (struct [Top usize] [Cv (array u32 @blake3.CvWords)]))
+; The subtrees that wait for a merge: Cv[0..Top) are their chaining values, the oldest first.
+(type @blake3.Tree (struct [Cv (array (array u32 @blake3.CvWords) @blake3.MaxTreeDepth)] [Top usize]))
+
+; The initial value, the same as that of SHA-256
+; (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19).
+(const @blake3.iv (array u32 @blake3.CvWords) [1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225])
+; The permutation of the message words between two rounds: word i of the next round is word
+; perm[i] of this round.
+(const @blake3.perm (array u8 @blake3.BlockWords) [2 6 3 10 7 0 4 13 1 11 12 5 9 14 15 8])
+
+; rotr rotates the word x right by n bits, n taken modulo 32. It is total: for n = 0 both
+; shifts are 0.
+(func @blake3.rotr {:params [[x u32] [n u32]] :ret u32}
+  (let right u32 (bit_and n @blake3.ShiftMask))
+  (let left u32 (bit_and (sub.wrap @blake3.WordBits right) @blake3.ShiftMask))
+  (ret (bit_or (shr x right) (shl x left))))
+
+; mix is the function G of BLAKE3: it mixes the message words x and y into the words a, b, c
+; and d of the state v.
+(func @blake3.mix {:params [[v (array u32 @blake3.BlockWords)] [a (refine usize (ult self @blake3.BlockWords))] [b (refine usize (ult self @blake3.BlockWords))] [c (refine usize (ult self @blake3.BlockWords))] [d (refine usize (ult self @blake3.BlockWords))] [x u32] [y u32]] :ret (array u32 @blake3.BlockWords)}
+  (let r1 u32 (const @blake3.Rot1))
+  (let r2 u32 (const @blake3.Rot2))
+  (let r3 u32 (const @blake3.Rot3))
+  (let r4 u32 (const @blake3.Rot4))
+  (let va u32 (elem v a))
+  (let vb u32 (elem v b))
+  (let vc u32 (elem v c))
+  (let vd u32 (elem v d))
+  (let a1 u32 (add.wrap (add.wrap va vb) x))
+  (let dx1 u32 (bit_xor vd a1))
+  (let d1 u32 (call @blake3.rotr dx1 r1))
+  (let c1 u32 (add.wrap vc d1))
+  (let bx1 u32 (bit_xor vb c1))
+  (let b1 u32 (call @blake3.rotr bx1 r2))
+  (let a2 u32 (add.wrap (add.wrap a1 b1) y))
+  (let dx2 u32 (bit_xor d1 a2))
+  (let d2 u32 (call @blake3.rotr dx2 r3))
+  (let c2 u32 (add.wrap c1 d2))
+  (let bx2 u32 (bit_xor b1 c2))
+  (let b2 u32 (call @blake3.rotr bx2 r4))
+  (let wa (array u32 @blake3.BlockWords) (with_elem v a a2))
+  (let wb (array u32 @blake3.BlockWords) (with_elem wa b b2))
+  (let wc (array u32 @blake3.BlockWords) (with_elem wb c c2))
+  (let wd (array u32 @blake3.BlockWords) (with_elem wc d d2))
+  (ret wd))
+
+; permute gives the message words of the next round.
+(func @blake3.permute {:params [[m (array u32 @blake3.BlockWords)]] :ret (array u32 @blake3.BlockWords) :effects [State]}
+  (let none (array u32 @blake3.BlockWords) (zero))
+  (let start usize (const 0))
+  (let out (array u32 @blake3.BlockWords) (loop [[i usize start] [acc (array u32 @blake3.BlockWords) none]]
+    (if (ule @blake3.BlockWords i) (do (break acc)))
+    (let from u8 (var_get @blake3.perm [i]))
+    (let k usize (convert.wrap from))
+    (let word u32 (elem m k))
+    (let next (array u32 @blake3.BlockWords) (with_elem acc i word))
+    (next (add.wrap i 1) next)))
+  (ret out))
+
+; round is one round of a compression: four mixes of the columns of the state, then four of
+; its diagonals, with the message words m in pairs.
+(func @blake3.round {:params [[v (array u32 @blake3.BlockWords)] [m (array u32 @blake3.BlockWords)]] :ret (array u32 @blake3.BlockWords)}
+  (let n0 usize (const 0))
+  (let n1 usize (const 1))
+  (let n2 usize (const 2))
+  (let n3 usize (const 3))
+  (let n4 usize (const 4))
+  (let n5 usize (const 5))
+  (let n6 usize (const 6))
+  (let n7 usize (const 7))
+  (let n8 usize (const 8))
+  (let n9 usize (const 9))
+  (let n10 usize (const 10))
+  (let n11 usize (const 11))
+  (let n12 usize (const 12))
+  (let n13 usize (const 13))
+  (let n14 usize (const 14))
+  (let n15 usize (const 15))
+  (let i0 (refine usize (ult self @blake3.BlockWords)) (refine n0))
+  (let i1 (refine usize (ult self @blake3.BlockWords)) (refine n1))
+  (let i2 (refine usize (ult self @blake3.BlockWords)) (refine n2))
+  (let i3 (refine usize (ult self @blake3.BlockWords)) (refine n3))
+  (let i4 (refine usize (ult self @blake3.BlockWords)) (refine n4))
+  (let i5 (refine usize (ult self @blake3.BlockWords)) (refine n5))
+  (let i6 (refine usize (ult self @blake3.BlockWords)) (refine n6))
+  (let i7 (refine usize (ult self @blake3.BlockWords)) (refine n7))
+  (let i8 (refine usize (ult self @blake3.BlockWords)) (refine n8))
+  (let i9 (refine usize (ult self @blake3.BlockWords)) (refine n9))
+  (let i10 (refine usize (ult self @blake3.BlockWords)) (refine n10))
+  (let i11 (refine usize (ult self @blake3.BlockWords)) (refine n11))
+  (let i12 (refine usize (ult self @blake3.BlockWords)) (refine n12))
+  (let i13 (refine usize (ult self @blake3.BlockWords)) (refine n13))
+  (let i14 (refine usize (ult self @blake3.BlockWords)) (refine n14))
+  (let i15 (refine usize (ult self @blake3.BlockWords)) (refine n15))
+  (let m0 u32 (elem m n0))
+  (let m1 u32 (elem m n1))
+  (let m2 u32 (elem m n2))
+  (let m3 u32 (elem m n3))
+  (let m4 u32 (elem m n4))
+  (let m5 u32 (elem m n5))
+  (let m6 u32 (elem m n6))
+  (let m7 u32 (elem m n7))
+  (let m8 u32 (elem m n8))
+  (let m9 u32 (elem m n9))
+  (let m10 u32 (elem m n10))
+  (let m11 u32 (elem m n11))
+  (let m12 u32 (elem m n12))
+  (let m13 u32 (elem m n13))
+  (let m14 u32 (elem m n14))
+  (let m15 u32 (elem m n15))
+  (let col0 (array u32 @blake3.BlockWords) (call @blake3.mix v i0 i4 i8 i12 m0 m1))
+  (let col1 (array u32 @blake3.BlockWords) (call @blake3.mix col0 i1 i5 i9 i13 m2 m3))
+  (let col2 (array u32 @blake3.BlockWords) (call @blake3.mix col1 i2 i6 i10 i14 m4 m5))
+  (let col3 (array u32 @blake3.BlockWords) (call @blake3.mix col2 i3 i7 i11 i15 m6 m7))
+  (let dia0 (array u32 @blake3.BlockWords) (call @blake3.mix col3 i0 i5 i10 i15 m8 m9))
+  (let dia1 (array u32 @blake3.BlockWords) (call @blake3.mix dia0 i1 i6 i11 i12 m10 m11))
+  (let dia2 (array u32 @blake3.BlockWords) (call @blake3.mix dia1 i2 i7 i8 i13 m12 m13))
+  (let dia3 (array u32 @blake3.BlockWords) (call @blake3.mix dia2 i3 i4 i9 i14 m14 m15))
+  (ret dia3))
+
+; compress compresses one block into the chaining value cv and returns the first 8 output words.
+; counter is the number of the chunk (0 for a parent), len the bytes of the block, flags the
+; flags of the compression.
+(func @blake3.compress {:params [[cv (array u32 @blake3.CvWords)] [block (array u32 @blake3.BlockWords)] [counter u64] [len u32] [flags u32]] :ret (array u32 @blake3.CvWords) :effects [State]}
+  (let k0 usize (const 0))
+  (let k1 usize (const 1))
+  (let k2 usize (const 2))
+  (let k3 usize (const 3))
+  (let k4 usize (const 4))
+  (let k5 usize (const 5))
+  (let k6 usize (const 6))
+  (let k7 usize (const 7))
+  (let cv0 u32 (elem cv k0))
+  (let cv1 u32 (elem cv k1))
+  (let cv2 u32 (elem cv k2))
+  (let cv3 u32 (elem cv k3))
+  (let cv4 u32 (elem cv k4))
+  (let cv5 u32 (elem cv k5))
+  (let cv6 u32 (elem cv k6))
+  (let cv7 u32 (elem cv k7))
+  (let iv0 u32 (var_get @blake3.iv [0]))
+  (let iv1 u32 (var_get @blake3.iv [1]))
+  (let iv2 u32 (var_get @blake3.iv [2]))
+  (let iv3 u32 (var_get @blake3.iv [3]))
+  (let low u32 (convert.wrap counter))
+  (let high u32 (convert.wrap (shr counter 32)))
+  (let state (array u32 @blake3.BlockWords) (make cv0 cv1 cv2 cv3 cv4 cv5 cv6 cv7 iv0 iv1 iv2 iv3 low high len flags))
+  (let first u32 (const 0))
+  (let mixed (array u32 @blake3.BlockWords) (loop [[r u32 first] [v (array u32 @blake3.BlockWords) state] [m (array u32 @blake3.BlockWords) block]]
+    (if (ule @blake3.Rounds r) (do (break v)))
+    (let after (array u32 @blake3.BlockWords) (call @blake3.round v m))
+    (let perm (array u32 @blake3.BlockWords) (call @blake3.permute m))
+    (next (add.wrap r 1) after perm)))
+  (let none (array u32 @blake3.CvWords) (zero))
+  (let start usize (const 0))
+  (let out (array u32 @blake3.CvWords) (loop [[i usize start] [acc (array u32 @blake3.CvWords) none]]
+    (if (ule @blake3.CvWords i) (do (break acc)))
+    (let lo u32 (elem mixed i))
+    (let hi u32 (elem mixed (add.wrap i @blake3.CvWords)))
+    (let next (array u32 @blake3.CvWords) (with_elem acc i (bit_xor lo hi)))
+    (next (add.wrap i 1) next)))
+  (ret out))
+
+; parent gives the chaining value of a parent node with the children l and r.
+(func @blake3.parent {:params [[l (array u32 @blake3.CvWords)] [r (array u32 @blake3.CvWords)] [flags u32]] :ret (array u32 @blake3.CvWords) :effects [State]}
+  (let none (array u32 @blake3.BlockWords) (zero))
+  (let start usize (const 0))
+  (let block (array u32 @blake3.BlockWords) (loop [[i usize start] [acc (array u32 @blake3.BlockWords) none]]
+    (if (ule @blake3.CvWords i) (do (break acc)))
+    (let left u32 (elem l i))
+    (let right u32 (elem r i))
+    (let withLeft (array u32 @blake3.BlockWords) (with_elem acc i left))
+    (let withRight (array u32 @blake3.BlockWords) (with_elem withLeft (add.wrap i @blake3.CvWords) right))
+    (next (add.wrap i 1) withRight)))
+  (let iv (array u32 @blake3.CvWords) (var_get @blake3.iv))
+  (let counter u64 (const 0))
+  (let blockLen usize (const @blake3.BlockLen))
+  (let len u32 (convert.wrap blockLen))
+  (let parentFlags u32 (bit_or flags @blake3.FlagParent))
+  (let cv (array u32 @blake3.CvWords) (call @blake3.compress iv block counter len parentFlags))
+  (ret cv))
+
+; chunk hashes one chunk: data has at most ChunkLen bytes, and counter is the number of the chunk
+; in the message. root is FlagRoot when the chunk is the whole message, NoFlags otherwise.
+(func @blake3.chunk {:params [[data (slice u8)] [counter u64] [root u32]] :ret (array u32 @blake3.CvWords) :effects [State]}
+  (let zero usize (const 0))
+  (let one usize (const 1))
+  (let blockLen usize (const @blake3.BlockLen))
+  (let noFlags u32 (const @blake3.NoFlags))
+  (let startFlag u32 (const @blake3.FlagChunkStart))
+  (let endFlags u32 (bit_or root @blake3.FlagChunkEnd))
+  (let noWords (array u32 @blake3.BlockWords) (zero))
+  (let n usize (field data 1))
+  (let full usize (div (add.wrap n @blake3.BlockLast) @blake3.BlockLen))
+  ; An empty chunk is one empty block.
+  (let blocks usize (if (eq full 0) (do (yield one)) (do (yield full))))
+  (let iv (array u32 @blake3.CvWords) (var_get @blake3.iv))
+  (let cv (array u32 @blake3.CvWords) (loop [[bi usize zero] [acc (array u32 @blake3.CvWords) iv]]
+    (if (ule blocks bi) (do (break acc)))
+    (let from usize (mul.wrap bi @blake3.BlockLen))
+    (let rest usize (sub.wrap n from))
+    (let len usize (if (ult @blake3.BlockLen rest) (do (yield blockLen)) (do (yield rest))))
+    ; The bytes of the block, little endian, into words; the words after len stay 0.
+    (let words (array u32 @blake3.BlockWords) (loop [[i usize zero] [w (array u32 @blake3.BlockWords) noWords]]
+      (if (ule len i) (do (break w)))
+      (let byte u8 (load (addr data [(add.wrap from i)])))
+      (let wi usize (div i @blake3.WordBytes))
+      (let shift u32 (convert.wrap (mul.wrap (rem i @blake3.WordBytes) @blake3.ByteBits)))
+      (let old u32 (elem w wi))
+      (let wide u32 (convert.wrap byte))
+      (let put (array u32 @blake3.BlockWords) (with_elem w wi (bit_or old (shl wide shift))))
+      (next (add.wrap i 1) put)))
+    (let first u32 (if (eq bi 0) (do (yield startFlag)) (do (yield noFlags))))
+    (let last u32 (if (eq (add.wrap bi 1) blocks) (do (yield endFlags)) (do (yield noFlags))))
+    (let len32 u32 (convert.wrap len))
+    (let flags u32 (bit_or first last))
+    (let after (array u32 @blake3.CvWords) (call @blake3.compress acc words counter len32 flags))
+    (next (add.wrap bi 1) after)))
+  (ret cv))
+
+; Sum returns the BLAKE3 hash of data, of any length.
+(func @blake3.Sum {:params [[data (slice u8)]] :ret (array u8 @blake3.Size) :effects [State]}
+  (let zero usize (const 0))
+  (let noFlags u32 (const @blake3.NoFlags))
+  (let rootFlag u32 (const @blake3.FlagRoot))
+  (let n usize (field data 1))
+  (let cv (array u32 @blake3.CvWords) (if (ule n @blake3.ChunkLen) (do
+    (let first u64 (const 0))
+    (let whole (array u32 @blake3.CvWords) (call @blake3.chunk data first rootFlag))
+    (yield whole)) (do
+    ; The tree keeps the roots of complete subtrees, one bit of the count of chunks per entry.
+    ; The last chunk stays outside, because only the final merge may set the root flag.
+    (let chunks usize (div (add.wrap n @blake3.ChunkLast) @blake3.ChunkLen))
+    (let empty @blake3.Tree (zero))
+    (let tree @blake3.Tree (loop [[ci usize zero] [t @blake3.Tree empty]]
+      (if (ule chunks (add.wrap ci 1)) (do (break t)))
+      (let from usize (mul.wrap ci @blake3.ChunkLen))
+      (let to usize (add.wrap from @blake3.ChunkLen))
+      (let part (slice u8) (slice data from to to))
+      (let counter u64 (convert.wrap ci))
+      (let c (array u32 @blake3.CvWords) (call @blake3.chunk part counter noFlags))
+      (let stack (array (array u32 @blake3.CvWords) @blake3.MaxTreeDepth) (field t .Cv))
+      (let top usize (field t .Top))
+      ; Every 0 bit at the bottom of the count of chunks so far is a merge.
+      (let count usize (add.wrap ci 1))
+      (let merged @blake3.Merge (loop [[step usize zero] [mtop usize top] [mcv (array u32 @blake3.CvWords) c] [total usize count]]
+        (let done bool (or (ule @blake3.MaxTreeDepth step) (or (ne (bit_and total 1) 0) (eq mtop 0))))
+        (if done (do
+          (let result @blake3.Merge (make mtop mcv))
+          (break result)))
+        (let below usize (sub.wrap mtop 1))
+        (let left (array u32 @blake3.CvWords) (elem stack below))
+        (let joined (array u32 @blake3.CvWords) (call @blake3.parent left mcv noFlags))
+        (next (add.wrap step 1) below joined (shr total 1))))
+      (let newTop usize (field merged .Top))
+      (let newCv (array u32 @blake3.CvWords) (field merged .Cv))
+      (let pushed @blake3.Tree (if (ult newTop @blake3.MaxTreeDepth) (do
+        (let grown (array (array u32 @blake3.CvWords) @blake3.MaxTreeDepth) (with_elem stack newTop newCv))
+        (let up @blake3.Tree (make grown (add.wrap newTop 1)))
+        (yield up)) (do (yield t))))
+      (next (add.wrap ci 1) pushed)))
+    (let lastFrom usize (mul.wrap (sub.wrap chunks 1) @blake3.ChunkLen))
+    (let lastPart (slice u8) (slice data lastFrom n n))
+    (let lastCounter u64 (convert.wrap (sub.wrap chunks 1)))
+    (let lastCv (array u32 @blake3.CvWords) (call @blake3.chunk lastPart lastCounter noFlags))
+    (let stack2 (array (array u32 @blake3.CvWords) @blake3.MaxTreeDepth) (field tree .Cv))
+    (let top2 usize (field tree .Top))
+    (let root (array u32 @blake3.CvWords) (loop [[step2 usize zero] [rtop usize top2] [rcv (array u32 @blake3.CvWords) lastCv]]
+      (if (or (ule @blake3.MaxTreeDepth step2) (eq rtop 0)) (do (break rcv)))
+      (let below2 usize (sub.wrap rtop 1))
+      (let flags u32 (if (eq below2 0) (do (yield rootFlag)) (do (yield noFlags))))
+      (let left2 (array u32 @blake3.CvWords) (elem stack2 below2))
+      (let joined2 (array u32 @blake3.CvWords) (call @blake3.parent left2 rcv flags))
+      (next (add.wrap step2 1) below2 joined2)))
+    (yield root))))
+  (let noBytes (array u8 @blake3.Size) (zero))
+  (let out (array u8 @blake3.Size) (loop [[i usize zero] [acc (array u8 @blake3.Size) noBytes]]
+    (if (ule @blake3.Size i) (do (break acc)))
+    (let word u32 (elem cv (div i @blake3.WordBytes)))
+    (let shift u32 (convert.wrap (mul.wrap (rem i @blake3.WordBytes) @blake3.ByteBits)))
+    (let byte u8 (convert.wrap (shr word shift)))
+    (let put (array u8 @blake3.Size) (with_elem acc i byte))
+    (next (add.wrap i 1) put)))
+  (ret out))
+
+; Tests. The input of the official test vectors: byte i is i mod 251. The expected digests come
+; from the official C implementation of BLAKE3 (crate blake3 1.8.7, portable code), see
+; hm/_work/b3ref; the 24 lengths of the original test and "abc" equal the values that the
+; original test took from the Python package blake3.
+; same says if the hexadecimal text want is the digest h, in lower case.
+(func @blake3_test.same {:params [[h (array u8 @blake3.Size)] [want str]] :ret bool}
+  (let digits str (text "0123456789abcdef"))
+  (let zero usize (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (if (ne (field want 1) (mul.wrap @blake3.Size @blake3_test.DigitsPerByte)) (do (ret false)))
+  (let equal bool (loop [[i usize zero]]
+    (if (ule @blake3.Size i) (do (break yes)))
+    (let byte u8 (elem h i))
+    (let highAt usize (convert.wrap (shr byte @blake3_test.DigitBits)))
+    (let lowAt usize (convert.wrap (bit_and byte @blake3_test.DigitMask)))
+    (let high u8 (elem digits highAt))
+    (let low u8 (elem digits lowAt))
+    (let at usize (mul.wrap i @blake3_test.DigitsPerByte))
+    (let wantHigh u8 (elem want at))
+    (let wantLow u8 (elem want (add.wrap at 1)))
+    (if (or (ne high wantHigh) (ne low wantLow)) (do (break no)))
+    (next (add.wrap i 1))))
+  (ret equal))
+
+; input gives the first n bytes of the input of the official test vectors.
+(func @blake3_test.input {:params [[n usize]] :ret (slice u8) :effects [Alloc State]}
+  (let max usize (const @blake3_test.MaxInput))
+  (let all (slice u8) (new_slice max max))
+  (let zero usize (const 0))
+  (loop [[i usize zero]]
+    (if (ule @blake3_test.MaxInput i) (do (break)))
+    (store (addr all [i]) (convert.wrap (rem i @blake3_test.Pattern)))
+    (next (add.wrap i 1)))
+  (let part (slice u8) (slice all zero n n))
+  (ret part))
+
+; check is 0 when the digest of the first n bytes of the input is want, 1 otherwise.
+(func @blake3_test.check {:params [[n usize] [want str]] :ret u8 :effects [Alloc State]}
+  (let data (slice u8) (call @blake3_test.input n))
+  (let h (array u8 @blake3.Size) (call @blake3.Sum data))
+  (let ok bool (call @blake3_test.same h want))
+  (if ok (do (ret 0)))
+  (ret 1))
+
+; The original test: 24 lengths and "abc"; the result is the number of wrong digests.
+(func @test.blake3.ReferenceVectors {:ret u8 :effects [Alloc State]}
+  (let fails0 u8 (const 0))
+  (let n0 usize (const 0))
+  (let want0 str (text "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"))
+  (let r0 u8 (call @blake3_test.check n0 want0))
+  (let fails1 u8 (add.wrap fails0 r0))
+  (let n1 usize (const 1))
+  (let want1 str (text "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"))
+  (let r1 u8 (call @blake3_test.check n1 want1))
+  (let fails2 u8 (add.wrap fails1 r1))
+  (let n3 usize (const 3))
+  (let want3 str (text "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f"))
+  (let r3 u8 (call @blake3_test.check n3 want3))
+  (let fails3 u8 (add.wrap fails2 r3))
+  (let n63 usize (const 63))
+  (let want63 str (text "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b"))
+  (let r63 u8 (call @blake3_test.check n63 want63))
+  (let fails4 u8 (add.wrap fails3 r63))
+  (let n64 usize (const 64))
+  (let want64 str (text "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"))
+  (let r64 u8 (call @blake3_test.check n64 want64))
+  (let fails5 u8 (add.wrap fails4 r64))
+  (let n65 usize (const 65))
+  (let want65 str (text "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"))
+  (let r65 u8 (call @blake3_test.check n65 want65))
+  (let fails6 u8 (add.wrap fails5 r65))
+  (let n127 usize (const 127))
+  (let want127 str (text "d81293fda863f008c09e92fc382a81f5a0b4a1251cba1634016a0f86a6bd640d"))
+  (let r127 u8 (call @blake3_test.check n127 want127))
+  (let fails7 u8 (add.wrap fails6 r127))
+  (let n128 usize (const 128))
+  (let want128 str (text "f17e570564b26578c33bb7f44643f539624b05df1a76c81f30acd548c44b45ef"))
+  (let r128 u8 (call @blake3_test.check n128 want128))
+  (let fails8 u8 (add.wrap fails7 r128))
+  (let n129 usize (const 129))
+  (let want129 str (text "683aaae9f3c5ba37eaaf072aed0f9e30bac0865137bae68b1fde4ca2aebdcb12"))
+  (let r129 u8 (call @blake3_test.check n129 want129))
+  (let fails9 u8 (add.wrap fails8 r129))
+  (let n1023 usize (const 1023))
+  (let want1023 str (text "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11"))
+  (let r1023 u8 (call @blake3_test.check n1023 want1023))
+  (let fails10 u8 (add.wrap fails9 r1023))
+  (let n1024 usize (const 1024))
+  (let want1024 str (text "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"))
+  (let r1024 u8 (call @blake3_test.check n1024 want1024))
+  (let fails11 u8 (add.wrap fails10 r1024))
+  (let n1025 usize (const 1025))
+  (let want1025 str (text "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"))
+  (let r1025 u8 (call @blake3_test.check n1025 want1025))
+  (let fails12 u8 (add.wrap fails11 r1025))
+  (let n2048 usize (const 2048))
+  (let want2048 str (text "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"))
+  (let r2048 u8 (call @blake3_test.check n2048 want2048))
+  (let fails13 u8 (add.wrap fails12 r2048))
+  (let n2049 usize (const 2049))
+  (let want2049 str (text "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"))
+  (let r2049 u8 (call @blake3_test.check n2049 want2049))
+  (let fails14 u8 (add.wrap fails13 r2049))
+  (let n3072 usize (const 3072))
+  (let want3072 str (text "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2"))
+  (let r3072 u8 (call @blake3_test.check n3072 want3072))
+  (let fails15 u8 (add.wrap fails14 r3072))
+  (let n3073 usize (const 3073))
+  (let want3073 str (text "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"))
+  (let r3073 u8 (call @blake3_test.check n3073 want3073))
+  (let fails16 u8 (add.wrap fails15 r3073))
+  (let n4096 usize (const 4096))
+  (let want4096 str (text "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969"))
+  (let r4096 u8 (call @blake3_test.check n4096 want4096))
+  (let fails17 u8 (add.wrap fails16 r4096))
+  (let n4097 usize (const 4097))
+  (let want4097 str (text "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995"))
+  (let r4097 u8 (call @blake3_test.check n4097 want4097))
+  (let fails18 u8 (add.wrap fails17 r4097))
+  (let n5120 usize (const 5120))
+  (let want5120 str (text "9cadc15fed8b5d854562b26a9536d9707cadeda9b143978f319ab34230535833"))
+  (let r5120 u8 (call @blake3_test.check n5120 want5120))
+  (let fails19 u8 (add.wrap fails18 r5120))
+  (let n7168 usize (const 7168))
+  (let want7168 str (text "61da957ec2499a95d6b8023e2b0e604ec7f6b50e80a9678b89d2628e99ada77a"))
+  (let r7168 u8 (call @blake3_test.check n7168 want7168))
+  (let fails20 u8 (add.wrap fails19 r7168))
+  (let n8192 usize (const 8192))
+  (let want8192 str (text "aae792484c8efe4f19e2ca7d371d8c467ffb10748d8a5a1ae579948f718a2a63"))
+  (let r8192 u8 (call @blake3_test.check n8192 want8192))
+  (let fails21 u8 (add.wrap fails20 r8192))
+  (let n16384 usize (const 16384))
+  (let want16384 str (text "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4"))
+  (let r16384 u8 (call @blake3_test.check n16384 want16384))
+  (let fails22 u8 (add.wrap fails21 r16384))
+  (let n31744 usize (const 31744))
+  (let want31744 str (text "62b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47"))
+  (let r31744 u8 (call @blake3_test.check n31744 want31744))
+  (let fails23 u8 (add.wrap fails22 r31744))
+  (let n102400 usize (const 102400))
+  (let want102400 str (text "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"))
+  (let r102400 u8 (call @blake3_test.check n102400 want102400))
+  (let fails24 u8 (add.wrap fails23 r102400))
+  (let abc str (text "abc"))
+  (let abcBytes (slice u8) (bytes_of abc))
+  (let h (array u8 @blake3.Size) (call @blake3.Sum abcBytes))
+  (let wantAbc str (text "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"))
+  (let okAbc bool (call @blake3_test.same h wantAbc))
+  (if okAbc (do (ret fails24)))
+  (ret (add.wrap fails24 1)))
+
+(func @test.blake3.Len0 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 0))
+  (let want str (text "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len1 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 1))
+  (let want str (text "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len2 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 2))
+  (let want str (text "7b7015bb92cf0b318037702a6cdd81dee41224f734684c2c122cd6359cb1ee63"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len3 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 3))
+  (let want str (text "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len63 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 63))
+  (let want str (text "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len64 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 64))
+  (let want str (text "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len65 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 65))
+  (let want str (text "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len127 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 127))
+  (let want str (text "d81293fda863f008c09e92fc382a81f5a0b4a1251cba1634016a0f86a6bd640d"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len128 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 128))
+  (let want str (text "f17e570564b26578c33bb7f44643f539624b05df1a76c81f30acd548c44b45ef"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len129 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 129))
+  (let want str (text "683aaae9f3c5ba37eaaf072aed0f9e30bac0865137bae68b1fde4ca2aebdcb12"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len1023 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 1023))
+  (let want str (text "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len1024 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 1024))
+  (let want str (text "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len1025 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 1025))
+  (let want str (text "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len2048 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 2048))
+  (let want str (text "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len2049 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 2049))
+  (let want str (text "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len3072 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 3072))
+  (let want str (text "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len3073 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 3073))
+  (let want str (text "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len4096 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 4096))
+  (let want str (text "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len4097 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 4097))
+  (let want str (text "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len5120 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 5120))
+  (let want str (text "9cadc15fed8b5d854562b26a9536d9707cadeda9b143978f319ab34230535833"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len5121 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 5121))
+  (let want str (text "628bd2cb2004694adaab7bbd778a25df25c47b9d4155a55f8fbd79f2fe154cff"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len6144 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 6144))
+  (let want str (text "3e2e5b74e048f3add6d21faab3f83aa44d3b2278afb83b80b3c35164ebeca205"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len6145 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 6145))
+  (let want str (text "f1323a8631446cc50536a9f705ee5cb619424d46887f3c376c695b70e0f0507f"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len7168 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 7168))
+  (let want str (text "61da957ec2499a95d6b8023e2b0e604ec7f6b50e80a9678b89d2628e99ada77a"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len7169 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 7169))
+  (let want str (text "a003fc7a51754a9b3c7fae0367ab3d782dccf28855a03d435f8cfe74605e7817"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len8192 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 8192))
+  (let want str (text "aae792484c8efe4f19e2ca7d371d8c467ffb10748d8a5a1ae579948f718a2a63"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len8193 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 8193))
+  (let want str (text "bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len16384 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 16384))
+  (let want str (text "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len31744 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 31744))
+  (let want str (text "62b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))
+
+(func @test.blake3.Len102400 {:ret u8 :effects [Alloc State]}
+  (let n usize (const 102400))
+  (let want str (text "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"))
+  (let r u8 (call @blake3_test.check n want))
+  (ret r))

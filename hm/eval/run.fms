@@ -1,0 +1,904 @@
+; canonical extends the low bits of v to 64 bits by the sign of integer type ty, as the
+; backends do. A bool keeps its low byte. Values of other types do not change.
+(func @eval.canonical {:params [[m (ptr @ir.Module)] [ty u32] [v i64]] :ret i64 :effects [State]}
+  (if (eq ty @ir.TyBool) (do (ret (bit_and v @eval.BoolMask))))
+  (let v0 u32 (load (addr m .Types .TypeCount)))
+  (if (ule v0 ty) (do (ret v)))
+  (let t (ptr @ir.Ty) (addr m .Types .Types [ty]))
+  (let v1 u8 (load (addr t .Kind)))
+  (if (ne v1 @ir.TKInt) (do (ret v)))
+  (let n u32 (load (addr t .A)))
+  (let nw u64 (convert.wrap n))
+  (if (or (eq n 0) (ule @eval.WordBits nw)) (do (ret v)))
+  (let s u64 (sub.wrap @eval.WordBits nw))
+  (let up i64 (shl v s))
+  (let v2 u32 (load (addr t .B)))
+  (if (eq v2 1) (do (ret (shr up s))))
+  (let bits u64 (convert.wrap up))
+  (let low i64 (convert.wrap (shr bits s)))
+  (ret low))
+
+; isFloatBin says if op is a binary operation on floating point numbers.
+(func @eval.isFloatBin {:params [[op u8]] :ret bool}
+  (let arith bool (or (or (eq op @ir.BinFAdd) (eq op @ir.BinFSub)) (or (eq op @ir.BinFMul) (eq op @ir.BinFDiv))))
+  (ret (or arith (or (eq op @ir.BinFMin) (eq op @ir.BinFMax)))))
+
+; signBit is the sign bit of a number of type ty.
+(func @eval.signBit {:params [[ty u32]] :ret u64}
+  (let one u64 (const 1))
+  (let sign32 u64 (const 31))
+  (let sign64 u64 (const 63))
+  (if (eq ty @ir.TyF32) (do (ret (shl one sign32))))
+  (ret (shl one sign64)))
+
+; floatBin computes a op b on patterns with rule, see package softfloat. Min and max give b
+; when the operands are not ordered.
+(func @eval.floatBin {:params [[rule u8] [op u8] [wide bool] [a u64] [b u64]] :ret u64}
+  (if (eq op @ir.BinFAdd) (do
+    (let sum u64 (call @softfloat.Add rule wide a b))
+    (ret sum)))
+  (if (eq op @ir.BinFSub) (do
+    (let diff u64 (call @softfloat.Sub rule wide a b))
+    (ret diff)))
+  (if (eq op @ir.BinFMul) (do
+    (let prod u64 (call @softfloat.Mul rule wide a b))
+    (ret prod)))
+  (if (eq op @ir.BinFDiv) (do
+    (let quot u64 (call @softfloat.Div rule wide a b))
+    (ret quot)))
+  (if (eq op @ir.BinFMin) (do
+    (let less bool (call @softfloat.Lt wide a b))
+    (if less (do (ret a)))
+    (ret b)))
+  (let more bool (call @softfloat.Lt wide b a))
+  (if more (do (ret a)))
+  (ret b))
+
+; floatCmp compares patterns a and b. Every comparison but FNe is false for a NaN.
+(func @eval.floatCmp {:params [[op u8] [wide bool] [a u64] [b u64]] :ret bool}
+  (if (eq op @ir.CmpFEq) (do
+    (let eq bool (call @softfloat.Eq wide a b))
+    (ret eq)))
+  (if (eq op @ir.CmpFNe) (do
+    (let same bool (call @softfloat.Eq wide a b))
+    (ret (not same))))
+  (if (eq op @ir.CmpFLt) (do
+    (let lt bool (call @softfloat.Lt wide a b))
+    (ret lt)))
+  (if (eq op @ir.CmpFLe) (do
+    (let le bool (call @softfloat.Le wide a b))
+    (ret le)))
+  (if (eq op @ir.CmpFGt) (do
+    (let gt bool (call @softfloat.Lt wide b a))
+    (ret gt)))
+  (let ge bool (call @softfloat.Le wide b a))
+  (ret ge))
+
+; wideOf says if value v is not of type f32: it is binary64.
+(func @eval.wideOf {:params [[m (ptr @ir.Module)] [v u32]] :ret bool :effects [State]}
+  (let v0 u32 (load (addr m .ValType [v])))
+  (ret (ne v0 @ir.TyF32)))
+
+; VM.record writes a call of a function without blocks: function, number of words that
+; follow, arguments. A pointer stands for the bytes behind it, and the next argument is
+; their number.
+(func @eval.VM.record {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst]] :ret bool :effects [State]}
+  (let b u32 (field ins .B))
+  (let c u32 (field ins .C))
+  (let outN u32 (load (addr vm .OutN)))
+  (let outw usize (convert.wrap outN))
+  (let need usize (add.wrap (add.wrap outw (convert.wrap c)) (convert.wrap @eval.RecordHead)))
+  (if (ult @eval.VMTrace need) (do (ret false)))
+  (let at u32 (add.wrap outN 1))
+  (let fn u64 (convert.wrap (field ins .A)))
+  (store (addr vm .Out [outN]) fn)
+  (store (addr vm .OutN) (add.wrap outN @eval.RecordHead))
+  (let z32 u32 (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let maxMem u64 (convert.wrap @eval.VMMaxMem))
+  (let ok bool (loop [[k u32 z32]]
+    (if (ule c k) (do (break yes)))
+    (let a u32 (load (addr m .Args [(add.wrap b k)])))
+    (let v0 i64 (load (addr vm .Vals [a])))
+    (let v u64 (convert.wrap v0))
+    (let ty u32 (load (addr m .ValType [a])))
+    (let t (ptr @ir.Ty) (addr m .Types .Types [ty]))
+    (let n0 u32 (load (addr vm .OutN)))
+    (let nw0 usize (convert.wrap n0))
+    (let v1 u8 (load (addr t .Kind)))
+    (if (or (ne v1 @ir.TKPtr) (ule c (add.wrap k 1))) (do
+      (if (ule @eval.VMTrace nw0) (do (break no)))
+      (store (addr vm .Out [n0]) v)
+      (store (addr vm .OutN) (add.wrap n0 1))
+      (next (add.wrap k 1))))
+    (let k2 u32 (add.wrap k 1))
+    (let v2 usize (const 3))
+    (let v3 u32 (load (addr m .Args [(add.wrap b k2)])))
+    (let v4 i64 (load (addr vm [v2] [v3])))
+    (let len u64 (convert.wrap v4))
+    (let lenw usize (convert.wrap len))
+    (let end usize (add.wrap (add.wrap nw0 lenw) 1))
+    (if (or (or (ult maxMem len) (ult (sub.wrap maxMem len) v)) (ult @eval.VMTrace end)) (do (break no)))
+    (store (addr vm .Out [n0]) len)
+    (let zero u64 (const 0))
+    (let pos0 u32 (add.wrap n0 1))
+    (let last u32 (loop [[i u64 zero] [pos u32 pos0]]
+      (if (ule len i) (do (break pos)))
+      (let v5 u8 (load (addr vm .Mem [(add.wrap v i)])))
+      (let byte u64 (convert.wrap v5))
+      (store (addr vm .Out [pos]) byte)
+      (next (add.wrap i 1) (add.wrap pos 1))))
+    (store (addr vm .OutN) last)
+    (next (add.wrap k2 1))))
+  (if (not ok) (do (ret false)))
+  (let v6 u32 (load (addr vm .OutN)))
+  (let words u64 (convert.wrap (sub.wrap (sub.wrap v6 at) 1)))
+  (store (addr vm .Out [at]) words)
+  (ret true))
+
+; trap is the step that ends the run with trap code.
+(func @eval.trap {:params [[code u8] [steps u32]] :ret @eval.Step}
+  (let zero i64 (const 0))
+  (let r @eval.Result (make false true false code zero steps 0))
+  (let s @eval.Step (make true r))
+  (ret s))
+
+; status is the step after an operation that gave trap code, 0 = the run goes on.
+(func @eval.status {:params [[code u8] [steps u32]] :ret @eval.Step}
+  (if (ne code 0) (do
+    (let t @eval.Step (call @eval.trap code steps))
+    (ret t)))
+  (let zero i64 (const 0))
+  (let r @eval.Result (make false false false 0 zero steps 0))
+  (let s @eval.Step (make false r))
+  (ret s))
+
+; VM.unary computes OpUnary. Clz and Ctz do nothing here.
+(func @eval.VM.unary {:params [[vm (ptr @eval.VM)] [ins @ir.Inst]] :effects [State]}
+  (let aux u8 (field ins .Aux))
+  (let dst u32 (field ins .Dst))
+  (let a i64 (load (addr vm .Vals [(field ins .A)])))
+  (let zero i64 (const 0))
+  (let one i64 (const 1))
+  (if (eq aux @ir.UnNeg) (do
+    (store (addr vm .Vals [dst]) (sub.wrap zero a))))
+  (if (eq aux @ir.UnFNeg) (do
+    (let tid u32 (field ins .TypeID))
+    (let sign u64 (call @eval.signBit tid))
+    (let bits u64 (convert.wrap a))
+    (let neg i64 (convert.wrap (bit_xor bits sign)))
+    (store (addr vm .Vals [dst]) neg)))
+  (if (eq aux @ir.UnNot) (do
+    (let not i64 (if (eq a 0) (do (yield one)) (do (yield zero))))
+    (store (addr vm .Vals [dst]) not)))
+  (if (eq aux @ir.UnBitNot) (do
+    (store (addr vm .Vals [dst]) (bit_not a))))
+  (if (eq aux @ir.UnPopCnt) (do
+    (let x u64 (convert.wrap a))
+    (let z32 u32 (const 0))
+    (let count i64 (loop [[b u32 z32] [rest u64 x] [c i64 zero]]
+      (if (or (ule @eval.WordBits (convert.wrap b)) (eq rest 0)) (do (break c)))
+      (next (add.wrap b 1) (bit_and rest (sub.wrap rest 1)) (add.wrap c 1))))
+    (store (addr vm .Vals [dst]) count)))
+  (ret))
+
+; VM.binary computes OpBinary and gives a trap code. The integer result is canonical for
+; TypeID; an unknown operation leaves Dst as it is, made canonical.
+(func @eval.VM.binary {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst]] :ret u8 :effects [State]}
+  (let aux u8 (field ins .Aux))
+  (let dst u32 (field ins .Dst))
+  (let av u32 (field ins .A))
+  (let a i64 (load (addr vm .Vals [av])))
+  (let b i64 (load (addr vm .Vals [(field ins .B)])))
+  (let ua u64 (convert.wrap a))
+  (let ub u64 (convert.wrap b))
+  (let isFloat bool (call @eval.isFloatBin aux))
+  (if isFloat (do
+    (let wide bool (call @eval.wideOf m av))
+    (let frule u8 (load (addr vm .Float)))
+    (let f u64 (call @eval.floatBin frule aux wide ua ub))
+    (let fv i64 (convert.wrap f))
+    (store (addr vm .Vals [dst]) fv)
+    (ret 0)))
+  (let division bool (or (or (eq aux @ir.BinSDiv) (eq aux @ir.BinUDiv)) (or (eq aux @ir.BinSRem) (eq aux @ir.BinURem))))
+  (if (and division (eq b 0)) (do (ret @eval.TrapDiv0)))
+  (let places u64 (convert.wrap (bit_and b @eval.ShiftMask)))
+  (let old i64 (load (addr vm .Vals [dst])))
+  (let r i64 (if (eq aux @ir.BinAdd) (do (yield (add.wrap a b))) (do
+    (let r1 i64 (if (eq aux @ir.BinSub) (do (yield (sub.wrap a b))) (do
+      (let r2 i64 (if (eq aux @ir.BinMul) (do (yield (mul.wrap a b))) (do
+        (let r3 i64 (if (eq aux @ir.BinSDiv) (do (yield (div a b))) (do
+          (let r4 i64 (if (eq aux @ir.BinUDiv) (do
+            (let uq i64 (convert.wrap (div ua ub)))
+            (yield uq)) (do
+            (let r5 i64 (if (eq aux @ir.BinSRem) (do (yield (rem a b))) (do
+              (let r6 i64 (if (eq aux @ir.BinURem) (do
+                (let ur i64 (convert.wrap (rem ua ub)))
+                (yield ur)) (do
+                (let r7 i64 (if (eq aux @ir.BinAnd) (do (yield (bit_and a b))) (do
+                  (let r8 i64 (if (eq aux @ir.BinOr) (do (yield (bit_or a b))) (do
+                    (let r9 i64 (if (eq aux @ir.BinXor) (do (yield (bit_xor a b))) (do
+                      (let r10 i64 (if (eq aux @ir.BinShl) (do (yield (shl a places))) (do
+                        (let r11 i64 (if (eq aux @ir.BinLShr) (do
+                          (let ls i64 (convert.wrap (shr ua places)))
+                          (yield ls)) (do
+                          (let r12 i64 (if (eq aux @ir.BinAShr) (do (yield (shr a places))) (do (yield old))))
+                          (yield r12))))
+                        (yield r11))))
+                      (yield r10))))
+                    (yield r9))))
+                  (yield r8))))
+                (yield r7))))
+              (yield r6))))
+            (yield r5))))
+          (yield r4))))
+        (yield r3))))
+      (yield r2))))
+    (yield r1))))
+  (store (addr vm .Vals [dst]) r)
+  (if (ne dst 0) (do
+    (let tid u32 (field ins .TypeID))
+    (let canon i64 (call @eval.canonical m tid r))
+    (store (addr vm .Vals [dst]) canon)))
+  (ret 0))
+
+; VM.compare computes OpCmp: Dst = 1 when the relation holds, else 0.
+(func @eval.VM.compare {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst]] :effects [State]}
+  (let aux u8 (field ins .Aux))
+  (let av u32 (field ins .A))
+  (let a i64 (load (addr vm .Vals [av])))
+  (let b i64 (load (addr vm .Vals [(field ins .B)])))
+  (let ua u64 (convert.wrap a))
+  (let ub u64 (convert.wrap b))
+  (let eq bool (and (eq aux @ir.CmpEq) (eq a b)))
+  (let ne bool (and (eq aux @ir.CmpNe) (ne a b)))
+  (let slt bool (and (eq aux @ir.CmpSLt) (slt a b)))
+  (let sle bool (and (eq aux @ir.CmpSLe) (sle a b)))
+  (let sgt bool (and (eq aux @ir.CmpSGt) (slt b a)))
+  (let sge bool (and (eq aux @ir.CmpSGe) (sle b a)))
+  (let ult bool (and (eq aux @ir.CmpULt) (ult ua ub)))
+  (let ule bool (and (eq aux @ir.CmpULe) (ule ua ub)))
+  (let ugt bool (and (eq aux @ir.CmpUGt) (ult ub ua)))
+  (let uge bool (and (eq aux @ir.CmpUGe) (ule ub ua)))
+  (let ints bool (or (or (or (or eq ne) (or slt sle)) (or sgt sge)) (or (or ult ule) (or ugt uge))))
+  (let no bool (const false))
+  (let floats bool (if (and (ule @ir.CmpFEq aux) (ule aux @ir.CmpFGe)) (do
+    (let wide bool (call @eval.wideOf m av))
+    (let f bool (call @eval.floatCmp aux wide ua ub))
+    (yield f)) (do (yield no))))
+  (let one i64 (const 1))
+  (let zero i64 (const 0))
+  (let r i64 (if (or ints floats) (do (yield one)) (do (yield zero))))
+  (store (addr vm .Vals [(field ins .Dst)]) r)
+  (ret))
+
+; VM.cast computes OpCast and gives a trap code. ZExt and SExt take the width from the
+; operand and the sign from the operation.
+(func @eval.VM.cast {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst]] :ret u8 :effects [State]}
+  (let aux u8 (field ins .Aux))
+  (let dst u32 (field ins .Dst))
+  (let ty u32 (field ins .TypeID))
+  (let av u32 (field ins .A))
+  (let a i64 (load (addr vm .Vals [av])))
+  (let ua u64 (convert.wrap a))
+  (let rule u8 (load (addr vm .Float)))
+  (let to bool (ne ty @ir.TyF32))
+  (let from bool (call @eval.wideOf m av))
+  (let tt (ptr @ir.TypeTable) (addr m .Types))
+  (let size u32 (call @ir.TypeTable.SizeOf tt ty))
+  (if (eq aux @ir.CastSIToFP) (do
+    (let fi u64 (call @softfloat.FromInt to ua))
+    (let fiv i64 (convert.wrap fi))
+    (store (addr vm .Vals [dst]) fiv)
+    (ret 0)))
+  (let four u32 (const 4))
+  (if (and (eq aux @ir.CastFPToSI) (ule four size)) (do
+    (let bits u32 (mul.wrap size @eval.ByteBits))
+    (let ti u64 (call @softfloat.ToInt rule from ua bits))
+    (let tiv i64 (convert.wrap ti))
+    (store (addr vm .Vals [dst]) tiv)
+    (ret 0)))
+  (if (or (eq aux @ir.CastFPExt) (eq aux @ir.CastFPTrunc)) (do
+    (let rs u64 (call @softfloat.Resize rule from to ua))
+    (let rsv i64 (convert.wrap rs))
+    (store (addr vm .Vals [dst]) rsv)
+    (ret 0)))
+  ; No processor here has these as one instruction, see highmir/float.fc.
+  (if (or (or (eq aux @ir.CastUIToFP) (eq aux @ir.CastFPToUI)) (eq aux @ir.CastFPToSI)) (do (ret @eval.TrapUnsupported)))
+  (if (eq aux @ir.CastTrunc) (do
+    (let tr i64 (call @eval.canonical m ty a))
+    (store (addr vm .Vals [dst]) tr)
+    (ret 0)))
+  (if (or (eq aux @ir.CastZExt) (eq aux @ir.CastSExt)) (do
+    (let fromTy u32 (load (addr m .ValType [av])))
+    (let fromSize u32 (call @ir.TypeTable.SizeOf tt fromTy))
+    (let sixty4 u32 (const 64))
+    (let s32 u32 (sub.wrap sixty4 (mul.wrap @eval.ByteBits fromSize)))
+    (let s64 u64 (convert.wrap s32))
+    (let s u64 (bit_and s64 63))
+    (let x i64 (shl a s))
+    (let ux u64 (convert.wrap x))
+    (let zx i64 (convert.wrap (shr ux s)))
+    (let e i64 (if (eq aux @ir.CastSExt) (do (yield (shr x s))) (do (yield zx))))
+    (let ext i64 (call @eval.canonical m ty e))
+    (store (addr vm .Vals [dst]) ext)
+    (ret 0)))
+  (store (addr vm .Vals [dst]) a)
+  (ret 0))
+
+; VM.alloca computes OpAlloca and gives a trap code. A slot has at least MinSlot bytes. The
+; stack of a fiber grows down to its continuation; the main stack grows up.
+(func @eval.VM.alloca {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst]] :ret u8 :effects [State]}
+  (let b u32 (field ins .B))
+  (let tt (ptr @ir.TypeTable) (addr m .Types))
+  (let tid u32 (field ins .TypeID))
+  (let size u32 (call @ir.TypeTable.SizeOf tt tid))
+  (let minSlot u32 (const @eval.MinSlot))
+  (let one u32 (if (ult size @eval.MinSlot) (do (yield minSlot)) (do (yield size))))
+  (let cnt i64 (load (addr vm .Vals [b])))
+  (let zero i64 (const 0))
+  (let cnt32 u32 (convert.wrap cnt))
+  (let sz u32 (if (and (ne b 0) (slt zero cnt)) (do (yield (mul.wrap one cnt32))) (do (yield one))))
+  (let top u32 (load (addr vm .StackTop)))
+  (let cur u32 (load (addr vm .cur)))
+  (let dst u32 (field ins .Dst))
+  (if (ne cur 0) (do
+    (let f (ptr @eval.Fiber) (addr vm .fibers [cur]))
+    (let v0 u32 (load (addr f .cont)))
+    (let low u32 (add.wrap v0 @eval.ContBytes))
+    (if (or (ult top sz) (ult (sub.wrap top sz) low)) (do (ret @eval.TrapOOB)))
+    (let down u32 (bit_and (sub.wrap top sz) @eval.Align8Mask))
+    (store (addr vm .StackTop) down)
+    (let dv i64 (convert.wrap down))
+    (store (addr vm .Vals [dst]) dv)
+    (ret 0)))
+  (let at u32 (bit_and (add.wrap top @eval.Align8Add) @eval.Align8Mask))
+  ; The stack here is small: no room is a limit of the machine.
+  (if (ule @eval.VMRegionBase (add.wrap at sz)) (do (ret @eval.TrapFuel)))
+  (store (addr vm .StackTop) (add.wrap at sz))
+  (let av i64 (convert.wrap at))
+  (store (addr vm .Vals [dst]) av)
+  (ret 0))
+
+; VM.region computes OpRegionEnter, OpRegionAlloc and OpRegionExit and gives a trap code.
+; A region allocation is zeroed and has at least MinSlot bytes.
+(func @eval.VM.region {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst]] :ret u8 :effects [State]}
+  (let op u8 (field ins .Op))
+  (let dst u32 (field ins .Dst))
+  (let depth usize (load (addr vm .RegionDepth)))
+  (let top u32 (load (addr vm .RegionTop)))
+  (if (eq op @ir.OpRegionEnter) (do
+    (if (ult depth @eval.VMMaxRegions) (do
+      (store (addr vm .RegionMarks [depth]) top)
+      (store (addr vm .RegionDepth) (add.wrap depth 1))))
+    (let tv i64 (convert.wrap top))
+    (if (ne dst 0) (do
+      (store (addr vm .Vals [dst]) tv)))
+    (ret 0)))
+  (if (eq op @ir.OpRegionExit) (do
+    (if (ne depth 0) (do
+      (let back usize (sub.wrap depth 1))
+      (store (addr vm .RegionDepth) back)
+      (let v0 (ptr u32) (addr vm .RegionTop))
+      (let v1 u32 (load (addr vm .RegionMarks [back])))
+      (store v0 v1)))
+    (ret 0)))
+  (let b u32 (field ins .B))
+  (let tt (ptr @ir.TypeTable) (addr m .Types))
+  (let tid u32 (field ins .TypeID))
+  (let size u32 (call @ir.TypeTable.SizeOf tt tid))
+  (let req i64 (load (addr vm .Vals [b])))
+  (let zero i64 (const 0))
+  (let heapBase i64 (convert.wrap @eval.VMHeapBase))
+  (if (and (ne b 0) (or (slt req zero) (slt heapBase req))) (do (ret @eval.TrapOOB)))
+  (let req32 u32 (convert.wrap req))
+  (let asked u32 (if (ne b 0) (do (yield req32)) (do (yield size))))
+  (let minSlot u32 (const @eval.MinSlot))
+  (let sz u32 (if (ult asked @eval.MinSlot) (do (yield minSlot)) (do (yield asked))))
+  (let at u32 (bit_and (add.wrap top @eval.Align8Add) @eval.Align8Mask))
+  (let end u32 (add.wrap at sz))
+  (if (or (ule @eval.VMHeapBase end) (ult end at)) (do (ret @eval.TrapOOB)))
+  (let z32 u32 (const 0))
+  (let zbyte u8 (const 0))
+  (loop [[z u32 z32]]
+    (if (ule sz z) (do (break)))
+    (store (addr vm .Mem [(add.wrap at z)]) zbyte)
+    (next (add.wrap z 1)))
+  (store (addr vm .RegionTop) end)
+  (let av i64 (convert.wrap at))
+  (store (addr vm .Vals [dst]) av)
+  (ret 0))
+
+; VM.heap computes OpAllocLinear, OpDealloc, OpRetain, OpRelease and OpIsUnique and gives a
+; trap code. A free of a dead object, or a use of it, is TrapUAF.
+(func @eval.VM.heap {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst]] :ret u8 :effects [State]}
+  (let op u8 (field ins .Op))
+  (let dst u32 (field ins .Dst))
+  (if (eq op @ir.OpAllocLinear) (do
+    (let b u32 (field ins .B))
+    (let tt (ptr @ir.TypeTable) (addr m .Types))
+    (let tid u32 (field ins .TypeID))
+    (let size u32 (call @ir.TypeTable.SizeOf tt tid))
+    (let req i64 (load (addr vm .Vals [b])))
+    (let zero i64 (const 0))
+    (let req32 u32 (convert.wrap req))
+    (let asked u32 (if (and (ne b 0) (slt zero req)) (do (yield req32)) (do (yield size))))
+    (let minSlot u32 (const @eval.MinSlot))
+    (let sz u32 (if (ult asked @eval.MinSlot) (do (yield minSlot)) (do (yield asked))))
+    (let v0 u32 (load (addr vm .HeapTop)))
+    (let at u32 (bit_and (add.wrap v0 @eval.Align8Add) @eval.Align8Mask))
+    (let count usize (load (addr vm .HeapCount)))
+    (let end u32 (add.wrap at sz))
+    (if (or (ult @eval.VMHeapEnd end) (ule @eval.VMMaxHeapObjs count)) (do (ret @eval.TrapOOB)))
+    (store (addr vm .HeapTop) end)
+    (let obj @eval.HeapObj (make at sz 1 true true))
+    (store (addr vm .HeapObjs [count]) obj)
+    (store (addr vm .HeapCount) (add.wrap count 1))
+    (let av i64 (convert.wrap at))
+    (store (addr vm .Vals [dst]) av)
+    (ret 0)))
+  (let v1 i64 (load (addr vm .Vals [(field ins .A)])))
+  (let addr u32 (convert.wrap v1))
+  (let hit @eval.HeapHit (call @eval.VM.findHeapObj vm addr))
+  (let found bool (field hit .Found))
+  (let o (ptr @eval.HeapObj) (addr vm .HeapObjs [(field hit .Index)]))
+  (let v2 bool (load (addr o .Alive)))
+  (let alive bool (and found v2))
+  (let rc u32 (load (addr o .RefCount)))
+  (if (eq op @ir.OpIsUnique) (do
+    (let one i64 (const 1))
+    (let no i64 (const 0))
+    (let u i64 (if (and alive (eq rc 1)) (do (yield one)) (do (yield no))))
+    (store (addr vm .Vals [dst]) u)
+    (ret 0)))
+  (if (not alive) (do (ret @eval.TrapUAF)))
+  (let z32 u32 (const 0))
+  (if (eq op @ir.OpDealloc) (do
+    (store (addr o .Alive) false)
+    (store (addr o .RefCount) z32)
+    (ret 0)))
+  (if (eq op @ir.OpRetain) (do
+    (store (addr o .RefCount) (add.wrap rc 1))
+    (ret 0)))
+  ; OpRelease.
+  (if (eq rc 0) (do (ret @eval.TrapUAF)))
+  (let left u32 (sub.wrap rc 1))
+  (store (addr o .RefCount) left)
+  (if (eq left 0) (do
+    (store (addr o .Alive) false)))
+  (ret 0))
+
+; VM.memory computes OpLoad, OpStore and OpZeroInit and gives a trap code. A load is
+; canonical for TypeID; a type of size 0 is a word.
+(func @eval.VM.memory {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst]] :ret u8 :effects [State]}
+  (let op u8 (field ins .Op))
+  (let ty u32 (field ins .TypeID))
+  (let v0 i64 (load (addr vm .Vals [(field ins .A)])))
+  (let base u32 (convert.wrap v0))
+  (if (eq op @ir.OpZeroInit) (do
+    (let n u32 (field ins .B))
+    (let z32 u32 (const 0))
+    (let one u32 (const 1))
+    (let zero u64 (const 0))
+    (let okCode u8 (const 0))
+    (let oobCode u8 (const @eval.TrapOOB))
+    (let ok u8 (loop [[k u32 z32]]
+      (if (ule n k) (do (break okCode)))
+      (let dstAddr u32 (add.wrap base k))
+      (let w bool (call @eval.VM.writeU64 vm dstAddr one zero))
+      (if (not w) (do (break oobCode)))
+      (next (add.wrap k 1))))
+    (ret ok)))
+  (let tt (ptr @ir.TypeTable) (addr m .Types))
+  (let size u32 (call @ir.TypeTable.SizeOf tt ty))
+  (let eight u32 (const @eval.WordBytes))
+  (let sz u32 (if (eq size 0) (do (yield eight)) (do (yield size))))
+  (if (eq op @ir.OpLoad) (do
+    (let loadAddr u32 (add.wrap base (field ins .B)))
+    (let word @eval.Word (call @eval.VM.readU64 vm loadAddr sz))
+    (if (not (field word .OK)) (do (ret @eval.TrapOOB)))
+    (let raw i64 (convert.wrap (field word .Val)))
+    (let v i64 (call @eval.canonical m ty raw))
+    (store (addr vm .Vals [(field ins .Dst)]) v)
+    (ret 0)))
+  (let v1 i64 (load (addr vm .Vals [(field ins .B)])))
+  (let val u64 (convert.wrap v1))
+  (let storeAddr u32 (add.wrap base (field ins .C)))
+  (let stored bool (call @eval.VM.writeU64 vm storeAddr sz val))
+  (if (not stored) (do (ret @eval.TrapOOB)))
+  (ret 0))
+
+; VM.values computes the operations that only set Dst and Meta: constants, copies, select,
+; addresses and fat pointers. It gives a trap code.
+(func @eval.VM.values {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst] [fr (ptr @eval.Frame)]] :ret u8 :effects [State]}
+  (let op u8 (field ins .Op))
+  (let dst u32 (field ins .Dst))
+  (let a u32 (field ins .A))
+  (let b u32 (field ins .B))
+  (if (eq op @ir.OpConstInt) (do
+    (let k i64 (call @ir.Module.Const m a))
+    (store (addr vm .Vals [dst]) k)
+    (ret 0)))
+  (if (eq op @ir.OpConstFloat) (do
+    (let x f64 (load (addr m .FloatConsts [a])))
+    (let p u64 (call @softfloat.Pattern x))
+    (let wide bool (ne (field ins .TypeID) @ir.TyF32))
+    (let yes bool (const true))
+    (let frule u8 (load (addr vm .Float)))
+    (let f u64 (call @softfloat.Resize frule yes wide p))
+    (let fv i64 (convert.wrap f))
+    (store (addr vm .Vals [dst]) fv)
+    (ret 0)))
+  (if (eq op @ir.OpSelect) (do
+    (let v0 i64 (load (addr vm .Vals [a])))
+    (let pick u32 (if (ne v0 0) (do (yield b)) (do (yield (field ins .C)))))
+    (let v1 (ptr i64) (addr vm .Vals [dst]))
+    (let v2 i64 (load (addr vm .Vals [pick])))
+    (store v1 v2)
+    (ret 0)))
+  (if (eq op @ir.OpAddrGlobal) (do
+    (let v3 u32 (load (addr m .GlobalCount)))
+    (if (ult a v3) (do
+      (let v4 u32 (load (addr vm .GlobAddrs [a])))
+      (let ga i64 (convert.wrap v4))
+      (store (addr vm .Vals [dst]) ga)))
+    (ret 0)))
+  (if (eq op @ir.OpFieldAddr) (do
+    (let off i64 (convert.wrap b))
+    (let v5 (ptr i64) (addr vm .Vals [dst]))
+    (let v6 i64 (load (addr vm .Vals [a])))
+    (store v5 (add.wrap v6 off))
+    (ret 0)))
+  (if (eq op @ir.OpIndexAddr) (do
+    (let c u32 (field ins .C))
+    (let eight u32 (const @eval.WordBytes))
+    (let stride u32 (if (eq c 0) (do (yield eight)) (do (yield c))))
+    (let sw i64 (convert.wrap stride))
+    (let v7 i64 (load (addr vm .Vals [b])))
+    (let step i64 (mul.wrap v7 sw))
+    (let v8 (ptr i64) (addr vm .Vals [dst]))
+    (let v9 i64 (load (addr vm .Vals [a])))
+    (store v8 (add.wrap v9 step))
+    (ret 0)))
+  (if (eq op @ir.OpFuncAddr) (do
+    (let fa i64 (add.wrap @eval.VMFuncBase (convert.wrap a)))
+    (store (addr vm .Vals [dst]) fa)
+    (ret 0)))
+  (if (eq op @ir.OpClosureEnv) (do
+    (let v10 (ptr i64) (addr vm .Vals [dst]))
+    (let v11 i64 (load (addr fr .Env)))
+    (store v10 v11)
+    (ret 0)))
+  (if (eq op @ir.OpConstBytes) (do
+    (let sp (ptr @ir.StrPool) (addr m .Strings))
+    (let text (slice u8) (call @ir.StrPool.Slice sp a))
+    (let at u32 (call @eval.VM.textAt vm m a))
+    (if (eq at 0) (do (ret @eval.TrapFuel)))
+    (let v12 u32 (load (addr vm .strAt [a])))
+    (let placed i64 (convert.wrap v12))
+    (store (addr vm .Vals [dst]) placed)
+    (let len i64 (convert.wrap (field text 1)))
+    (store (addr vm .Meta [dst]) len)
+    (ret 0)))
+  (if (eq op @ir.OpFatMake) (do
+    (let v13 (ptr i64) (addr vm .Vals [dst]))
+    (let v14 i64 (load (addr vm .Vals [a])))
+    (store v13 v14)
+    (let v15 (ptr i64) (addr vm .Meta [dst]))
+    (let v16 i64 (load (addr vm .Vals [b])))
+    (store v15 v16)
+    (ret 0)))
+  (if (eq op @ir.OpFatMeta) (do
+    (let v17 (ptr i64) (addr vm .Vals [dst]))
+    (let v18 i64 (load (addr vm .Meta [a])))
+    (store v17 v18)
+    (ret 0)))
+  (let v19 (ptr i64) (addr vm .Vals [dst]))
+  (let v20 i64 (load (addr vm .Vals [a])))
+  ; OpCopy, OpBorrow, OpBorrowMut and OpFatData copy the value.
+  (store v19 v20)
+  (ret 0))
+
+; VM.call computes OpCall and OpCallIndirect. A call of a function without blocks is
+; recorded and gives 0; when that function never returns, the run ends with the first
+; argument as status. Other calls push a frame.
+(func @eval.VM.call {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst] [step u32]] :ret @eval.Step :effects [State]}
+  (let op u8 (field ins .Op))
+  (let a u32 (field ins .A))
+  (let b u32 (field ins .B))
+  (let c u32 (field ins .C))
+  (let dst u32 (field ins .Dst))
+  (let depth usize (load (addr vm .FrameDepth)))
+  (if (ule @eval.VMMaxFrames depth) (do
+    (let full @eval.Step (call @eval.trap @eval.TrapFuel step))
+    (ret full)))
+  (let indirect bool (eq op @ir.OpCallIndirect))
+  (let aVal i64 (load (addr vm .Vals [a])))
+  (let fid u32 (call @eval.VM.funcOf m aVal))
+  (let v0 u32 (load (addr m .FuncCount)))
+  (if (and indirect (ule v0 fid)) (do
+    (let bad @eval.Step (call @eval.trap @eval.TrapOOB step))
+    (ret bad)))
+  (let tt (ptr @ir.TypeTable) (addr m .Types))
+  (let aTy u32 (load (addr m .ValType [a])))
+  (let calleeSize u32 (call @ir.TypeTable.SizeOf tt aTy))
+  (let zero i64 (const 0))
+  (let closure i64 (load (addr vm .Meta [a])))
+  (let env i64 (if (and indirect (ule @eval.ClosureBytes calleeSize)) (do (yield closure)) (do (yield zero))))
+  (let target u32 (if indirect (do (yield fid)) (do (yield a))))
+  (let callee (ptr @ir.Func) (addr m .Funcs [target]))
+  (let v1 u32 (load (addr callee .BlockCount)))
+  (if (and (eq v1 0) (not indirect)) (do
+    ; Code of the target: the call is recorded, its result is 0.
+    (let recorded bool (call @eval.VM.record vm m ins))
+    (if (not recorded) (do
+      (let noRoom @eval.Step (call @eval.trap @eval.TrapFuel step))
+      (ret noRoom)))
+    (let v2 u32 (load (addr callee .RetTypeID)))
+    (if (eq v2 @ir.TyNever) (do
+      (let v3 usize (const 3))
+      (let v4 u32 (load (addr m .Args [b])))
+      (let status i64 (load (addr vm [v3] [v4])))
+      (let r @eval.Result (make true false true 0 status step 0))
+      (let exit @eval.Step (make true r))
+      (ret exit)))
+    (if (ne dst 0) (do
+      (store (addr vm .Vals [dst]) zero)))
+    (let zero8 u8 (const 0))
+    (let done @eval.Step (call @eval.status zero8 step))
+    (ret done)))
+  (let mark u32 (load (addr vm .SaveTop)))
+  (let kept bool (call @eval.VM.saveActive vm m target))
+  (if (not kept) (do
+    (let noSave @eval.Step (call @eval.trap @eval.TrapFuel step))
+    (ret noSave)))
+  ; Read all arguments before the first write: in a recursive call an argument can be a
+  ; parameter of the same function.
+  (let argBase u32 (load (addr vm .SaveTop)))
+  (let paramCount u32 (load (addr callee .ParamCount)))
+  (let paramStart u32 (load (addr callee .ParamStart)))
+  (let z32 u32 (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let saved bool (loop [[k u32 z32]]
+    (if (or (ule c k) (ule paramCount k)) (do (break yes)))
+    (let argV u32 (load (addr m .Args [(add.wrap b k)])))
+    (let ok bool (call @eval.VM.save vm argV))
+    (if (not ok) (do (break no)))
+    (next (add.wrap k 1))))
+  (if (not saved) (do
+    (let noArgs @eval.Step (call @eval.trap @eval.TrapFuel step))
+    (ret noArgs)))
+  (let saveTop u32 (load (addr vm .SaveTop)))
+  (loop [[j u32 z32]]
+    (let slot u32 (add.wrap argBase j))
+    (if (or (or (ule c j) (ule paramCount j)) (ule saveTop slot)) (do (break)))
+    (let pv u32 (load (addr m .ParamVals [(add.wrap paramStart j)])))
+    (let sv (ptr @eval.SavedVal) (addr vm .Saved [slot]))
+    (let v5 (ptr i64) (addr vm .Vals [pv]))
+    (let v6 i64 (load (addr sv .I)))
+    (store v5 v6)
+    (let v7 (ptr i64) (addr vm .Meta [pv]))
+    (let v8 i64 (load (addr sv .M)))
+    (store v7 v8)
+    (next (add.wrap j 1)))
+  (store (addr vm .SaveTop) argBase)
+  (let v9 u32 (load (addr callee .EntryBlock)))
+  (let v10 u32 (const 0))
+  (let v11 u32 (load (addr vm .StackTop)))
+  (let frame @eval.Frame (make target v9 v10 v11 dst 0 mark env))
+  (store (addr vm .Frames [depth]) frame)
+  (store (addr vm .FrameDepth) (add.wrap depth 1))
+  (let zero8b u8 (const 0))
+  (let next @eval.Step (call @eval.status zero8b step))
+  (ret next))
+
+; VM.ret computes OpReturn. The return of the first function of the main program ends the
+; run; that of a fiber continues its parent.
+(func @eval.VM.ret {:params [[vm (ptr @eval.VM)] [ins @ir.Inst] [fr (ptr @eval.Frame)] [step u32]] :ret @eval.Step :effects [State]}
+  (let a u32 (field ins .A))
+  (let zero i64 (const 0))
+  (let val i64 (load (addr vm .Vals [a])))
+  (let one8 u8 (const 1))
+  (let rInt i64 (if (and (ule one8 (field ins .Aux)) (ne a 0)) (do (yield val)) (do (yield zero))))
+  (let retDst u32 (load (addr fr .RetDst)))
+  (let v0 (ptr u32) (addr vm .StackTop))
+  (let v1 u32 (load (addr fr .StackMark)))
+  (store v0 v1)
+  (let saveMark u32 (load (addr fr .SaveMark)))
+  (call @eval.VM.restoreTo vm saveMark)
+  (let v2 usize (load (addr vm .FrameDepth)))
+  (let depth usize (sub.wrap v2 1))
+  (store (addr vm .FrameDepth) depth)
+  (let cur u32 (load (addr vm .cur)))
+  (let zero8 u8 (const 0))
+  (let oob8 u8 (const @eval.TrapOOB))
+  (if (and (eq depth 0) (ne cur 0)) (do
+    (let ended bool (call @eval.VM.contEnd vm))
+    (let code u8 (if ended (do (yield zero8)) (do (yield oob8))))
+    (let s @eval.Step (call @eval.status code step))
+    (ret s)))
+  (if (eq depth 0) (do
+    (let live u32 (call @eval.VM.liveHeapCount vm))
+    (let r @eval.Result (make true false false 0 rInt step live))
+    (let end @eval.Step (make true r))
+    (ret end)))
+  (if (ne retDst 0) (do
+    (store (addr vm .Vals [retDst]) rInt)))
+  (let go @eval.Step (call @eval.status zero8 step))
+  (ret go))
+
+; VM.exec runs instruction ins of frame fr.
+(func @eval.VM.exec {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [ins @ir.Inst] [fr (ptr @eval.Frame)] [step u32]] :ret @eval.Step :effects [State]}
+  (let op u8 (field ins .Op))
+  (let aux u8 (field ins .Aux))
+  (let a u32 (field ins .A))
+  (let zero u8 (const 0))
+  (let go @eval.Step (call @eval.status zero step))
+  (let none bool (or (or (eq op @ir.OpNop) (eq op @ir.OpLoc)) (or (eq op @ir.OpTrustBoundary) (or (eq op @ir.OpEndBorrow) (eq op @ir.OpAssume)))))
+  (if none (do (ret go)))
+  (let value bool (or (or (or (eq op @ir.OpConstInt) (eq op @ir.OpConstFloat)) (or (eq op @ir.OpCopy) (eq op @ir.OpSelect))) (or (or (eq op @ir.OpBorrow) (eq op @ir.OpBorrowMut)) (or (eq op @ir.OpAddrGlobal) (eq op @ir.OpFieldAddr)))))
+  (let value2 bool (or (or (or (eq op @ir.OpIndexAddr) (eq op @ir.OpFuncAddr)) (or (eq op @ir.OpClosureEnv) (eq op @ir.OpFatMake))) (eq op @ir.OpFatData)))
+  (let v0 bool (and (eq op @ir.OpConstBytes) (eq aux 0)))
+  (let v1 u32 (load (addr m .Strings .StrCount)))
+  (let bytes bool (and v0 (ult a v1)))
+  (let meta bool (and (eq op @ir.OpFatMeta) (eq aux 0)))
+  (if (or (or value value2) (or bytes meta)) (do
+    (let tv u8 (call @eval.VM.values vm m ins fr))
+    (let sv @eval.Step (call @eval.status tv step))
+    (ret sv)))
+  (if (eq op @ir.OpUnary) (do
+    (call @eval.VM.unary vm ins)
+    (ret go)))
+  (if (eq op @ir.OpBinary) (do
+    (let tb u8 (call @eval.VM.binary vm m ins))
+    (let sb @eval.Step (call @eval.status tb step))
+    (ret sb)))
+  (if (eq op @ir.OpCmp) (do
+    (call @eval.VM.compare vm m ins)
+    (ret go)))
+  (if (eq op @ir.OpCast) (do
+    (let tc u8 (call @eval.VM.cast vm m ins))
+    (let sc @eval.Step (call @eval.status tc step))
+    (ret sc)))
+  (if (eq op @ir.OpAlloca) (do
+    (let ta u8 (call @eval.VM.alloca vm m ins))
+    (let sa @eval.Step (call @eval.status ta step))
+    (ret sa)))
+  (if (or (or (eq op @ir.OpRegionEnter) (eq op @ir.OpRegionAlloc)) (eq op @ir.OpRegionExit)) (do
+    (let tr u8 (call @eval.VM.region vm m ins))
+    (let sr @eval.Step (call @eval.status tr step))
+    (ret sr)))
+  (if (and (ule @ir.OpAllocLinear op) (ule op @ir.OpIsUnique)) (do
+    (let th u8 (call @eval.VM.heap vm m ins))
+    (let sh @eval.Step (call @eval.status th step))
+    (ret sh)))
+  (if (or (or (eq op @ir.OpLoad) (eq op @ir.OpStore)) (eq op @ir.OpZeroInit)) (do
+    (let tm u8 (call @eval.VM.memory vm m ins))
+    (let sm @eval.Step (call @eval.status tm step))
+    (ret sm)))
+  (if (eq op @ir.OpAssert) (do
+    (let cond i64 (load (addr vm .Vals [a])))
+    (let tAssert u8 (const @eval.TrapAssert))
+    (let ta2 u8 (if (eq cond 0) (do (yield tAssert)) (do (yield zero))))
+    (let sa2 @eval.Step (call @eval.status ta2 step))
+    (ret sa2)))
+  (let z32 u32 (const 0))
+  (if (eq op @ir.OpBr) (do
+    (store (addr fr .CurBlock) a)
+    (store (addr fr .InstOff) z32)
+    (ret go)))
+  (if (eq op @ir.OpCondBr) (do
+    (let c u32 (field ins .C))
+    (let v2 i64 (load (addr vm .Vals [a])))
+    (let to u32 (if (ne v2 0) (do (yield (field ins .B))) (do (yield c))))
+    (store (addr fr .CurBlock) to)
+    (store (addr fr .InstOff) z32)
+    (ret go)))
+  (if (and (eq op @ir.OpContStart) (eq aux @eval.AuxFiber)) (do
+    (let started bool (call @eval.VM.contStart vm m ins))
+    (let tFuel1 u8 (const @eval.TrapFuel))
+    (let ts u8 (if started (do (yield zero)) (do (yield tFuel1))))
+    (let ss @eval.Step (call @eval.status ts step))
+    (ret ss)))
+  (if (and (eq op @ir.OpContYield) (eq aux @eval.AuxFiber)) (do
+    (let yielded bool (call @eval.VM.contYield vm m ins))
+    (let tFuel2 u8 (const @eval.TrapFuel))
+    (let ty u8 (if yielded (do (yield zero)) (do (yield tFuel2))))
+    (let sy @eval.Step (call @eval.status ty step))
+    (ret sy)))
+  (if (and (eq op @ir.OpContYield) (eq aux @eval.AuxSelf)) (do
+    (let cur u32 (load (addr vm .cur)))
+    (let f (ptr @eval.Fiber) (addr vm .fibers [cur]))
+    (let v3 u32 (load (addr f .cont)))
+    (let own i64 (convert.wrap v3))
+    (let main i64 (const 0))
+    (let _self i64 (if (eq cur 0) (do (yield main)) (do (yield own))))
+    (store (addr vm .Vals [(field ins .Dst)]) _self)
+    (ret go)))
+  (if (and (eq op @ir.OpContResume) (eq aux @eval.AuxFiber)) (do
+    (let resumed bool (call @eval.VM.contResume vm m ins))
+    (let tFuel3 u8 (const @eval.TrapFuel))
+    (let tq u8 (if resumed (do (yield zero)) (do (yield tFuel3))))
+    (let sq @eval.Step (call @eval.status tq step))
+    (ret sq)))
+  (if (or (eq op @ir.OpCall) (eq op @ir.OpCallIndirect)) (do
+    (let called @eval.Step (call @eval.VM.call vm m ins step))
+    (ret called)))
+  (if (eq op @ir.OpReturn) (do
+    (let returned @eval.Step (call @eval.VM.ret vm ins fr step))
+    (ret returned)))
+  (if (eq op @ir.OpUnreachable) (do
+    (let unreachable @eval.Step (call @eval.trap @eval.TrapUnreachable step))
+    (ret unreachable)))
+  ; An operation without a meaning here must not look like a successful run.
+  (let unsupported @eval.Step (call @eval.trap @eval.TrapUnsupported step))
+  (ret unsupported))
+
+; VM.run executes function funcID with integer args for at most maxSteps instructions.
+(func @eval.VM.run {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [funcID u32] [args (slice i64)] [maxSteps u32]] :ret @eval.Result :effects [State]}
+  (call @eval.VM.Reset vm m)
+  (let z32 u32 (const 0))
+  (let noSuch @eval.Step (call @eval.trap @eval.TrapUnreachable z32))
+  (let v0 u32 (load (addr m .FuncCount)))
+  (if (ule v0 funcID) (do (ret (field noSuch .R))))
+  (let fn (ptr @ir.Func) (addr m .Funcs [funcID]))
+  (let entry u32 (load (addr fn .EntryBlock)))
+  (if (eq entry 0) (do (ret (field noSuch .R))))
+  (let paramCount u32 (load (addr fn .ParamCount)))
+  (let paramStart u32 (load (addr fn .ParamStart)))
+  (let nargs usize (field args 1))
+  (loop [[i u32 z32]]
+    (let iw usize (convert.wrap i))
+    (if (or (ule paramCount i) (ule nargs iw)) (do (break)))
+    (let pv u32 (load (addr m .ParamVals [(add.wrap paramStart i)])))
+    (let v1 (ptr i64) (addr vm .Vals [pv]))
+    (let v2 i64 (load (addr args [iw])))
+    (store v1 v2)
+    (next (add.wrap i 1)))
+  (let zero i64 (const 0))
+  (let v3 u32 (const 0))
+  (let v4 u32 (load (addr vm .StackTop)))
+  (let first @eval.Frame (make funcID entry v3 v4 0 0 0 zero))
+  (store (addr vm .Frames [0]) first)
+  (let one usize (const 1))
+  (store (addr vm .FrameDepth) one)
+  (let r @eval.Result (loop [[step u32 z32]]
+    (if (ule maxSteps step) (do
+      (let fuel @eval.Step (call @eval.trap @eval.TrapFuel maxSteps))
+      (break (field fuel .R))))
+    (let depth usize (load (addr vm .FrameDepth)))
+    (if (eq depth 0) (do
+      (let live u32 (call @eval.VM.liveHeapCount vm))
+      (let ok @eval.Result (make true false false 0 zero step live))
+      (break ok)))
+    (let fr (ptr @eval.Frame) (addr vm .Frames [(sub.wrap depth 1)]))
+    (let v5 usize (const 12))
+    (let v6 u32 (load (addr fr .CurBlock)))
+    (let blk (ptr @ir.Block) (addr m [v5] [v6]))
+    (let off u32 (load (addr fr .InstOff)))
+    (let v7 u32 (load (addr blk .InstCount)))
+    (if (ule v7 off) (do
+      (let fell @eval.Step (call @eval.trap @eval.TrapUnreachable step))
+      (break (field fell .R))))
+    (let v8 usize (const 14))
+    (let v9 u32 (load (addr blk .InstStart)))
+    (let ins @ir.Inst (load (addr m [v8] [(add.wrap v9 off)])))
+    (store (addr fr .InstOff) (add.wrap off 1))
+    (let s @eval.Step (call @eval.VM.exec vm m ins fr step))
+    (if (field s .Done) (do (break (field s .R))))
+    (next (add.wrap step 1))))
+  (ret r))
+
+; VM.Run executes function funcID with integer args for at most maxSteps instructions. It
+; gives TrapFuel, the limit of the machine, also when the program needs more of a global than
+; the memory here has.
+(func @eval.VM.Run {:params [[vm (ptr @eval.VM)] [m (ptr @ir.Module)] [funcID u32] [args (slice i64)] [maxSteps u32]] :ret @eval.Result :effects [State]}
+  (let r @eval.Result (call @eval.VM.run vm m funcID args maxSteps))
+  (let v0 bool (field r .Trap))
+  (let v1 bool (load (addr vm .Far)))
+  (if (and v0 v1) (do
+    (let fuel @eval.Result (with r .TrapCode @eval.TrapFuel))
+    (ret fuel)))
+  (ret r))

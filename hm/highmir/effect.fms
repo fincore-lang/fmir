@@ -1,0 +1,89 @@
+; Core 3-effect model for self-hosted High-MIR: State, Alloc, Unsafe.
+; All other effects (OS, IO, Console, etc.) are user-declared algebraic effects.
+
+; Bitmask of the 3 built-in machine effects: EffAlloc (32) | EffState (128) | EffUnsafe (2048) = 2208.
+(const @highmir.EffCoreMask u32 2208)
+
+; EffectBit maps a built-in effect name to its bit.
+; Only "State", "Alloc", and "Unsafe" are built-in.
+(func @highmir.EffectBit {:params [[name (slice u8)]] :ret @highmir.FoundU32 :effects [State]}
+  (let sState str (text "State"))
+  (if (call @highmir.sameBytes name (bytes_of sState)) (do
+    (ret (make @highmir.EffState true))))
+  (let sAlloc str (text "Alloc"))
+  (if (call @highmir.sameBytes name (bytes_of sAlloc)) (do
+    (ret (make @highmir.EffAlloc true))))
+  (let sUnsafe str (text "Unsafe"))
+  (if (call @highmir.sameBytes name (bytes_of sUnsafe)) (do
+    (ret (make @highmir.EffUnsafe true))))
+  (ret (make 0 false)))
+
+; EffectName returns the canonical name of a built-in effect bit.
+(func @highmir.EffectName {:params [[bit u32]] :ret str}
+  (if (= bit @highmir.EffState) (do (ret (text "State"))))
+  (if (= bit @highmir.EffAlloc) (do (ret (text "Alloc"))))
+  (if (= bit @highmir.EffUnsafe) (do (ret (text "Unsafe"))))
+  (ret (text "")))
+
+; IsCoreEffectMask reports whether mask contains only the 3 built-in core effects.
+(func @highmir.IsCoreEffectMask {:params [[mask u32]] :ret bool}
+  (let extra u32 (bit_and mask (bit_not @highmir.EffCoreMask)))
+  (ret (= extra 0)))
+
+; NodeEffects returns the built-in effect bits directly incurred by node n (non-recursive).
+(func @highmir.NodeEffects {:params [[g (ptr @highmir.Graph)] [n (ptr @highmir.Node)]] :ret u32 :effects [State]}
+  (let op u8 (load (addr n .Op)))
+  ; Alloc effects
+  (if (or (= op @highmir.NAlloc)
+          (or (= op @highmir.NNew)
+              (or (= op @highmir.NNewSlice)
+                  (or (= op @highmir.NConcat)
+                      (or (= op @highmir.NStrOf) (= op @highmir.NBytesOf)))))) (do
+    (ret @highmir.EffAlloc)))
+  ; State effects
+  (if (or (= op @highmir.NLoad)
+          (or (= op @highmir.NStore)
+              (or (= op @highmir.NRead)
+                  (or (= op @highmir.NWrite)
+                      (or (= op @highmir.NVarGet)
+                          (or (= op @highmir.NVarSet) (= op @highmir.NCopy))))))) (do
+    (ret @highmir.EffState)))
+  ; Unsafe effects
+  (if (<= @highmir.NCast op @highmir.NAs) (do
+    (ret @highmir.EffUnsafe)))
+  ; Direct call inherits callee's declared effects
+  (if (= op @highmir.NCall) (do
+    (let callee u32 (load (addr n .Callee)))
+    (let fcnt u32 (load (addr g .FuncCount)))
+    (if (< callee fcnt) (do
+      (ret (load (addr g .Funcs [callee] .Effects)))))
+    (ret 0)))
+  (ret 0))
+
+; RegionEffects computes the union of built-in effects in region r (recursing into if/loop).
+(func @highmir.RegionEffects {:params [[g (ptr @highmir.Graph)] [r u32] [depth u32]] :ret u32 :effects [State]}
+  (if (or (= r 0) (> depth @highmir.MaxDepth)) (do (ret 0)))
+  (let reg (ptr @highmir.Region) (addr g .Regions [r]))
+  (let first u32 (load (addr reg .First)))
+  (let eff u32
+    (loop [[nid u32 first] [acc u32 0]]
+      (if (= nid 0) (do (break acc)))
+      (let nd (ptr @highmir.Node) (addr g .Nodes [nid]))
+      (let ne u32 (call @highmir.NodeEffects g nd))
+      (let acc1 u32 (bit_or acc ne))
+      (let op u8 (load (addr nd .Op)))
+      (let acc2 u32
+        (if (= op @highmir.NIf)
+          (do
+            (let te u32 (call @highmir.RegionEffects g (load (addr nd .Then)) (add.wrap depth 1)))
+            (let ee u32 (call @highmir.RegionEffects g (load (addr nd .Else)) (add.wrap depth 1)))
+            (yield (bit_or acc1 (bit_or te ee))))
+          (do
+            (if (= op @highmir.NLoop)
+              (do
+                (let be u32 (call @highmir.RegionEffects g (load (addr nd .Then)) (add.wrap depth 1)))
+                (yield (bit_or acc1 be)))
+              (do
+                (yield acc1))))))
+      (next (load (addr nd .Next)) acc2)))
+  (ret eff))
