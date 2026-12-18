@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout fmir
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           path: fmir
       - name: Checkout sibling repos
@@ -18,6 +18,9 @@ jobs:
           git clone --depth 1 https://github.com/fincore-lang/fcodegen.git fcodegen
           git clone --depth 1 https://github.com/fincore-lang/fsolve.git fsolve
           git clone --depth 1 https://github.com/fincore-lang/ecosystem.git ecosystem
+          git clone --depth 1 https://github.com/fincore-lang/tetris.git tetris
+      - name: Install SPIR-V tools and Tetris runtime libs
+        run: sudo apt-get update && sudo apt-get install -y spirv-tools libvulkan1 libxcb1 file binutils
       - name: Setup Zig 0.17.1 (bootstrap seed)
         uses: mlugg/setup-zig@v2
         with:
