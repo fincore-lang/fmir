@@ -225,6 +225,39 @@
       (next (load (addr nd .Next)) (add.wrap acc add))))
   (ret total))
 
+; Named aliases resolve to their body TypeID during parsing. Compare
+; element types structurally, never just by their machine width.
+(func @highmir.sliceElem {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret u32 :effects [State]}
+  (if (= ty @highmir.TBytes) (do (ret @highmir.TU8)))
+  (if (!= (call @highmir.Graph.KindOf g ty) @highmir.TKSlice) (do (ret 0)))
+  (ret (load (addr g .Types [ty] .Elem))))
+
+(func @highmir.sliceTypesOK {:params [[g (ptr @highmir.Graph)] [base u32] [result u32]] :ret bool :effects [State]}
+  ; Text views remain text. Explicit bytes_of / str_of perform conversions.
+  (if (= base @highmir.TStr) (do (ret (= result @highmir.TStr))))
+  (let elem u32 (call @highmir.sliceElem g result))
+  (if (= elem 0) (do (ret false)))
+  (let kind u8 (call @highmir.Graph.KindOf g base))
+  (let src u32
+    (if (= kind @highmir.TKPtr)
+      (do
+        (let inner u32 (load (addr g .Types [base] .Elem)))
+        (let repr u32 (call @highmir.Graph.Erase g inner))
+        (if (= (call @highmir.Graph.KindOf g repr) @highmir.TKArray)
+          (do (yield (load (addr g .Types [repr] .Elem))))
+          (do (yield inner))))
+      (do
+        (if (or (= kind @highmir.TKArray) (= kind @highmir.TKVec))
+          (do (yield (load (addr g .Types [base] .Elem))))
+          (do (yield (call @highmir.sliceElem g base)))))))
+  (if (= src 0) (do (ret false)))
+  (ret (or (= src elem) (call @highmir.typeEqual g src g elem 0))))
+
+(func @highmir.chkCount {:params [[c (ptr @highmir.Check)] [g (ptr @highmir.Graph)] [v u32] [fn u32] [nid u32]] :effects [State]}
+  (if (call @highmir.chkUse c g v fn nid) (do
+    (let t u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g v)))
+    (if (not (call @highmir.IsInt t)) (do (call @highmir.chkFail c @highmir.EOperand fn nid v))))))
+
 (func @highmir.chkRegion {:params [[c (ptr @highmir.Check)] [g (ptr @highmir.Graph)] [r u32] [fn u32] [inIf bool] [inLoop bool] [userEffs u64] [depth u32]] :ret u8 :effects [State]}
   (if (or (= r 0) (>= r (load (addr g .RegionCount)))) (do
     (call @highmir.chkFail c @highmir.EStructure fn 0 0)
@@ -413,6 +446,15 @@
         (call @highmir.chkOpenVal c dst)
         (next (load (addr nd .Next)) @highmir.endNone)))
 
+      ; new_slice is also classified as a binary op by the text writer.
+      (if (= op @highmir.NNewSlice) (do
+        (let result u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g dst)))
+        (if (= (call @highmir.sliceElem g result) 0) (do (call @highmir.chkFail c @highmir.EType fn nid dst)))
+        (call @highmir.chkCount c g a fn nid)
+        (call @highmir.chkCount c g b fn nid)
+        (call @highmir.chkOpenVal c dst)
+        (next (load (addr nd .Next)) @highmir.endNone)))
+
       ; Binary ops: check operand visibility & matching types for arith/cmp/logic (except shl/shr)
       (if (call @highmir.isBinOp op) (do
         (let okA bool (call @highmir.chkUse c g a fn nid))
@@ -426,7 +468,11 @@
 
       ; Slice endpoints live in Args, not the ordinary B and C fields.
       (if (= op @highmir.NSlice) (do
-        (let _ bool (call @highmir.chkUse c g a fn nid))
+        (if (call @highmir.chkUse c g a fn nid) (do
+          (let base u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g a)))
+          (let result u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g dst)))
+          (if (not (call @highmir.sliceTypesOK g base result)) (do
+            (call @highmir.chkFail c @highmir.EType fn nid dst)))))
         (let firstArg u32 (load (addr nd .ArgStart)))
         (let cnt u32 (load (addr nd .ArgCount)))
         (let total u32 (load (addr g .ArgCount)))
@@ -436,10 +482,7 @@
             (loop [[i u32 0]]
               (if (>= i cnt) (do (break)))
               (let v u32 (load (addr g .Args [(add.wrap firstArg i)])))
-              (if (call @highmir.chkUse c g v fn nid) (do
-                (let t u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g v)))
-                (if (not (or (= t @highmir.TU8) (or (= t @highmir.TIsize) (and (>= t @highmir.TI8) (<= t @highmir.TUsize))))) (do
-                  (call @highmir.chkFail c @highmir.EOperand fn nid v)))))
+              (call @highmir.chkCount c g v fn nid)
               (next (add.wrap i 1)))))
         (call @highmir.chkOpenVal c dst)
         (next (load (addr nd .Next)) @highmir.endNone)))

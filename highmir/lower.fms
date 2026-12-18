@@ -197,6 +197,20 @@
     (call @highmir.lwSliceLE m bid x (call @ir.Module.EmitConstInt m bid @ir.TyU64 9223372036854775807))))
   (ret x))
 
+; Preserve literal capacities as constants for static arena refusal.
+(func @highmir.lwCount {:params [[st (ptr @highmir.LowerState)] [g (ptr @highmir.Graph)] [m (ptr @ir.Module)] [bid u32] [v u32]] :ret u32 :effects [State]}
+  (let low u32 (load (addr st .ValMap [v])))
+  (if (= (load (addr m .ValType [low])) @ir.TyU64) (do (ret low)))
+  (if (call @highmir.Graph.IsConst g v) (do
+    (let pv (ptr @highmir.Value) (addr g .Values [v]))
+    (let def (ptr @highmir.Node) (addr g .Nodes [(load (addr pv .Def))]))
+    (let t u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g v)))
+    (let bits u64 (call @highmir.join (load (addr def .Imm)) (load (addr def .High))))
+    (let n u64 (call @highmir.Extend t bits 64))
+    (if (or (not (call @highmir.IsSigned t)) (ule n 9223372036854775807)) (do
+      (ret (call @ir.Module.EmitConstInt m bid @ir.TyU64 (convert.wrap n)))))))
+  (ret (call @highmir.lwEndpoint m bid low)))
+
 (func @highmir.lwBinOpCode {:params [[op u8] [isSigned bool]] :ret u8}
   (if (= op @highmir.NAdd) (do (ret @ir.BinAdd)))
   (if (= op @highmir.NSub) (do (ret @ir.BinSub)))
@@ -617,10 +631,23 @@
         (next (load (addr nd .Next)))))
 
       (if (= op @highmir.NNewSlice) (do
-        (let elemTy u32 (load (addr g .Types [(call @highmir.Graph.Erase g dty)] .Elem)))
-        (let elemLow u32 (call @highmir.lwType g elemTy))
-        (let lenV u32 (load (addr st .ValMap [a])))
-        (let capV u32 (load (addr st .ValMap [b])))
+        (let view u32 (call @highmir.Graph.Erase g dty))
+        (let elemTy u32 (call @highmir.sliceElem g view))
+        (let stride u32 (call @highmir.ElemStride g view))
+        (if (= stride 0) (do (store (addr st .OK) false) (ret false)))
+        (let lenV u32 (call @highmir.lwCount st g m bid a))
+        (let capV u32 (if (= a b) (do (yield lenV)) (do (yield (call @highmir.lwCount st g m bid b)))))
+        (if (or (= lenV 0) (= capV 0)) (do (store (addr st .OK) false) (ret false)))
+        (call @highmir.lwSliceLE m bid lenV capV)
+        ; x64 rounds (cap * stride + 7) down to a multiple of eight.
+        (let limit u64 (div (bit_not 7) (convert.wrap stride)))
+        (call @highmir.lwSliceLE m bid capV (call @ir.Module.EmitConstInt m bid @ir.TyU64 (convert.wrap limit)))
+        ; Aggregates lower to addresses, but their array elements are inline.
+        (let scalar u32 (call @highmir.lwType g elemTy))
+        (let elemLow u32 (if (= (call @ir.TypeTable.SizeOf (addr m .Types) scalar) stride)
+          (do (yield scalar))
+          (do (yield (call @ir.TypeTable.InternArray (addr m .Types) @ir.TyU8 stride)))))
+        (if (= elemLow @ir.TyInvalid) (do (store (addr st .OK) false) (ret false)))
         (let dataPtr u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
         (let al @ir.Inst (make @ir.OpAlloca 0 0 dataPtr elemLow 0 capV 0 0 0))
         (let _ u32 (call @ir.Module.Emit m bid al))
@@ -653,7 +680,9 @@
             (do (yield (call @highmir.ElemStride g aTy)))))
         ; Prove the byte offset fits before scaling. Zero stride is
         ; not representable by OpIndexAddr (it selects a default scale).
-        (if (= stride 0) (do (store (addr st .OK) false) (ret false)))
+        (if (or (= stride 0) (!= stride (call @highmir.ElemStride g dty))) (do
+          (store (addr st .OK) false)
+          (ret false)))
         (if (> stride 1) (do
           (let maxIndex u64 (div (bit_not 0) (convert.wrap stride)))
           (call @highmir.lwSliceLE m bid capV (call @ir.Module.EmitConstInt m bid @ir.TyU64 (convert.wrap maxIndex)))))
