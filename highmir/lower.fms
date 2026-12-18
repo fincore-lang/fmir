@@ -125,6 +125,57 @@
         (next (add.wrap off 1)))))
   (ret))
 
+; Bounds safety. lwArrayBound gives Len + 1 of a fixed array or vector type, 0 otherwise.
+(func @highmir.lwArrayBound {:params [[g (ptr @highmir.Graph)] [ty u32]] :ret u64 :effects [State]}
+  (if (= ty 0) (do (ret 0)))
+  (let e u32 (call @highmir.Graph.Erase g ty))
+  (if (< e @highmir.firstType) (do (ret 0)))
+  (let k u8 (load (addr g .Types [e] .Kind)))
+  (if (or (= k @highmir.TKArray) (= k @highmir.TKVec)) (do
+    (ret (add.wrap (convert.wrap (load (addr g .Types [e] .Len))) 1))))
+  (ret 0))
+
+; lwFatLen emits the runtime length of a slice, str or bytes value.
+(func @highmir.lwFatLen {:params [[m (ptr @ir.Module)] [bid u32] [fatV u32]] :ret u32 :effects [State]}
+  (let lv u32 (call @ir.Module.NewVal m @ir.TyU64))
+  (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpFatMeta 0 0 lv @ir.TyU64 fatV 0 0 (bit_or @ir.PFPure @ir.PFNoPanic) 0)))
+  (ret lv))
+
+; lwCheckIndex emits `assert (idx <u bound)` (AssertBounds) before a checked indexing step.
+; A fixed array passes its length n with lenV = 0; a slice, str or bytes passes its runtime
+; length value lenV. Opt-5 BCE discharges what it proves; x64 traps (ud2) on the rest.
+; A raw pointer has no known length and is never checked.
+(func @highmir.lwCheckIndex {:params [[m (ptr @ir.Module)] [bid u32] [idxV u32] [n u64] [lenV u32]] :effects [State]}
+  (if (= idxV 0) (do (ret)))
+  (let ity u32 (load (addr m .ValType [idxV])))
+  (let narrowU bool (or (= ity @ir.TyU8) (= ity @ir.TyU16)))
+  (let narrowS bool (or (= ity @ir.TyI8) (= ity @ir.TyI16)))
+  (let wide bool (or (= ity @ir.TyU64) (= ity @ir.TyI64)))
+  (let word bool (or wide (or (= ity @ir.TyU32) (= ity @ir.TyI32))))
+  (if (not (or word (or narrowU narrowS))) (do (ret)))
+  ; A fixed array longer than the unsigned range of its index can never be overrun.
+  (if (= lenV 0) (do
+    (if (and (= ity @ir.TyU8) (> n 255)) (do (ret)))
+    (if (and (= ity @ir.TyU16) (> n 65535)) (do (ret)))
+    (if (and (= ity @ir.TyU32) (> n 4294967295)) (do (ret)))))
+  ; A fixed array compares in the index's own word width; everything else widens to u64.
+  (let same bool (or wide (and (= lenV 0) word)))
+  (let x u32
+    (if same
+      (do (yield idxV))
+      (do
+        (let cx u32 (call @ir.Module.NewVal m @ir.TyU64))
+        (let ext u8 (if (or narrowS (= ity @ir.TyI32)) (do (yield @ir.CastSExt)) (do (yield @ir.CastZExt))))
+        (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpCast ext 0 cx @ir.TyU64 idxV 0 0 (bit_or @ir.PFPure @ir.PFNoPanic) 0)))
+        (yield cx))))
+  (let bound u32
+    (if (= lenV 0)
+      (do (yield (call @ir.Module.EmitConstInt m bid (load (addr m .ValType [x])) (convert.wrap n))))
+      (do (yield lenV))))
+  (let ok u32 (call @ir.Module.EmitCmp m bid @ir.CmpULt x bound))
+  (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpAssert @ir.AssertBounds 0 0 0 ok 0 0 0 0)))
+  (ret))
+
 (func @highmir.lwBinOpCode {:params [[op u8] [isSigned bool]] :ret u8}
   (if (= op @highmir.NAdd) (do (ret @ir.BinAdd)))
   (if (= op @highmir.NSub) (do (ret @ir.BinSub)))
@@ -667,8 +718,9 @@
             (let start u32 (load (addr nd .ArgStart)))
             (let cnt u32 (load (addr nd .ArgCount)))
             (let ak u8 (if (>= aTy @highmir.firstType) (do (yield (load (addr g .Types [aTy] .Kind)))) (do (yield 0))))
+            (let fatBase bool (or (= ak @highmir.TKSlice) (or (= aTy @highmir.TStr) (= aTy @highmir.TBytes))))
             (let baseP u32
-              (if (or (= ak @highmir.TKSlice) (= aTy @highmir.TStr) (= aTy @highmir.TBytes))
+              (if fatBase
                 (do
                   (let dp u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
                   (let fd @ir.Inst (make @ir.OpFatData 0 0 dp @ir.TyRawPtr (load (addr st .ValMap [a])) 0 0 0 0))
@@ -683,6 +735,11 @@
               (loop [[i u32 0] [pV u32 baseP] [curTy u32 startTy]]
                 (if (>= i cnt) (do (break pV)))
                 (let idxV u32 (load (addr st .ValMap [(load (addr g .Args [(add.wrap start i)]))])))
+                (if (and (= i 0) fatBase)
+                  (do (call @highmir.lwCheckIndex m bid idxV 0 (call @highmir.lwFatLen m bid (load (addr st .ValMap [a])))))
+                  (do
+                    (let ab u64 (call @highmir.lwArrayBound g curTy))
+                    (if (!= ab 0) (do (call @highmir.lwCheckIndex m bid idxV (sub.wrap ab 1) 0)))))
                 (let stride u32 (call @highmir.ElemStride g curTy))
                 (let nxtPtr u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
                 (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 nxtPtr @ir.TyRawPtr pV idxV stride 0 0))
@@ -705,6 +762,8 @@
           (loop [[i u32 0] [pV u32 gp] [curTy u32 sty]]
             (if (>= i cnt) (do (break pV)))
             (let idxV u32 (load (addr st .ValMap [(load (addr g .Args [(add.wrap start i)]))])))
+            (let ab u64 (call @highmir.lwArrayBound g curTy))
+            (if (!= ab 0) (do (call @highmir.lwCheckIndex m bid idxV (sub.wrap ab 1) 0)))
             (let stride u32 (call @highmir.ElemStride g curTy))
             (let nxtPtr u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
             (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 nxtPtr @ir.TyRawPtr pV idxV stride 0 0))
@@ -806,8 +865,14 @@
       (if (or (= op @highmir.NElem) (= op @highmir.NRead)) (do
         (let stride u32 (call @highmir.ElemStride g aTy))
         (let ak u8 (if (>= aTy @highmir.firstType) (do (yield (load (addr g .Types [aTy] .Kind)))) (do (yield 0))))
+        (let fatE bool (or (= aTy @highmir.TStr) (or (= aTy @highmir.TBytes) (= ak @highmir.TKSlice))))
+        (if fatE
+          (do (call @highmir.lwCheckIndex m bid (load (addr st .ValMap [b])) 0 (call @highmir.lwFatLen m bid (load (addr st .ValMap [a])))))
+          (do
+            (let abE u64 (call @highmir.lwArrayBound g aTy))
+            (if (!= abE 0) (do (call @highmir.lwCheckIndex m bid (load (addr st .ValMap [b])) (sub.wrap abE 1) 0)))))
         (let baseP u32
-          (if (or (= aTy @highmir.TStr) (or (= aTy @highmir.TBytes) (= ak @highmir.TKSlice)))
+          (if fatE
             (do
               (let dp u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
               (let fd @ir.Inst (make @ir.OpFatData 0 0 dp @ir.TyRawPtr (load (addr st .ValMap [a])) 0 0 0 0))
@@ -828,6 +893,8 @@
         (let sz u32 (call @highmir.TypeSize g dty 0))
         (let p u32 (call @highmir.lwAllocBytes m bid sz false))
         (call @highmir.lwCopyBytes m bid p (load (addr st .ValMap [a])) sz)
+        (let abW u64 (call @highmir.lwArrayBound g dty))
+        (if (!= abW 0) (do (call @highmir.lwCheckIndex m bid (load (addr st .ValMap [b])) (sub.wrap abW 1) 0)))
         (let stride u32 (call @highmir.ElemStride g dty))
         (let ep u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
         (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 ep @ir.TyRawPtr p (load (addr st .ValMap [b])) stride 0 0))
@@ -842,6 +909,8 @@
         (next (load (addr nd .Next)))))
 
       (if (= op @highmir.NWrite) (do
+        (let abR u64 (call @highmir.lwArrayBound g aTy))
+        (if (!= abR 0) (do (call @highmir.lwCheckIndex m bid (load (addr st .ValMap [b])) (sub.wrap abR 1) 0)))
         (let stride u32 (call @highmir.ElemStride g aTy))
         (let ep u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
         (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 ep @ir.TyRawPtr (load (addr st .ValMap [a])) (load (addr st .ValMap [b])) stride 0 0))
