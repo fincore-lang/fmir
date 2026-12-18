@@ -1092,16 +1092,17 @@
   ; slice s lo hi [cap]
   (if (call @highmir.spAtomEq p op (text "slice")) (do
     (let a u32 (call @highmir.spParseOperand p g 0 d1))
-    (let abuf (slice u32) (new_slice 4 4))
+    (let abuf (slice u32) (new_slice 3 3))
     (let acnt usize
       (loop [[k usize 0]]
         (let nc u8 (call @highmir.spPeek p))
         (if (= nc 41) (do (break k)))
-        (if (or (= nc 0) (>= k 4)) (do (call @highmir.spFail p) (break k)))
+        (if (or (= nc 0) (>= k 3)) (do (call @highmir.spFail p) (break k)))
         (let av u32 (call @highmir.spParseOperand p g @highmir.TUsize d1))
         (store (addr abuf [k]) av)
         (next (add.wrap k 1))))
     (let _ bool (call @highmir.spEat p 41))
+    (if (< acnt 2) (do (call @highmir.spFail p)))
     (let used (slice u32) (slice abuf 0 acnt acnt))
     (let start u32 (call @highmir.Graph.withArgs g used))
     (let rty u32

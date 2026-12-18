@@ -176,6 +176,27 @@
   (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpAssert @ir.AssertBounds 0 0 0 ok 0 0 0 0)))
   (ret))
 
+; Inclusive endpoints must not be encoded as x < n+1 (n can be UINT64_MAX).
+(func @highmir.lwSliceLE {:params [[m (ptr @ir.Module)] [bid u32] [x u32] [n u32]] :effects [State]}
+  (if (= x n) (do (ret)))
+  (let ok u32 (call @ir.Module.EmitCmp m bid @ir.CmpULe x n))
+  (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpAssert @ir.AssertBounds 0 0 0 ok 0 0 0 0)))
+  (ret))
+
+; Normalize each endpoint once. Negative signed values must fail even
+; when there is no known length or both endpoints are negative.
+(func @highmir.lwEndpoint {:params [[m (ptr @ir.Module)] [bid u32] [v u32]] :ret u32 :effects [State]}
+  (let ty u32 (load (addr m .ValType [v])))
+  (if (= ty @ir.TyU64) (do (ret v)))
+  (if (or (< ty @ir.TyI8) (> ty @ir.TyU64)) (do (ret 0)))
+  (let signed bool (<= ty @ir.TyI64))
+  (let x u32 (call @ir.Module.NewVal m @ir.TyU64))
+  (let ext u8 (if signed (do (yield @ir.CastSExt)) (do (yield @ir.CastZExt))))
+  (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpCast ext 0 x @ir.TyU64 v 0 0 (bit_or @ir.PFPure @ir.PFNoPanic) 0)))
+  (if signed (do
+    (call @highmir.lwSliceLE m bid x (call @ir.Module.EmitConstInt m bid @ir.TyU64 9223372036854775807))))
+  (ret x))
+
 (func @highmir.lwBinOpCode {:params [[op u8] [isSigned bool]] :ret u8}
   (if (= op @highmir.NAdd) (do (ret @ir.BinAdd)))
   (if (= op @highmir.NSub) (do (ret @ir.BinSub)))
@@ -611,8 +632,16 @@
 
       (if (= op @highmir.NSlice) (do
         (let start u32 (load (addr nd .ArgStart)))
-        (let loV u32 (load (addr st .ValMap [(load (addr g .Args [start]))])))
-        (let hiV u32 (load (addr st .ValMap [(load (addr g .Args [(add.wrap start 1)]))])))
+        (let argc u32 (load (addr nd .ArgCount)))
+        (let loV u32 (call @highmir.lwEndpoint m bid (load (addr st .ValMap [(load (addr g .Args [start]))]))))
+        (let hiId u32 (load (addr g .Args [(add.wrap start 1)])))
+        (let hiV u32 (call @highmir.lwEndpoint m bid (load (addr st .ValMap [hiId]))))
+        (let capId u32 (load (addr g .Args [(sub.wrap (add.wrap start argc) 1)])))
+        (let capV u32 (if (= capId hiId) (do (yield hiV))
+          (do (yield (call @highmir.lwEndpoint m bid (load (addr st .ValMap [capId])))))))
+        (if (or (= loV 0) (or (= hiV 0) (= capV 0))) (do (store (addr st .OK) false) (ret false)))
+        (call @highmir.lwSliceLE m bid loV hiV)
+        (call @highmir.lwSliceLE m bid hiV capV)
         (let ak u8 (if (>= aTy @highmir.firstType) (do (yield (load (addr g .Types [aTy] .Kind)))) (do (yield 0))))
         (let isFat bool (or (= aTy @highmir.TStr) (= aTy @highmir.TBytes) (= ak @highmir.TKSlice)))
         (let stride u32
@@ -622,6 +651,31 @@
               (let ik u8 (if (>= inn @highmir.firstType) (do (yield (load (addr g .Types [inn] .Kind)))) (do (yield 0))))
               (if (= ik @highmir.TKArray) (do (yield (call @highmir.ElemStride g inn))) (do (yield (call @highmir.ElemStride g aTy)))))
             (do (yield (call @highmir.ElemStride g aTy)))))
+        ; Prove the byte offset fits before scaling. Zero stride is
+        ; not representable by OpIndexAddr (it selects a default scale).
+        (if (= stride 0) (do (store (addr st .OK) false) (ret false)))
+        (if (> stride 1) (do
+          (let maxIndex u64 (div (bit_not 0) (convert.wrap stride)))
+          (call @highmir.lwSliceLE m bid capV (call @ir.Module.EmitConstInt m bid @ir.TyU64 (convert.wrap maxIndex)))))
+        ; The native fat header exposes length only. The optional
+        ; absolute end must also fit within the current view.
+        (if isFat
+          (do (call @highmir.lwSliceLE m bid capV (call @highmir.lwFatLen m bid (load (addr st .ValMap [a])))))
+          (do
+            (let baseTy u32 (if (= ak @highmir.TKPtr)
+              (do (yield (load (addr g .Types [aTy] .Elem)))) (do (yield aTy))))
+            (let bound u64 (call @highmir.lwArrayBound g baseTy))
+            (if (!= bound 0)
+              (do (call @highmir.lwSliceLE m bid capV (call @ir.Module.EmitConstInt m bid @ir.TyU64 (convert.wrap (sub.wrap bound 1)))))
+              (do
+                ; A raw pointer has no extent. Check address wrap only.
+                (if (and (!= ak @highmir.TKPtr) (!= aTy @highmir.TPtrU8)) (do (store (addr st .OK) false) (ret false)))
+                (let addrV u32 (call @ir.Module.NewVal m @ir.TyU64))
+                (let _ u32 (call @ir.Module.Emit m bid (make @ir.OpCast @ir.CastPtrToInt 0 addrV @ir.TyU64 (load (addr st .ValMap [a])) 0 0 0 0)))
+                (let maxV u32 (call @ir.Module.EmitConstInt m bid @ir.TyU64 (bit_not 0)))
+                (let room u32 (call @ir.Module.EmitBin m bid @ir.BinSub @ir.TyU64 maxV addrV))
+                (let sizeV u32 (call @ir.Module.EmitConstInt m bid @ir.TyU64 (convert.wrap stride)))
+                (call @highmir.lwSliceLE m bid (call @ir.Module.EmitBin m bid @ir.BinMul @ir.TyU64 capV sizeV) room)))))
         (let basePtr u32
           (if isFat
             (do
@@ -634,8 +688,10 @@
         (let ia @ir.Inst (make @ir.OpIndexAddr 0 0 newPtr @ir.TyRawPtr basePtr loV stride 0 0))
         (let _ u32 (call @ir.Module.Emit m bid ia))
         (let newLen u32 (call @ir.Module.EmitBin m bid @ir.BinSub @ir.TyU64 hiV loV))
+        (let newCap u32 (if (= capV hiV) (do (yield newLen))
+          (do (yield (call @ir.Module.EmitBin m bid @ir.BinSub @ir.TyU64 capV loV)))))
         (let fat u32 (call @ir.Module.NewVal m @ir.TyRawPtr))
-        (let fm @ir.Inst (make @ir.OpFatMake 0 0 fat @ir.TyRawPtr newPtr newLen newLen 0 0))
+        (let fm @ir.Inst (make @ir.OpFatMake 0 0 fat @ir.TyRawPtr newPtr newLen newCap 0 0))
         (let _ u32 (call @ir.Module.Emit m bid fm))
         (store (addr st .ValMap [dst]) fat)
         (next (load (addr nd .Next)))))

@@ -424,6 +424,26 @@
         (call @highmir.chkOpenVal c dst)
         (next (load (addr nd .Next)) @highmir.endNone)))
 
+      ; Slice endpoints live in Args, not the ordinary B and C fields.
+      (if (= op @highmir.NSlice) (do
+        (let _ bool (call @highmir.chkUse c g a fn nid))
+        (let firstArg u32 (load (addr nd .ArgStart)))
+        (let cnt u32 (load (addr nd .ArgCount)))
+        (let total u32 (load (addr g .ArgCount)))
+        (if (or (or (< cnt 2) (> cnt 3)) (or (ult total firstArg) (ult (sub.wrap total firstArg) cnt)))
+          (do (call @highmir.chkFail c @highmir.EArgCount fn nid 0))
+          (do
+            (loop [[i u32 0]]
+              (if (>= i cnt) (do (break)))
+              (let v u32 (load (addr g .Args [(add.wrap firstArg i)])))
+              (if (call @highmir.chkUse c g v fn nid) (do
+                (let t u32 (call @highmir.Graph.Erase g (call @highmir.Graph.TypeOf g v)))
+                (if (not (or (= t @highmir.TU8) (or (= t @highmir.TIsize) (and (>= t @highmir.TI8) (<= t @highmir.TUsize))))) (do
+                  (call @highmir.chkFail c @highmir.EOperand fn nid v)))))
+              (next (add.wrap i 1)))))
+        (call @highmir.chkOpenVal c dst)
+        (next (load (addr nd .Next)) @highmir.endNone)))
+
       ; Store / Write / Unary / Other
       (if (= op @highmir.NStore) (do
         (let _ bool (call @highmir.chkUse c g a fn nid))
